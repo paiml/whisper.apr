@@ -1392,8 +1392,8 @@ impl QuantizedMultiHeadAttention {
 
                 for ki in 0..kv_len {
                     let mut score = head_dot(
-                        q,
-                        k,
+                        &q,
+                        &k,
                         qi * self.d_model + head_offset,
                         ki * self.d_model + head_offset,
                         self.d_head,
@@ -5133,6 +5133,38 @@ mod tests {
                 output.iter().all(|x: &f32| x.is_finite()),
                 "Output contains non-finite values"
             );
+        }
+
+        #[test]
+        fn test_head_dot_matches_inline_loop_and_forward_compiles() {
+            // Regression: #150 extracted `head_dot(&[f32], &[f32], ..)` but the
+            // call site in `QuantizedMultiHeadAttention::forward` passed the
+            // owned `Vec<f32>` projections, so every `realizar-inference` /
+            // `realizar-gpu` build failed with E0308. This test exercises both
+            // the helper and the attention forward path under that feature.
+            let q: Vec<f32> = (0..16).map(|i| i as f32 * 0.25 - 1.0).collect();
+            let k: Vec<f32> = (0..16).map(|i| 0.5 - i as f32 * 0.125).collect();
+            let (q_base, k_base, d_head) = (4, 8, 4);
+
+            let mut expected = 0.0f32;
+            for d in 0..d_head {
+                expected += q[q_base + d] * k[k_base + d];
+            }
+            let got = head_dot(&q, &k, q_base, k_base, d_head);
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "head_dot not bit-identical"
+            );
+
+            let attn = QuantizedMultiHeadAttention::new_random(2, 256);
+            let input = vec![0.05f32; 256 * 2];
+            let mask = vec![0.0f32, f32::NEG_INFINITY, 0.0, 0.0];
+            let out = attn
+                .forward(&input, &input, &input, Some(&mask))
+                .expect("masked forward should succeed");
+            assert_eq!(out.len(), 256 * 2);
+            assert!(out.iter().all(|x| x.is_finite()));
         }
 
         #[test]
