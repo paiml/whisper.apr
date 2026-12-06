@@ -18,7 +18,7 @@ FAST_TEST_FILTER := -E 'not test(/encoder_forward|transcription|encode_3_second|
 .ONESHELL:
 
 .PHONY: help all build build-release build-wasm test test-fast test-doc test-property test-all
-.PHONY: lint lint-fast lint-check fmt fmt-check check check-features clean
+.PHONY: lint lint-fast lint-check lint-no-nightly-binary fmt fmt-check check check-features clean
 .PHONY: coverage coverage-open coverage-ci coverage-clean clean-coverage
 .PHONY: tier1 tier2 tier3 quality-gates kaizen
 .PHONY: bench bench-wasm bench-pipeline bench-regression bench-tui bench-tui-test bench-tui-render bench-tui-playbook mutants mutants-quick
@@ -145,6 +145,8 @@ lint: ## Run clippy with fixes + bash lint (errors only)
 	@cargo clippy --lib --features "cli,converter,tracing,benchmark-tui,tui,format-encryption,format-signing,format-quantize,format-homomorphic" --fix --allow-dirty --allow-staged --quiet 2>/dev/null || true
 	@echo "🔍 Running bashrs lint..."
 	@for f in scripts/*.sh; do bashrs lint --level error --ignore SEC010,SEC011,SEC001,DET002,SC2296,SC2188 "$$f" || exit 1; done
+	@bash scripts/lint-no-nightly-binary.sh --self-test
+	@bash scripts/lint-no-nightly-binary.sh
 
 lint-fast: ## Fast clippy (library only)
 	@cargo clippy --lib --quiet -- -D warnings
@@ -157,7 +159,13 @@ lint-bash: ## Lint all bash scripts (errors only, ignoring false positives)
 	@# SC2296: nested expansion (valid POSIX)
 	@# SC2188: heredoc content false positives
 	@for f in scripts/*.sh; do bashrs lint --level error --ignore SEC010,SEC011,SEC001,DET002,SC2296,SC2188 "$$f" || exit 1; done
+	@bash scripts/lint-no-nightly-binary.sh --self-test
+	@bash scripts/lint-no-nightly-binary.sh
 	@echo "✅ All bash scripts pass lint"
+
+lint-no-nightly-binary: ## Verify no stale nightly binary release publishing (R297)
+	@bash scripts/lint-no-nightly-binary.sh --self-test
+	@bash scripts/lint-no-nightly-binary.sh
 
 lint-check: ## Run clippy without fixes (strict)
 	@echo "🔍 Checking clippy (strict mode)..."

@@ -47,12 +47,24 @@ jobs:
       - name: test (converter)
         run: cargo test --locked --features converter --bin whisper-convert
 
+  # R297: ensure stale nightly binary release publishing does not return.
+  no-nightly-binary:
+    name: no-nightly-binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: Verify no stale nightly binary publishing (R297)
+        run: |
+          bash scripts/lint-no-nightly-binary.sh --self-test
+          bash scripts/lint-no-nightly-binary.sh
+
   # Top-level gate: satisfies org ruleset which requires check named "gate".
   # The reusable workflow produces "ci / gate" but rulesets need exact match on "gate".
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 21
-    needs: [ci, converter]
+    needs: [ci, converter, no-nightly-binary]
     if: always()
     steps:
       - name: Check required jobs
@@ -63,6 +75,10 @@ jobs:
           fi
           if [ "${{ needs.converter.result }}" != "success" ]; then
             echo "converter failed: ${{ needs.converter.result }}"
+            exit 1
+          fi
+          if [ "${{ needs.no-nightly-binary.result }}" != "success" ]; then
+            echo "no-nightly-binary failed: ${{ needs.no-nightly-binary.result }}"
             exit 1
           fi
           echo "All required jobs passed"
