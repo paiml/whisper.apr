@@ -30,6 +30,7 @@ jobs:
       # takes coverage=success as the test verdict; a coverage that failed,
       # was cancelled or skipped is RED (paiml/infra#3828).
       test_via_coverage: true
+      runs_on: '["self-hosted","clean-room","X64"]'
     secrets: inherit
 
   # whisper-convert (zip 9, #129): the reusable workflow never builds the
