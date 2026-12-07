@@ -24,7 +24,7 @@ FAST_TEST_FILTER := -E 'not test(/encoder_forward|transcription|encode_3_second|
 .PHONY: bench bench-wasm bench-pipeline bench-regression bench-tui bench-tui-test bench-tui-render bench-tui-playbook mutants mutants-quick
 .PHONY: profile profile-pipeline golden-traces golden-traces-clean
 .PHONY: pmat-tdg pmat-analyze pmat-score pmat-all
-.PHONY: audit deny docs install-tools install smoke-test dogfood
+.PHONY: audit deny docs install-tools install smoke-test dogfood contracts
 
 # ============================================================================
 # TIER 1: ON-SAVE (Sub-second feedback)
@@ -423,6 +423,23 @@ quality-gates: lint-check fmt-check test-fast coverage ## Run all quality gates 
 	@echo "  ✅ Coverage: see report above"
 	@echo ""
 	@echo "Ready to commit!"
+
+# ============================================================================
+# PROVABLE CONTRACTS
+# ============================================================================
+contracts: ## Verify provable-contracts YAML corpus (pv lint + pv obligations)
+	@set -euo pipefail; \
+	shopt -s nullglob; \
+	files=(contracts/*.yaml); \
+	if [ "$${#files[@]}" -eq 0 ]; then \
+		printf '%s\n' "❌ No contract YAML files found under contracts/" >&2; \
+		exit 1; \
+	fi; \
+	command -v pv >/dev/null 2>&1 || { printf '%s\n' "❌ pv CLI not found in PATH" >&2; exit 1; }; \
+	printf '📜 Verifying %d contracts with pv...\n' "$${#files[@]}"; \
+	pv lint contracts; \
+	pv obligations .; \
+	printf '✅ All %d contracts verified!\n' "$${#files[@]}"
 
 # ============================================================================
 # PMAT INTEGRATION
