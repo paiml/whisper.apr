@@ -40,8 +40,23 @@ fn strip_yaml_comment(s: &str) -> &str {
     s.trim()
 }
 
+/// Strips leading YAML node properties (`&anchor`, `!tag`, `!!type`, `!<uri>`).
+fn strip_yaml_node_properties(mut val: &str) -> &str {
+    loop {
+        val = val.trim_start();
+        if val.starts_with('&') || val.starts_with('!') {
+            match val.find([' ', '\t']) {
+                Some(idx) => val = &val[idx..],
+                None => return "",
+            }
+        } else {
+            return val.trim();
+        }
+    }
+}
+
 fn is_empty_yaml_value(val: &str) -> bool {
-    let v = val.trim();
+    let v = strip_yaml_node_properties(val);
     if v.is_empty() || matches!(v, "~" | "null" | "Null" | "NULL" | "''" | "\"\"") {
         return true;
     }
@@ -55,10 +70,16 @@ fn is_empty_yaml_value(val: &str) -> bool {
 }
 
 fn is_block_scalar_indicator(val: &str) -> bool {
-    let Some(rest) = val.trim().strip_prefix(['|', '>']) else {
+    let v = strip_yaml_node_properties(val);
+    let Some(rest) = v.strip_prefix(['|', '>']) else {
         return false;
     };
     rest.bytes().all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
+}
+
+fn is_open_flow_collection(val: &str) -> bool {
+    let v = strip_yaml_node_properties(val);
+    (v.starts_with('[') && !v.ends_with(']')) || (v.starts_with('{') && !v.ends_with('}'))
 }
 
 fn is_blank_or_comment(line: &str) -> bool {
@@ -73,9 +94,33 @@ fn is_section_body_line(line: &str) -> bool {
         || line.starts_with("-\t")
 }
 
+fn strip_seq_marker(line: &str) -> &str {
+    let t = line.trim();
+    if t == "-" {
+        ""
+    } else if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("-\t")) {
+        rest
+    } else {
+        t
+    }
+}
+
 fn line_has_non_empty_content(line: &str) -> bool {
-    let stripped = strip_yaml_comment(line);
+    let stripped = strip_seq_marker(strip_yaml_comment(line));
     !is_empty_yaml_value(stripped)
+}
+
+fn collect_flow_collection<'a>(inline: &str, lines: impl Iterator<Item = &'a str>) -> String {
+    let mut combined = String::from(strip_yaml_node_properties(inline));
+    for l in lines.filter(|l| !is_blank_or_comment(l)) {
+        let part = strip_yaml_comment(l);
+        combined.push(' ');
+        combined.push_str(part);
+        if part.contains(']') || part.contains('}') {
+            break;
+        }
+    }
+    combined
 }
 
 fn has_non_empty_section(content: &str, section: &str) -> bool {
@@ -85,6 +130,9 @@ fn has_non_empty_section(content: &str, section: &str) -> bool {
         return false;
     };
     let inline = strip_yaml_comment(rest);
+    if is_open_flow_collection(inline) {
+        return !is_empty_yaml_value(&collect_flow_collection(inline, lines));
+    }
     if !is_empty_yaml_value(inline) && !is_block_scalar_indicator(inline) {
         return true;
     }
@@ -155,6 +203,10 @@ fn validator_accepts_valid_yaml_edge_cases() {
             "metadata: \"#\"\nequations: |\n  x = 1\nfalsification_tests:\n- id: F-1\n",
         ),
         (
+            "multiline-flow-nonempty.yaml",
+            "metadata:\n  version: \"1.0.0\"\nequations: {\n  eq1: x\n}\nfalsification_tests: [\n  F-1\n]\n",
+        ),
+        (
             "crlf.yaml",
             "metadata:\r\n  version: \"1.0.0\"\r\nequations:\r\n  eq1: x\r\nfalsification_tests:\r\n  - id: F-1\r\n",
         ),
@@ -190,12 +242,28 @@ fn validator_rejects_missing_or_empty_sections_mutant_kill() {
             format!("{base}falsification_tests: [ ]\n"),
         ),
         (
+            "multiline-empty-list.yaml",
+            format!("{base}falsification_tests: [\n]\n"),
+        ),
+        (
             "empty-map.yaml",
             format!("{base}falsification_tests: {{}}\n"),
         ),
         (
             "spaced-map.yaml",
             format!("{base}falsification_tests: {{ }}\n"),
+        ),
+        (
+            "multiline-empty-map.yaml",
+            format!("{base}falsification_tests: {{\n}}\n"),
+        ),
+        (
+            "anchored-empty-list.yaml",
+            format!("{base}falsification_tests: &a []\n"),
+        ),
+        (
+            "tagged-empty-list.yaml",
+            format!("{base}falsification_tests: !!seq []\n"),
         ),
         ("tilde-null.yaml", format!("{base}falsification_tests: ~\n")),
         (
@@ -233,6 +301,15 @@ fn validator_rejects_missing_or_empty_sections_mutant_kill() {
         (
             "block-empty-null.yaml",
             format!("{base}falsification_tests:\n  null\n"),
+        ),
+        ("bare-dash.yaml", format!("{base}falsification_tests:\n-\n")),
+        (
+            "dash-null.yaml",
+            format!("{base}falsification_tests:\n- null\n"),
+        ),
+        (
+            "dash-empty-map.yaml",
+            format!("{base}falsification_tests:\n- {{}}\n"),
         ),
         (
             "empty-block-scalar.yaml",
