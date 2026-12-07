@@ -268,7 +268,9 @@ opt-level = 3
 [profile.test]
 debug = 0
 incremental = false
-opt-level = 0
+# Keep opt-level = 1 so hot test paths (APR fixture serialize+CRC and Q4K
+# decoder inference) stay fast while debug = 0 + incremental = false cut RAM/disk.
+opt-level = 1
 
 [profile.release]
 lto = true

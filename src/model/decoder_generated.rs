@@ -1904,11 +1904,6 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// Create a new decoder from model configuration
-    ///
-    /// Dispatches based on `config.positional_encoding` and `config.attention_type`:
-    /// - **Whisper**: Sinusoidal PE (learned additive), MHA, GELU FFN
-    /// - **Moonshine**: Rotary PE (applied in attention), GQA, SwiGLU FFN
     fn build_moonshine_blocks(
         d_model: usize,
         n_heads: usize,
@@ -1941,6 +1936,10 @@ impl Decoder {
     }
 
     /// Create a new decoder from model configuration
+    ///
+    /// Dispatches based on `config.positional_encoding` and `config.attention_type`:
+    /// - **Whisper**: Sinusoidal PE (learned additive), MHA, GELU FFN
+    /// - **Moonshine**: Rotary PE (applied in attention), GQA, SwiGLU FFN
     #[must_use]
     pub fn new(config: &ModelConfig) -> Self {
         let n_layers = config.n_text_layer as usize;
@@ -4301,19 +4300,6 @@ impl Default for WhisperSpeculativeConfig {
 
 #[cfg(feature = "realizar-inference")]
 impl Decoder {
-    /// Generate tokens using speculative decoding with a draft model
-    ///
-    /// Uses a smaller (faster) draft model to generate candidate tokens,
-    /// then verifies them with this (target) model. Can achieve 1.5-3x speedup.
-    ///
-    /// # Arguments
-    /// * `draft_decoder` - Smaller draft model (e.g., tiny for base target)
-    /// * `encoder_output` - Encoder hidden states for cross-attention
-    /// * `initial_tokens` - Starting tokens (e.g., <|startoftranscript|>)
-    /// * `config` - Speculative decoding configuration
-    ///
-    /// # Returns
-    /// Generated token sequence
     fn speculative_draft_tokens(
         draft_decoder: &Decoder,
         encoder_output: &[f32],
@@ -4390,6 +4376,19 @@ impl Decoder {
         Ok(false)
     }
 
+    /// Generate tokens using speculative decoding with a draft model
+    ///
+    /// Uses a smaller (faster) draft model to generate candidate tokens,
+    /// then verifies them with this (target) model. Can achieve 1.5-3x speedup.
+    ///
+    /// # Arguments
+    /// * `draft_decoder` - Smaller draft model (e.g., tiny for base target)
+    /// * `encoder_output` - Encoder hidden states for cross-attention
+    /// * `initial_tokens` - Starting tokens (e.g., <|startoftranscript|>)
+    /// * `config` - Speculative decoding configuration
+    ///
+    /// # Returns
+    /// Generated token sequence
     pub fn generate_speculative(
         &self,
         draft_decoder: &Decoder,
