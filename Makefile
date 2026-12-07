@@ -438,6 +438,7 @@ contracts: ## Verify provable-contracts YAML corpus (pv lint + pv obligations)
 		exit 1; \
 	fi; \
 	command -v pv >/dev/null 2>&1 || { printf '%s\n' "❌ pv CLI not found in PATH" >&2; exit 1; }; \
+	pv --version 2>&1 | grep -q 'provable-contracts' || { printf '%s\n' "❌ pv must be provable-contracts-cli (not pipe viewer)" >&2; exit 1; }; \
 	printf '📜 Verifying %d contracts with pv...\n' "$$count"; \
 	pv lint contracts; \
 	pv obligations .; \

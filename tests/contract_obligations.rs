@@ -119,6 +119,9 @@ fn collect_flow_collection<'a>(
     let mut combined = String::from(opener);
     for l in lines.filter(|l| !is_blank_or_comment(l)) {
         let part = strip_yaml_comment(l);
+        if !l.starts_with([' ', '\t']) && !part.starts_with(closer) {
+            return None;
+        }
         combined.push(' ');
         combined.push_str(part);
         if part.ends_with(closer) {
@@ -153,6 +156,9 @@ fn has_non_empty_section(content: &str, section: &str) -> bool {
     let first_val = strip_yaml_comment(first);
     if is_open_flow_collection(first_val) {
         return collect_flow_collection(first_val, body).is_some_and(|c| !is_empty_yaml_value(&c));
+    }
+    if is_block_scalar_indicator(first_val) {
+        return body.any(|l| !l.trim().is_empty());
     }
     line_has_non_empty_content(first)
         || body.any(|l| !is_blank_or_comment(l) && line_has_non_empty_content(l))
@@ -283,6 +289,14 @@ fn validator_rejects_missing_or_empty_sections_mutant_kill() {
             format!("{base}falsification_tests: [\n"),
         ),
         (
+            "unclosed-flow-bleed.yaml",
+            "metadata:\n  v: 1\nequations: [\nfalsification_tests: [F-1]\n".to_string(),
+        ),
+        (
+            "block-empty-scalar-indicator.yaml",
+            format!("{base}falsification_tests:\n  |\n"),
+        ),
+        (
             "block-multiline-empty-list.yaml",
             format!("{base}falsification_tests:\n  [\n  ]\n"),
         ),
@@ -372,21 +386,32 @@ fn validator_rejects_empty_contracts_dir_anti_vacuity() -> Result<(), String> {
 #[cfg(unix)]
 #[test]
 fn make_contracts_target_enforces_zero_files_missing_pv_and_success() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    let make_bin = std::env::split_paths(&orig_path)
-        .map(|d| d.join("make"))
-        .find(|p| p.is_file())
-        .expect("`make` in PATH");
-    let sys_path = std::env::split_paths(&orig_path)
-        .filter(|d| !d.join("pv").is_file())
-        .map(|d| d.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(":");
+    let find_tool = |name: &str| {
+        std::env::split_paths(&orig_path)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("`{name}` in PATH"))
+    };
+    let make_bin = find_tool("make");
     let makefile = Path::new(env!("CARGO_MANIFEST_DIR")).join("Makefile");
     let tmp = tempfile::tempdir().expect("tempdir");
 
+    let tool_dir = tmp.path().join("sys-tools");
+    fs::create_dir(&tool_dir).unwrap();
+    for tool in ["sh", "bash", "grep"] {
+        symlink(find_tool(tool), tool_dir.join(tool)).unwrap();
+    }
+    let sys_path = tool_dir.to_string_lossy().into_owned();
+
+    let write_stub = |dir: &Path, body: &str| {
+        fs::create_dir(dir).unwrap();
+        let pv = dir.join("pv");
+        fs::write(&pv, body).unwrap();
+        fs::set_permissions(&pv, fs::Permissions::from_mode(0o755)).unwrap();
+    };
     let run = |path_env: &str| {
         std::process::Command::new(&make_bin)
             .arg("-f")
@@ -410,16 +435,54 @@ fn make_contracts_target_enforces_zero_files_missing_pv_and_success() {
     assert!(!no_pv.status.success());
     assert!(String::from_utf8_lossy(&no_pv.stderr).contains("pv CLI not found"));
 
-    // 3. Stub pv succeeds -> make contracts exits 0
-    let bin = tmp.path().join("bin");
-    fs::create_dir(&bin).unwrap();
-    let pv = bin.join("pv");
-    fs::write(&pv, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&pv, fs::Permissions::from_mode(0o755)).unwrap();
-    let ok = run(&format!("{}:{sys_path}", bin.display()));
+    // 3. Pipe Viewer pv(1) stub -> identity guard failure
+    let pipe_dir = tmp.path().join("bin-pipe");
+    write_stub(
+        &pipe_dir,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'pv 1.6.6 - Andrew Wood'; fi\nexit 0\n",
+    );
+    let pipe_out = run(&format!("{}:{sys_path}", pipe_dir.display()));
+    assert!(!pipe_out.status.success());
+    assert!(String::from_utf8_lossy(&pipe_out.stderr).contains("provable-contracts-cli"));
+
+    // 4. pv lint fails -> propagates failure
+    let lint_fail = tmp.path().join("bin-lint-fail");
+    write_stub(
+        &lint_fail,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'pv 0.76.0 (provable-contracts)'; exit 0; fi\nif [ \"$1\" = lint ]; then echo 'STUB_LINT_ERR' >&2; exit 1; fi\nexit 0\n",
+    );
+    let lf_out = run(&format!("{}:{sys_path}", lint_fail.display()));
+    assert!(!lf_out.status.success());
+    assert!(String::from_utf8_lossy(&lf_out.stderr).contains("STUB_LINT_ERR"));
+
+    // 5. pv obligations fails -> propagates failure
+    let ob_fail = tmp.path().join("bin-ob-fail");
+    write_stub(
+        &ob_fail,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'pv 0.76.0 (provable-contracts)'; exit 0; fi\nif [ \"$1\" = obligations ]; then echo 'STUB_OB_ERR' >&2; exit 1; fi\nexit 0\n",
+    );
+    let of_out = run(&format!("{}:{sys_path}", ob_fail.display()));
+    assert!(!of_out.status.success());
+    assert!(String::from_utf8_lossy(&of_out.stderr).contains("STUB_OB_ERR"));
+
+    // 6. Success path: logs both exact invocations (`lint contracts` and `obligations .`)
+    let log = tmp.path().join("pv-calls.log");
+    let ok_dir = tmp.path().join("bin-ok");
+    write_stub(
+        &ok_dir,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'pv 0.76.0 (provable-contracts)'; exit 0; fi\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    let ok = run(&format!("{}:{sys_path}", ok_dir.display()));
     assert!(
         ok.status.success(),
         "{}",
         String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().trim(),
+        "lint contracts\nobligations ."
     );
 }
