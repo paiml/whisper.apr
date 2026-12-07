@@ -1940,6 +1940,7 @@ impl Decoder {
         Some((moon_blocks, rope_emb, LayerNormNoBias::new(d_model)))
     }
 
+    /// Create a new decoder from model configuration
     #[must_use]
     pub fn new(config: &ModelConfig) -> Self {
         let n_layers = config.n_text_layer as usize;
