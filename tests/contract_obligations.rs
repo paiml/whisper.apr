@@ -110,17 +110,22 @@ fn line_has_non_empty_content(line: &str) -> bool {
     !is_empty_yaml_value(stripped)
 }
 
-fn collect_flow_collection<'a>(inline: &str, lines: impl Iterator<Item = &'a str>) -> String {
-    let mut combined = String::from(strip_yaml_node_properties(inline));
+fn collect_flow_collection<'a>(
+    inline: &str,
+    lines: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let opener = strip_yaml_node_properties(inline);
+    let closer = if opener.starts_with('[') { ']' } else { '}' };
+    let mut combined = String::from(opener);
     for l in lines.filter(|l| !is_blank_or_comment(l)) {
         let part = strip_yaml_comment(l);
         combined.push(' ');
         combined.push_str(part);
-        if part.contains(']') || part.contains('}') {
-            break;
+        if part.ends_with(closer) {
+            return Some(combined);
         }
     }
-    combined
+    None
 }
 
 fn has_non_empty_section(content: &str, section: &str) -> bool {
@@ -131,14 +136,26 @@ fn has_non_empty_section(content: &str, section: &str) -> bool {
     };
     let inline = strip_yaml_comment(rest);
     if is_open_flow_collection(inline) {
-        return !is_empty_yaml_value(&collect_flow_collection(inline, lines));
+        return collect_flow_collection(inline, lines).is_some_and(|c| !is_empty_yaml_value(&c));
     }
-    if !is_empty_yaml_value(inline) && !is_block_scalar_indicator(inline) {
+    if is_block_scalar_indicator(inline) {
+        return lines
+            .take_while(|l| l.trim().is_empty() || l.starts_with([' ', '\t']))
+            .any(|l| !l.trim().is_empty());
+    }
+    if !is_empty_yaml_value(inline) {
         return true;
     }
-    lines
-        .take_while(|l| is_blank_or_comment(l) || is_section_body_line(l))
-        .any(|l| !is_blank_or_comment(l) && line_has_non_empty_content(l))
+    let mut body = lines.take_while(|l| is_blank_or_comment(l) || is_section_body_line(l));
+    let Some(first) = body.find(|l| !is_blank_or_comment(l)) else {
+        return false;
+    };
+    let first_val = strip_yaml_comment(first);
+    if is_open_flow_collection(first_val) {
+        return collect_flow_collection(first_val, body).is_some_and(|c| !is_empty_yaml_value(&c));
+    }
+    line_has_non_empty_content(first)
+        || body.any(|l| !is_blank_or_comment(l) && line_has_non_empty_content(l))
 }
 
 fn validate_contract_yaml(name: &str, content: &str) -> Result<(), String> {
@@ -207,6 +224,10 @@ fn validator_accepts_valid_yaml_edge_cases() {
             "metadata:\n  version: \"1.0.0\"\nequations: {\n  eq1: x\n}\nfalsification_tests: [\n  F-1\n]\n",
         ),
         (
+            "block-scalar-hash.yaml",
+            "metadata:\n  version: \"1.0.0\"\nequations: |\n  # literal hash inside block scalar\nfalsification_tests:\n- id: F-1\n",
+        ),
+        (
             "crlf.yaml",
             "metadata:\r\n  version: \"1.0.0\"\r\nequations:\r\n  eq1: x\r\nfalsification_tests:\r\n  - id: F-1\r\n",
         ),
@@ -256,6 +277,18 @@ fn validator_rejects_missing_or_empty_sections_mutant_kill() {
         (
             "multiline-empty-map.yaml",
             format!("{base}falsification_tests: {{\n}}\n"),
+        ),
+        (
+            "unclosed-flow-list.yaml",
+            format!("{base}falsification_tests: [\n"),
+        ),
+        (
+            "block-multiline-empty-list.yaml",
+            format!("{base}falsification_tests:\n  [\n  ]\n"),
+        ),
+        (
+            "block-multiline-empty-map.yaml",
+            format!("{base}falsification_tests:\n  {{\n  }}\n"),
         ),
         (
             "anchored-empty-list.yaml",
@@ -334,4 +367,59 @@ fn validator_rejects_empty_contracts_dir_anti_vacuity() -> Result<(), String> {
     let empty_dir = tempfile::tempdir().map_err(|err| err.to_string())?;
     assert!(validate_contracts_dir(empty_dir.path(), 1).is_err());
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn make_contracts_target_enforces_zero_files_missing_pv_and_success() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let make_bin = std::env::split_paths(&orig_path)
+        .map(|d| d.join("make"))
+        .find(|p| p.is_file())
+        .expect("`make` in PATH");
+    let sys_path = std::env::split_paths(&orig_path)
+        .filter(|d| !d.join("pv").is_file())
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    let makefile = Path::new(env!("CARGO_MANIFEST_DIR")).join("Makefile");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let run = |path_env: &str| {
+        std::process::Command::new(&make_bin)
+            .arg("-f")
+            .arg(&makefile)
+            .arg("contracts")
+            .current_dir(tmp.path())
+            .env("PATH", path_env)
+            .output()
+            .expect("spawn make")
+    };
+
+    // 1. Zero contract YAML files -> anti-vacuity failure
+    let empty_out = run(&sys_path);
+    assert!(!empty_out.status.success());
+    assert!(String::from_utf8_lossy(&empty_out.stderr).contains("No contract YAML files"));
+
+    // 2. Contract YAML present, pv missing -> missing-pv failure
+    fs::create_dir(tmp.path().join("contracts")).unwrap();
+    fs::write(tmp.path().join("contracts/sample.yaml"), "metadata: {}\n").unwrap();
+    let no_pv = run(&sys_path);
+    assert!(!no_pv.status.success());
+    assert!(String::from_utf8_lossy(&no_pv.stderr).contains("pv CLI not found"));
+
+    // 3. Stub pv succeeds -> make contracts exits 0
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let pv = bin.join("pv");
+    fs::write(&pv, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&pv, fs::Permissions::from_mode(0o755)).unwrap();
+    let ok = run(&format!("{}:{sys_path}", bin.display()));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
 }
