@@ -428,18 +428,20 @@ quality-gates: lint-check fmt-check test-fast coverage ## Run all quality gates 
 # PROVABLE CONTRACTS
 # ============================================================================
 contracts: ## Verify provable-contracts YAML corpus (pv lint + pv obligations)
-	@set -euo pipefail; \
-	shopt -s nullglob; \
-	files=(contracts/*.yaml); \
-	if [ "$${#files[@]}" -eq 0 ]; then \
+	@set -eu; \
+	count=0; \
+	for f in contracts/*.yaml; do \
+		[ -f "$$f" ] && count=$$((count + 1)); \
+	done; \
+	if [ "$$count" -eq 0 ]; then \
 		printf '%s\n' "❌ No contract YAML files found under contracts/" >&2; \
 		exit 1; \
 	fi; \
 	command -v pv >/dev/null 2>&1 || { printf '%s\n' "❌ pv CLI not found in PATH" >&2; exit 1; }; \
-	printf '📜 Verifying %d contracts with pv...\n' "$${#files[@]}"; \
+	printf '📜 Verifying %d contracts with pv...\n' "$$count"; \
 	pv lint contracts; \
 	pv obligations .; \
-	printf '✅ All %d contracts verified!\n' "$${#files[@]}"
+	printf '✅ All %d contracts verified!\n' "$$count"
 
 # ============================================================================
 # PMAT INTEGRATION

@@ -15,14 +15,67 @@ fn strip_section_header<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     (rest.is_empty() || rest.starts_with([' ', '\t'])).then_some(rest)
 }
 
-fn is_inline_non_empty(rest: &str) -> bool {
-    let inline = rest.split('#').next().map_or("", str::trim);
-    !inline.is_empty() && inline != "{}" && inline != "[]"
+/// Strips a trailing `# ...` YAML comment outside single/double-quoted scalars.
+fn strip_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_double => escaped = true,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single
+                && !in_double
+                && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) =>
+            {
+                return s[..i].trim();
+            }
+            _ => {}
+        }
+    }
+    s.trim()
 }
 
-fn is_content_line(line: &str) -> bool {
+fn is_empty_yaml_value(val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() || matches!(v, "~" | "null" | "Null" | "NULL" | "''" | "\"\"") {
+        return true;
+    }
+    if let Some(inner) = v.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return inner.trim().is_empty();
+    }
+    if let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.trim().is_empty();
+    }
+    false
+}
+
+fn is_block_scalar_indicator(val: &str) -> bool {
+    let Some(rest) = val.trim().strip_prefix(['|', '>']) else {
+        return false;
+    };
+    rest.bytes().all(|b| matches!(b, b'+' | b'-' | b'1'..=b'9'))
+}
+
+fn is_blank_or_comment(line: &str) -> bool {
     let trimmed = line.trim();
-    !trimmed.is_empty() && !trimmed.starts_with('#')
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+fn is_section_body_line(line: &str) -> bool {
+    line.starts_with([' ', '\t'])
+        || line == "-"
+        || line.starts_with("- ")
+        || line.starts_with("-\t")
+}
+
+fn line_has_non_empty_content(line: &str) -> bool {
+    let stripped = strip_yaml_comment(line);
+    !is_empty_yaml_value(stripped)
 }
 
 fn has_non_empty_section(content: &str, section: &str) -> bool {
@@ -31,10 +84,13 @@ fn has_non_empty_section(content: &str, section: &str) -> bool {
     let Some(rest) = lines.find_map(|l| strip_section_header(l, &prefix)) else {
         return false;
     };
-    is_inline_non_empty(rest)
-        || lines
-            .take_while(|l| !is_content_line(l) || l.starts_with([' ', '\t']))
-            .any(|l| is_content_line(l) && l.starts_with([' ', '\t']))
+    let inline = strip_yaml_comment(rest);
+    if !is_empty_yaml_value(inline) && !is_block_scalar_indicator(inline) {
+        return true;
+    }
+    lines
+        .take_while(|l| is_blank_or_comment(l) || is_section_body_line(l))
+        .any(|l| !is_blank_or_comment(l) && line_has_non_empty_content(l))
 }
 
 fn validate_contract_yaml(name: &str, content: &str) -> Result<(), String> {
@@ -84,19 +140,115 @@ fn contracts_corpus_satisfies_required_sections_and_anti_vacuity() -> Result<(),
 }
 
 #[test]
-fn validator_rejects_missing_or_empty_sections_mutant_kill() {
-    let valid = "metadata:\n  version: \"1.0.0\"\nequations:\n  eq1:\n    formula: \"x\"\nfalsification_tests:\n  - id: FALSIFY-001\n";
-    assert!(validate_contract_yaml("valid.yaml", valid).is_ok());
-
-    let cases = [
-        ("empty.yaml", ""),
-        ("no-meta.yaml", "equations:\n  eq1:\n    formula: \"x\"\nfalsification_tests:\n  - id: FALSIFY-001\n"),
-        ("no-eq.yaml", "metadata:\n  version: \"1.0.0\"\nfalsification_tests:\n  - id: FALSIFY-001\n"),
-        ("empty-eq.yaml", "metadata:\n  version: \"1.0.0\"\nequations:\nfalsification_tests:\n  - id: FALSIFY-001\n"),
-        ("empty-falsify.yaml", "metadata:\n  version: \"1.0.0\"\nequations:\n  eq1:\n    formula: \"x\"\nfalsification_tests: []\n"),
+fn validator_accepts_valid_yaml_edge_cases() {
+    let valid_cases = [
+        (
+            "standard.yaml",
+            "metadata:\n  version: \"1.0.0\"\nequations:\n  eq1:\n    formula: \"x\"\nfalsification_tests:\n  - id: FALSIFY-001\n",
+        ),
+        (
+            "col0-seq.yaml",
+            "metadata:\n  version: \"1.0.0\"\nequations:\n  eq1:\n    formula: \"x\"\nfalsification_tests:\n- id: FALSIFY-001\n",
+        ),
+        (
+            "quoted-hash.yaml",
+            "metadata: \"#\"\nequations: |\n  x = 1\nfalsification_tests:\n- id: F-1\n",
+        ),
+        (
+            "crlf.yaml",
+            "metadata:\r\n  version: \"1.0.0\"\r\nequations:\r\n  eq1: x\r\nfalsification_tests:\r\n  - id: F-1\r\n",
+        ),
     ];
-    for (name, yaml) in cases {
-        assert!(validate_contract_yaml(name, yaml).is_err(), "{name}");
+    for (name, yaml) in valid_cases {
+        assert!(validate_contract_yaml(name, yaml).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn validator_rejects_missing_or_empty_sections_mutant_kill() {
+    let base = "metadata:\n  version: \"1.0.0\"\nequations:\n  eq1:\n    formula: \"x\"\n";
+    let invalid_cases = [
+        ("empty.yaml", "".to_string()),
+        (
+            "no-meta.yaml",
+            "equations:\n  eq1: x\nfalsification_tests:\n- id: F-1\n".to_string(),
+        ),
+        (
+            "no-eq.yaml",
+            "metadata:\n  v: 1\nfalsification_tests:\n- id: F-1\n".to_string(),
+        ),
+        (
+            "empty-eq.yaml",
+            "metadata:\n  v: 1\nequations:\nfalsification_tests:\n- id: F-1\n".to_string(),
+        ),
+        (
+            "empty-list.yaml",
+            format!("{base}falsification_tests: []\n"),
+        ),
+        (
+            "spaced-list.yaml",
+            format!("{base}falsification_tests: [ ]\n"),
+        ),
+        (
+            "empty-map.yaml",
+            format!("{base}falsification_tests: {{}}\n"),
+        ),
+        (
+            "spaced-map.yaml",
+            format!("{base}falsification_tests: {{ }}\n"),
+        ),
+        ("tilde-null.yaml", format!("{base}falsification_tests: ~\n")),
+        (
+            "null-lower.yaml",
+            format!("{base}falsification_tests: null\n"),
+        ),
+        (
+            "null-cap.yaml",
+            format!("{base}falsification_tests: Null\n"),
+        ),
+        (
+            "null-upper.yaml",
+            format!("{base}falsification_tests: NULL\n"),
+        ),
+        (
+            "empty-squote.yaml",
+            format!("{base}falsification_tests: ''\n"),
+        ),
+        (
+            "empty-dquote.yaml",
+            format!("{base}falsification_tests: \"\"\n"),
+        ),
+        (
+            "tab-comment.yaml",
+            format!("{base}falsification_tests:\t# empty\n"),
+        ),
+        (
+            "comment-only.yaml",
+            format!("{base}falsification_tests:\n  # just a comment\n"),
+        ),
+        (
+            "block-empty-map.yaml",
+            format!("{base}falsification_tests:\n  {{}}\n"),
+        ),
+        (
+            "block-empty-null.yaml",
+            format!("{base}falsification_tests:\n  null\n"),
+        ),
+        (
+            "empty-block-scalar.yaml",
+            format!("{base}falsification_tests: |\n"),
+        ),
+        (
+            "indented-header.yaml",
+            format!("{base}  falsification_tests:\n    - id: F-1\n"),
+        ),
+        (
+            "prefix-key.yaml",
+            format!("{base}falsification_tests_extra:\n  - id: F-1\n"),
+        ),
+    ];
+    for (name, yaml) in invalid_cases {
+        assert!(validate_contract_yaml(name, &yaml).is_err(), "{name}");
     }
 }
 
