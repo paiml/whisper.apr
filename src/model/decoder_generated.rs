@@ -1904,6 +1904,37 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    fn build_moonshine_blocks(
+        d_model: usize,
+        n_heads: usize,
+        n_layers: usize,
+        kv_heads: usize,
+    ) -> Option<(Vec<MoonshineDecoderBlock>, RotaryEmbedding, LayerNormNoBias)> {
+        let head_dim = d_model / n_heads;
+        // HF Moonshine config: intermediate_size = 4 * hidden_size
+        let intermediate_size = d_model * 4;
+        let mut moon_blocks = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            moon_blocks.push(
+                MoonshineDecoderBlock::new(d_model, n_heads, kv_heads, intermediate_size).ok()?,
+            );
+        }
+        // Moonshine partial_rotary_factor=0.9: rotate first 32 of 36 head dims
+        let rotary_dim = (head_dim as f64 * 0.9).floor() as usize;
+        // Ensure rotary_dim is even (required for sin/cos pairs)
+        let rotary_dim = rotary_dim - (rotary_dim % 2);
+        // RoPE uses padded head_dim (36→40) so it accepts padded Q/K
+        let padded_hd = head_dim.div_ceil(8) * 8;
+        let rope_emb = RotaryEmbedding::new(RopeConfig {
+            head_dim: padded_hd,
+            base: 10000.0,
+            max_seq_len: 2048,
+            rotary_dim: Some(rotary_dim),
+        })
+        .ok()?;
+        Some((moon_blocks, rope_emb, LayerNormNoBias::new(d_model)))
+    }
+
     /// Create a new decoder from model configuration
     ///
     /// Dispatches based on `config.positional_encoding` and `config.attention_type`:
@@ -1928,42 +1959,12 @@ impl Decoder {
                 (blocks, Vec::new(), None, None)
             }
             AttentionType::Gqa { kv_heads } => {
-                // Moonshine: MHA + MLP + RoPE decoder blocks
-                let head_dim = d_model / n_heads;
-                // HF Moonshine config: intermediate_size = 4 * hidden_size
-                let intermediate_size = d_model * 4;
-                let mut moon_blocks = Vec::with_capacity(n_layers);
-                for _ in 0..n_layers {
-                    match MoonshineDecoderBlock::new(
-                        d_model,
-                        n_heads,
-                        kv_heads as usize,
-                        intermediate_size,
-                    ) {
-                        Ok(block) => moon_blocks.push(block),
-                        Err(_) => return Self::fallback_decoder(config),
-                    }
-                }
-                // Moonshine partial_rotary_factor=0.9: rotate first 32 of 36 head dims
-                let rotary_dim = (head_dim as f64 * 0.9).floor() as usize;
-                // Ensure rotary_dim is even (required for sin/cos pairs)
-                let rotary_dim = rotary_dim - (rotary_dim % 2);
-                // RoPE uses padded head_dim (36→40) so it accepts padded Q/K
-                let padded_hd = head_dim.div_ceil(8) * 8;
-                let Ok(rope_emb) = RotaryEmbedding::new(RopeConfig {
-                    head_dim: padded_hd,
-                    base: 10000.0,
-                    max_seq_len: 2048,
-                    rotary_dim: Some(rotary_dim),
-                }) else {
+                let Some((moon_blocks, rope_emb, ln_rms)) =
+                    Self::build_moonshine_blocks(d_model, n_heads, n_layers, kv_heads as usize)
+                else {
                     return Self::fallback_decoder(config);
                 };
-                (
-                    Vec::new(),
-                    moon_blocks,
-                    Some(rope_emb),
-                    Some(LayerNormNoBias::new(d_model)),
-                )
+                (Vec::new(), moon_blocks, Some(rope_emb), Some(ln_rms))
             }
         };
 
@@ -3817,28 +3818,12 @@ impl Decoder {
         })
     }
 
-    /// Forward pass for a batch of sequences with fused QKV and vocab matmuls (pv:batched-beam-search-v1)
-    pub fn forward_one_batch_fused(
+    fn embed_batch_tokens(
         &self,
         tokens: &[u32],
-        encoder_outputs: &[Vec<f32>],
-        cache: &mut BatchDecoderCache,
-    ) -> WhisperResult<BatchDecoderOutput> {
-        let batch_size = cache.batch_size();
-
-        if tokens.len() != batch_size {
-            return Err(WhisperError::Model(format!(
-                "token count doesn't match batch size"
-            )));
-        }
-        if encoder_outputs.len() != batch_size {
-            return Err(WhisperError::Model(format!(
-                "encoder count doesn't match batch size"
-            )));
-        }
-
-        // 1. Embed tokens
-        let mut x = vec![0.0_f32; batch_size * self.d_model];
+        cache: &BatchDecoderCache,
+    ) -> WhisperResult<Vec<f32>> {
+        let mut x = vec![0.0_f32; tokens.len() * self.d_model];
         for (i, &token) in tokens.iter().enumerate() {
             if token as usize >= self.n_vocab {
                 return Err(WhisperError::Model(format!("token {} out of range", token)));
@@ -3848,166 +3833,194 @@ impl Decoder {
             x[out_start..out_start + self.d_model]
                 .copy_from_slice(&self.token_embedding[emb_start..emb_start + self.d_model]);
 
-            // Add positional embedding
             let item_cache = cache
                 .get_cache(i)
                 .ok_or_else(|| WhisperError::Model("cache must exist for beam".to_string()))?;
             let pos = item_cache.seq_len();
             if pos >= self.max_len {
-                return Err(WhisperError::Model(format!("cache position exceeds max")));
+                return Err(WhisperError::Model(
+                    "cache position exceeds max".to_string(),
+                ));
             }
             let pos_start = pos * self.d_model;
             for d in 0..self.d_model {
                 x[out_start + d] += self.positional_embedding[pos_start + d];
             }
         }
+        Ok(x)
+    }
 
+    fn apply_layer_norm_batch(
+        ln: &LayerNorm,
+        x: &[f32],
+        d_model: usize,
+        batch_size: usize,
+        out: &mut [f32],
+    ) -> WhisperResult<()> {
+        for i in 0..batch_size {
+            let start = i * d_model;
+            ln.forward_into(&x[start..start + d_model], &mut out[start..start + d_model])?;
+        }
+        Ok(())
+    }
+
+    fn forward_batch_block_fused(
+        &self,
+        layer_idx: usize,
+        block: &DecoderBlock,
+        x: &mut [f32],
+        encoder_outputs: &[Vec<f32>],
+        cache: &mut BatchDecoderCache,
+        qkv_batch: &mut [f32],
+        attn_out_batch: &mut [f32],
+        q_batch: &mut [f32],
+    ) -> WhisperResult<()> {
+        let batch_size = cache.batch_size();
+        let mut normed = vec![0.0_f32; batch_size * self.d_model];
+        Self::apply_layer_norm_batch(&block.ln1, x, self.d_model, batch_size, &mut normed)?;
+        block
+            .self_attn
+            .forward_qkv_batch_into(&normed, batch_size, qkv_batch)?;
+
+        for i in 0..batch_size {
+            let start = i * 3 * self.d_model;
+            let q_i = &qkv_batch[start..start + self.d_model];
+            let k_i = &qkv_batch[start + self.d_model..start + 2 * self.d_model];
+            let v_i = &qkv_batch[start + 2 * self.d_model..start + 3 * self.d_model];
+
+            let item_cache = cache
+                .get_cache_mut(i)
+                .ok_or_else(|| WhisperError::Model("cache must exist for beam".to_string()))?;
+            item_cache.self_attn_cache[layer_idx].append(k_i, v_i)?;
+            let k_full = item_cache.self_attn_cache[layer_idx].get_key();
+            let v_full = item_cache.self_attn_cache[layer_idx].get_value();
+
+            let attn_out_i =
+                self.compute_attention_cached(&block.self_attn, q_i, k_full, v_full)?;
+            let out_start = i * self.d_model;
+            attn_out_batch[out_start..out_start + self.d_model].copy_from_slice(&attn_out_i);
+        }
+
+        let mut attn_proj = vec![0.0_f32; batch_size * self.d_model];
+        block
+            .self_attn
+            .w_o()
+            .forward_simd_into(attn_out_batch, batch_size, &mut attn_proj)?;
+        for (a, b) in x.iter_mut().zip(attn_proj.iter()) {
+            *a += b;
+        }
+
+        Self::apply_layer_norm_batch(&block.ln2, x, self.d_model, batch_size, &mut normed)?;
+        block
+            .cross_attn
+            .w_q()
+            .forward_simd_into(&normed, batch_size, q_batch)?;
+
+        for i in 0..batch_size {
+            let item_cache = cache
+                .get_cache_mut(i)
+                .ok_or_else(|| WhisperError::Model("cache must exist for beam".to_string()))?;
+            let q_i = &q_batch[i * self.d_model..(i + 1) * self.d_model];
+            let attn_out_i = if !item_cache.cross_attn_cached
+                || item_cache.cross_attn_cache[layer_idx].is_empty()
+            {
+                let enc_len = encoder_outputs[i].len() / self.d_model;
+                let k_enc = block
+                    .cross_attn
+                    .w_k()
+                    .forward_simd(&encoder_outputs[i], enc_len)?;
+                let v_enc = block
+                    .cross_attn
+                    .w_v()
+                    .forward_simd(&encoder_outputs[i], enc_len)?;
+                item_cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
+                self.compute_attention_cached(&block.cross_attn, q_i, &k_enc, &v_enc)?
+            } else {
+                let k_cached = item_cache.cross_attn_cache[layer_idx].get_key();
+                let v_cached = item_cache.cross_attn_cache[layer_idx].get_value();
+                self.compute_attention_cached(&block.cross_attn, q_i, k_cached, v_cached)?
+            };
+            let out_start = i * self.d_model;
+            attn_out_batch[out_start..out_start + self.d_model].copy_from_slice(&attn_out_i);
+        }
+
+        block
+            .cross_attn
+            .w_o()
+            .forward_simd_into(attn_out_batch, batch_size, &mut attn_proj)?;
+        for (a, b) in x.iter_mut().zip(attn_proj.iter()) {
+            *a += b;
+        }
+
+        Self::apply_layer_norm_batch(&block.ln3, x, self.d_model, batch_size, &mut normed)?;
+        let mut ffn_hidden = vec![0.0_f32; batch_size * block.ffn.d_ff];
+        let mut ffn_out = vec![0.0_f32; batch_size * self.d_model];
+        block
+            .ffn
+            .forward_into(&normed, &mut ffn_hidden, &mut ffn_out)?;
+        for (a, b) in x.iter_mut().zip(ffn_out.iter()) {
+            *a += b;
+        }
+        Ok(())
+    }
+
+    /// Forward pass for a batch of sequences with fused QKV and vocab matmuls (pv:batched-beam-search-v1)
+    pub fn forward_one_batch_fused(
+        &self,
+        tokens: &[u32],
+        encoder_outputs: &[Vec<f32>],
+        cache: &mut BatchDecoderCache,
+    ) -> WhisperResult<BatchDecoderOutput> {
+        let batch_size = cache.batch_size();
+        if tokens.len() != batch_size {
+            return Err(WhisperError::Model(
+                "token count doesn't match batch size".to_string(),
+            ));
+        }
+        if encoder_outputs.len() != batch_size {
+            return Err(WhisperError::Model(
+                "encoder count doesn't match batch size".to_string(),
+            ));
+        }
+
+        let mut x = self.embed_batch_tokens(tokens, cache)?;
         let mut qkv_batch = vec![0.0_f32; batch_size * 3 * self.d_model];
         let mut attn_out_batch = vec![0.0_f32; batch_size * self.d_model];
         let mut q_batch = vec![0.0_f32; batch_size * self.d_model];
 
-        // 2. Decoder blocks
         for (layer_idx, block) in self.blocks.iter().enumerate() {
-            // Self Attention
-            let mut normed = vec![0.0_f32; batch_size * self.d_model];
-            for i in 0..batch_size {
-                let start = i * self.d_model;
-                block.ln1.forward_into(
-                    &x[start..start + self.d_model],
-                    &mut normed[start..start + self.d_model],
-                )?;
-            }
-
-            // Single Matmul QKV
-            block
-                .self_attn
-                .forward_qkv_batch_into(&normed, batch_size, &mut qkv_batch)?;
-
-            // Per-beam attention
-            for i in 0..batch_size {
-                let start = i * 3 * self.d_model;
-                let q_i = &qkv_batch[start..start + self.d_model];
-                let k_i = &qkv_batch[start + self.d_model..start + 2 * self.d_model];
-                let v_i = &qkv_batch[start + 2 * self.d_model..start + 3 * self.d_model];
-
-                let item_cache = cache
-                    .get_cache_mut(i)
-                    .ok_or_else(|| WhisperError::Model("cache must exist for beam".to_string()))?;
-                item_cache.self_attn_cache[layer_idx].append(k_i, v_i)?;
-                let k_full = item_cache.self_attn_cache[layer_idx].get_key();
-                let v_full = item_cache.self_attn_cache[layer_idx].get_value();
-
-                let attn_out_i =
-                    self.compute_attention_cached(&block.self_attn, q_i, k_full, v_full)?;
-                let out_start = i * self.d_model;
-                attn_out_batch[out_start..out_start + self.d_model].copy_from_slice(&attn_out_i);
-            }
-
-            let mut attn_proj = vec![0.0_f32; batch_size * self.d_model];
-            block
-                .self_attn
-                .w_o()
-                .forward_simd_into(&attn_out_batch, batch_size, &mut attn_proj)?;
-            for (a, b) in x.iter_mut().zip(attn_proj.iter()) {
-                *a += b;
-            }
-
-            // Cross Attention
-            for i in 0..batch_size {
-                let start = i * self.d_model;
-                block.ln2.forward_into(
-                    &x[start..start + self.d_model],
-                    &mut normed[start..start + self.d_model],
-                )?;
-            }
-
-            block
-                .cross_attn
-                .w_q()
-                .forward_simd_into(&normed, batch_size, &mut q_batch)?;
-
-            for i in 0..batch_size {
-                let item_cache = cache
-                    .get_cache_mut(i)
-                    .ok_or_else(|| WhisperError::Model("cache must exist for beam".to_string()))?;
-                let q_i = &q_batch[i * self.d_model..(i + 1) * self.d_model];
-                let attn_out_i = if !item_cache.cross_attn_cached
-                    || item_cache.cross_attn_cache[layer_idx].is_empty()
-                {
-                    let enc_len = encoder_outputs[i].len() / self.d_model;
-                    let k_enc = block
-                        .cross_attn
-                        .w_k()
-                        .forward_simd(&encoder_outputs[i], enc_len)?;
-                    let v_enc = block
-                        .cross_attn
-                        .w_v()
-                        .forward_simd(&encoder_outputs[i], enc_len)?;
-                    item_cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
-                    self.compute_attention_cached(&block.cross_attn, q_i, &k_enc, &v_enc)?
-                } else {
-                    let k_cached = item_cache.cross_attn_cache[layer_idx].get_key();
-                    let v_cached = item_cache.cross_attn_cache[layer_idx].get_value();
-                    self.compute_attention_cached(&block.cross_attn, q_i, k_cached, v_cached)?
-                };
-                let out_start = i * self.d_model;
-                attn_out_batch[out_start..out_start + self.d_model].copy_from_slice(&attn_out_i);
-            }
-
-            block.cross_attn.w_o().forward_simd_into(
-                &attn_out_batch,
-                batch_size,
-                &mut attn_proj,
+            self.forward_batch_block_fused(
+                layer_idx,
+                block,
+                &mut x,
+                encoder_outputs,
+                cache,
+                &mut qkv_batch,
+                &mut attn_out_batch,
+                &mut q_batch,
             )?;
-            for (a, b) in x.iter_mut().zip(attn_proj.iter()) {
-                *a += b;
-            }
-
-            // FFN
-            for i in 0..batch_size {
-                let start = i * self.d_model;
-                block.ln3.forward_into(
-                    &x[start..start + self.d_model],
-                    &mut normed[start..start + self.d_model],
-                )?;
-            }
-
-            let mut ffn_hidden = vec![0.0_f32; batch_size * block.ffn.d_ff];
-            let mut ffn_out = vec![0.0_f32; batch_size * self.d_model];
-            block
-                .ffn
-                .forward_into(&normed, &mut ffn_hidden, &mut ffn_out)?;
-            for (a, b) in x.iter_mut().zip(ffn_out.iter()) {
-                *a += b;
-            }
         }
 
         for i in 0..batch_size {
             let item_cache = cache
                 .get_cache_mut(i)
                 .ok_or_else(|| WhisperError::Model("cache must exist for beam".to_string()))?;
-            if !item_cache.cross_attn_cached {
-                item_cache.cross_attn_cached = true;
-            }
+            item_cache.cross_attn_cached = true;
         }
 
         let mut final_normed = vec![0.0_f32; batch_size * self.d_model];
-        for i in 0..batch_size {
-            let start = i * self.d_model;
-            self.ln_post.forward_into(
-                &x[start..start + self.d_model],
-                &mut final_normed[start..start + self.d_model],
-            )?;
-        }
+        Self::apply_layer_norm_batch(
+            &self.ln_post,
+            &x,
+            self.d_model,
+            batch_size,
+            &mut final_normed,
+        )?;
 
-        // Single Matmul Vocab
         let logits_flat = self.project_to_vocab(&final_normed, batch_size);
-
-        let mut logits = Vec::with_capacity(batch_size);
-        for i in 0..batch_size {
-            let start = i * self.n_vocab;
-            logits.push(logits_flat[start..start + self.n_vocab].to_vec());
-        }
+        let logits = (0..batch_size)
+            .map(|i| logits_flat[i * self.n_vocab..(i + 1) * self.n_vocab].to_vec())
+            .collect();
 
         Ok(BatchDecoderOutput {
             logits,
@@ -4287,6 +4300,82 @@ impl Default for WhisperSpeculativeConfig {
 
 #[cfg(feature = "realizar-inference")]
 impl Decoder {
+    fn speculative_draft_tokens(
+        draft_decoder: &Decoder,
+        encoder_output: &[f32],
+        start_token: u32,
+        config: &WhisperSpeculativeConfig,
+        draft_cache: &mut DecoderKVCache,
+        draft_scratch: &mut DecoderScratch,
+    ) -> WhisperResult<Vec<u32>> {
+        let mut draft_tokens = Vec::with_capacity(config.lookahead);
+        let mut current_token = start_token;
+        for _ in 0..config.lookahead {
+            let draft_logits = draft_decoder.forward_one_with_scratch(
+                current_token,
+                encoder_output,
+                draft_cache,
+                draft_scratch,
+            )?;
+            let (next_token, _prob) = sample_with_prob(&draft_logits);
+            draft_tokens.push(next_token);
+            if next_token == config.eos_token {
+                break;
+            }
+            current_token = next_token;
+        }
+        Ok(draft_tokens)
+    }
+
+    fn speculative_verify_draft(
+        &self,
+        draft_decoder: &Decoder,
+        encoder_output: &[f32],
+        draft_tokens: &[u32],
+        config: &WhisperSpeculativeConfig,
+        tokens: &mut Vec<u32>,
+        draft_cache: &mut DecoderKVCache,
+        target_cache: &mut DecoderKVCache,
+        draft_scratch: &mut DecoderScratch,
+        target_scratch: &mut DecoderScratch,
+    ) -> WhisperResult<bool> {
+        for (i, &draft_token) in draft_tokens.iter().enumerate() {
+            let prev_token = if i == 0 {
+                *tokens
+                    .last()
+                    .ok_or_else(|| WhisperError::Model("empty token sequence".into()))?
+            } else {
+                draft_tokens[i - 1]
+            };
+            let target_logits = self.forward_one_with_scratch(
+                prev_token,
+                encoder_output,
+                target_cache,
+                target_scratch,
+            )?;
+            let (target_token, _target_prob) = sample_with_prob(&target_logits);
+            if draft_token == target_token {
+                tokens.push(draft_token);
+                if draft_token == config.eos_token {
+                    return Ok(true);
+                }
+                continue;
+            }
+            tokens.push(target_token);
+            draft_cache.clear();
+            for &t in &tokens[..tokens.len() - 1] {
+                let _ = draft_decoder.forward_one_with_scratch(
+                    t,
+                    encoder_output,
+                    draft_cache,
+                    draft_scratch,
+                )?;
+            }
+            return Ok(target_token == config.eos_token);
+        }
+        Ok(false)
+    }
+
     /// Generate tokens using speculative decoding with a draft model
     ///
     /// Uses a smaller (faster) draft model to generate candidate tokens,
@@ -4311,10 +4400,8 @@ impl Decoder {
         let mut target_cache = self.create_kv_cache();
         let mut draft_scratch = draft_decoder.create_decoder_scratch();
         let mut target_scratch = self.create_decoder_scratch();
-
         let mut tokens = initial_tokens.to_vec();
 
-        // Prime both caches with initial tokens (using scratch buffers)
         for &token in initial_tokens {
             let _ = draft_decoder.forward_one_with_scratch(
                 token,
@@ -4330,98 +4417,36 @@ impl Decoder {
             )?;
         }
 
-        // Main speculative decoding loop
         while tokens.len() < config.max_tokens {
-            // Phase 1: Draft model generates K speculative tokens
-            let mut draft_tokens = Vec::with_capacity(config.lookahead);
-            let mut draft_probs = Vec::with_capacity(config.lookahead);
-            let mut current_token = *tokens
+            let start_token = *tokens
                 .last()
                 .ok_or_else(|| WhisperError::Model("empty token sequence".into()))?;
-
-            for _ in 0..config.lookahead {
-                let draft_logits = draft_decoder.forward_one_with_scratch(
-                    current_token,
-                    encoder_output,
-                    &mut draft_cache,
-                    &mut draft_scratch,
-                )?;
-
-                // Greedy sample from draft
-                let (next_token, prob) = sample_with_prob(&draft_logits);
-
-                if next_token == config.eos_token {
-                    draft_tokens.push(next_token);
-                    draft_probs.push(prob);
-                    break;
-                }
-
-                draft_tokens.push(next_token);
-                draft_probs.push(prob);
-                current_token = next_token;
-            }
-
+            let draft_tokens = Self::speculative_draft_tokens(
+                draft_decoder,
+                encoder_output,
+                start_token,
+                config,
+                &mut draft_cache,
+                &mut draft_scratch,
+            )?;
             if draft_tokens.is_empty() {
                 break;
             }
-
-            // Phase 2: Target model verifies draft tokens sequentially
-            let mut accepted_count = 0;
-            for (i, &draft_token) in draft_tokens.iter().enumerate() {
-                let prev_token = if i == 0 {
-                    *tokens
-                        .last()
-                        .ok_or_else(|| WhisperError::Model("empty token sequence".into()))?
-                } else {
-                    draft_tokens[i - 1]
-                };
-
-                let target_logits = self.forward_one_with_scratch(
-                    prev_token,
-                    encoder_output,
-                    &mut target_cache,
-                    &mut target_scratch,
-                )?;
-                let (target_token, target_prob) = sample_with_prob(&target_logits);
-
-                // Accept if tokens match
-                if draft_token == target_token {
-                    tokens.push(draft_token);
-                    accepted_count += 1;
-
-                    if draft_token == config.eos_token {
-                        return Ok(tokens);
-                    }
-                } else {
-                    // Rejection: use target model's choice instead
-                    tokens.push(target_token);
-
-                    // Rollback draft cache to match target
-                    draft_cache.clear();
-                    for &t in &tokens[..tokens.len() - 1] {
-                        let _ = draft_decoder.forward_one_with_scratch(
-                            t,
-                            encoder_output,
-                            &mut draft_cache,
-                            &mut draft_scratch,
-                        )?;
-                    }
-
-                    if target_token == config.eos_token {
-                        return Ok(tokens);
-                    }
-                    break;
-                }
-
-                let _ = target_prob;
-                let _ = draft_probs[i];
-            }
-
-            if accepted_count < draft_tokens.len() {
-                // Cache was rolled back above, continue from rejection point
+            let hit_eos = self.speculative_verify_draft(
+                draft_decoder,
+                encoder_output,
+                &draft_tokens,
+                config,
+                &mut tokens,
+                &mut draft_cache,
+                &mut target_cache,
+                &mut draft_scratch,
+                &mut target_scratch,
+            )?;
+            if hit_eos {
+                return Ok(tokens);
             }
         }
-
         Ok(tokens)
     }
 }
@@ -4451,6 +4476,14 @@ fn sample_with_prob(logits: &[f32]) -> (u32, f32) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Shared immutable tiny decoder for read-only tests (~105 MiB once instead of
+    /// allocating 15+ concurrent 80 MiB token embeddings across test threads).
+    fn shared_tiny_decoder() -> &'static Decoder {
+        static DECODER: std::sync::LazyLock<Decoder> =
+            std::sync::LazyLock::new(|| create_decoder_with_test_weights(&ModelConfig::tiny()));
+        &DECODER
+    }
 
     /// Create a decoder with non-zero weights for testing cross-attention.
     /// Uses deterministic pseudo-random initialization based on index.
@@ -6247,7 +6280,7 @@ mod tests {
         // If cross-attention is broken, the decoder will produce identical outputs
         // regardless of the encoder input.
         let config = ModelConfig::tiny();
-        let decoder = create_decoder_with_test_weights(&config);
+        let decoder = shared_tiny_decoder();
 
         let tokens = vec![0_u32, 1, 2]; // Same tokens for both
 
@@ -6275,7 +6308,7 @@ mod tests {
     fn test_cross_attention_output_varies_with_encoder() {
         // More rigorous test: varying encoder should produce varied logits
         let config = ModelConfig::tiny();
-        let decoder = create_decoder_with_test_weights(&config);
+        let decoder = shared_tiny_decoder();
 
         let tokens = vec![50257_u32]; // SOT token
 
@@ -6547,7 +6580,7 @@ mod tests {
         fn test_decoder_create_paged_kv_cache() {
             // Test: Decoder can create a PagedDecoderKVCache
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let cache = decoder.create_paged_kv_cache(64);
             assert_eq!(cache.num_layers(), config.n_text_layer as usize);
@@ -6558,7 +6591,7 @@ mod tests {
         fn test_decoder_forward_one_paged_matches_baseline() {
             // EXTREME TDD: forward_one_paged must match forward_one exactly
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
@@ -6594,7 +6627,7 @@ mod tests {
         fn test_decoder_generate_paged_matches_baseline() {
             // EXTREME TDD: generate_paged must produce identical tokens to generate
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
@@ -6623,7 +6656,7 @@ mod tests {
         fn test_decoder_generate_paged_memory_efficiency() {
             // Test: Paged cache uses less memory than baseline for short sequences
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let n_layers = config.n_text_layer as usize;
@@ -6660,7 +6693,7 @@ mod tests {
         fn test_decoder_generate_paged_multi_sequence() {
             // Test: Can run multiple independent sequences with paged cache
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
 
@@ -6864,7 +6897,7 @@ mod tests {
         fn test_decoder_forward_one_fused() {
             // Test: forward_one_fused works for incremental decoding
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
@@ -6890,7 +6923,7 @@ mod tests {
         fn test_batched_beam_search_independence() {
             // FALSIFY-BAT-BEAM-001: Independent histories
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
             let d_model = config.n_text_state as usize;
 
             let batch_size = 2;
@@ -6970,13 +7003,13 @@ mod tests {
         fn test_speculative_decoder_wrapper_new() {
             // Test: Create speculative wrapper for decoder
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
 
             let mut cache = decoder.create_kv_cache();
-            let wrapper = SpeculativeDecoderWrapper::new(&decoder, &encoder_output, &mut cache);
+            let wrapper = SpeculativeDecoderWrapper::new(decoder, &encoder_output, &mut cache);
 
             assert_eq!(wrapper.vocab_size(), config.n_vocab as usize);
             assert_eq!(wrapper.eos_token(), 50257);
@@ -6986,13 +7019,13 @@ mod tests {
         fn test_speculative_decoder_wrapper_custom_eos() {
             // Test: Set custom EOS token
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
 
             let mut cache = decoder.create_kv_cache();
-            let wrapper = SpeculativeDecoderWrapper::new(&decoder, &encoder_output, &mut cache)
+            let wrapper = SpeculativeDecoderWrapper::new(decoder, &encoder_output, &mut cache)
                 .with_eos_token(50256);
 
             assert_eq!(wrapper.eos_token(), 50256);
@@ -7001,13 +7034,13 @@ mod tests {
         #[test]
         fn test_speculative_decoder_wrapper_forward() {
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
 
             let mut cache = decoder.create_kv_cache();
-            let wrapper = SpeculativeDecoderWrapper::new(&decoder, &encoder_output, &mut cache);
+            let wrapper = SpeculativeDecoderWrapper::new(decoder, &encoder_output, &mut cache);
 
             // Forward with single token
             let tokens = [50257_u32]; // SOT token
@@ -7019,13 +7052,13 @@ mod tests {
         #[test]
         fn test_speculative_decoder_wrapper_sample() {
             let config = ModelConfig::tiny();
-            let decoder = create_decoder_with_test_weights(&config);
+            let decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
 
             let mut cache = decoder.create_kv_cache();
-            let wrapper = SpeculativeDecoderWrapper::new(&decoder, &encoder_output, &mut cache);
+            let wrapper = SpeculativeDecoderWrapper::new(decoder, &encoder_output, &mut cache);
 
             // Create simple logits (token 3 has highest)
             let mut logits = vec![-10.0_f32; 100];
@@ -7051,8 +7084,8 @@ mod tests {
         fn test_generate_speculative_short_sequence() {
             // Test: Speculative decoding generates tokens
             let config = ModelConfig::tiny();
-            let draft_decoder = create_decoder_with_test_weights(&config);
-            let target_decoder = create_decoder_with_test_weights(&config);
+            let draft_decoder = shared_tiny_decoder();
+            let target_decoder = shared_tiny_decoder();
 
             let d_model = config.n_text_state as usize;
             let encoder_output: Vec<f32> = (0..5 * d_model).map(|i| (i as f32).sin()).collect();
@@ -7067,7 +7100,7 @@ mod tests {
 
             let tokens = target_decoder
                 .generate_speculative(
-                    &draft_decoder,
+                    draft_decoder,
                     &encoder_output,
                     &initial_tokens,
                     &spec_config,

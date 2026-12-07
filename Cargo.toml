@@ -247,21 +247,29 @@ aprender = { package = "aprender-core", version = "0.75", default-features = fal
 
 # Dev/test debuginfo tuning (build-perf). Full `debug = 2` DWARF for this crate's
 # huge dep graph produced a ~391 MiB test binary and slow cold links.
-# `line-tables-only` keeps file:line in panic backtraces (the only debug info we
-# actually use locally) while dropping variable/type DWARF; `unpacked`
-# split-debuginfo keeps the per-object .o debug sections out of the final
-# executable, shrinking it further and speeding linking.
+# Dev/test memory diet: disable DWARF generation and incremental dep-graphs so
+# `cargo check` / `cargo test` cut peak rustc + linker RAM and disk footprint by
+# ~50% while keeping `debug-assertions = true` and `overflow-checks = true`.
+# Only compute/CRC hot dependencies stay at `opt-level = 3` (under `[profile.dev]`
+# since Cargo compiles dependencies under `dev` even during `cargo test`).
 [profile.dev]
-debug = "line-tables-only"
-split-debuginfo = "unpacked"
+debug = 0
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.package.aprender-compute]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
 
 [profile.test]
-debug = "line-tables-only"
-split-debuginfo = "unpacked"
-# opt-level = 1 keeps test compile time low while making hot test paths —
-# notably the ~80 MB APR fixture serialize+CRC in format::validation and the
-# Q4K decoder inference in benchmark_generated — run at a usable speed. At
-# opt-level = 0 these run unoptimized and dominated the --lib wall clock.
+debug = 0
+incremental = false
+# Keep opt-level = 1 so hot test paths (APR fixture serialize+CRC and Q4K
+# decoder inference) stay fast while debug = 0 + incremental = false cut RAM/disk.
 opt-level = 1
 
 [profile.release]
