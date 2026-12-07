@@ -4,7 +4,7 @@
 use super::*;
 use crate::format::{build_whisper_metadata, AprV2ReaderRef, AprV2Writer};
 use crate::model::ModelConfig;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 // Helper: create an AprV2Writer pre-configured for tiny model
 fn test_writer() -> AprV2Writer {
@@ -13,34 +13,57 @@ fn test_writer() -> AprV2Writer {
     AprV2Writer::new(meta)
 }
 
-// Lazily-built, process-wide singletons of the six shared fixtures. The first
-// test to touch one builds it; the rest borrow the cached bytes.
-static VALID_TEST_APR: LazyLock<Vec<u8>> = LazyLock::new(build_valid_test_apr);
-static BAD_LN_APR: LazyLock<Vec<u8>> = LazyLock::new(build_bad_ln_apr);
-static MINIMAL_APR: LazyLock<Vec<u8>> = LazyLock::new(build_minimal_apr);
-static ZERO_TENSOR_APR: LazyLock<Vec<u8>> = LazyLock::new(build_zero_tensor_apr);
-static BAD_EMBEDDING_STATS_APR: LazyLock<Vec<u8>> = LazyLock::new(build_bad_embedding_stats_apr);
-static BAD_WEIGHT_STD_APR: LazyLock<Vec<u8>> = LazyLock::new(build_bad_weight_std_apr);
+// Serialize ~80 MB APR fixture construction so concurrent test threads do not
+// allocate six 240 MB temporary serialization buffers simultaneously, and keep
+// only VALID_TEST_APR (11 callers) plus a 1-slot cache for the remaining five
+// rare fault-injection fixtures (1-4 callers each) resident at once.
+static BUILD_SERIAL: Mutex<()> = Mutex::new(());
+static VALID_TEST_APR: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let _guard = BUILD_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    build_valid_test_apr()
+});
+static LAST_BAD_APR: Mutex<Option<(&'static str, Arc<Vec<u8>>)>> = Mutex::new(None);
+
+fn cached_bad_apr(key: &'static str, build: fn() -> Vec<u8>) -> Arc<Vec<u8>> {
+    let _serial = BUILD_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut slot = LAST_BAD_APR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached_key, buf)) = slot.as_ref() {
+        if *cached_key == key {
+            return Arc::clone(buf);
+        }
+    }
+    // Drop the previous ~80 MB buffer before allocating the next one.
+    *slot = None;
+    let buf = Arc::new(build());
+    *slot = Some((key, Arc::clone(&buf)));
+    buf
+}
 
 // Accessors returning the cached bytes. Names mirror the original builders so
 // each call site reads identically, just borrowing instead of rebuilding.
 fn create_valid_test_apr() -> &'static [u8] {
     &VALID_TEST_APR
 }
-fn create_bad_ln_apr() -> &'static [u8] {
-    &BAD_LN_APR
+fn create_bad_ln_apr() -> Arc<Vec<u8>> {
+    cached_bad_apr("bad_ln", build_bad_ln_apr)
 }
-fn create_minimal_apr() -> &'static [u8] {
-    &MINIMAL_APR
+fn create_minimal_apr() -> Arc<Vec<u8>> {
+    cached_bad_apr("minimal", build_minimal_apr)
 }
-fn create_zero_tensor_apr() -> &'static [u8] {
-    &ZERO_TENSOR_APR
+fn create_zero_tensor_apr() -> Arc<Vec<u8>> {
+    cached_bad_apr("zero_tensor", build_zero_tensor_apr)
 }
-fn create_bad_embedding_stats_apr() -> &'static [u8] {
-    &BAD_EMBEDDING_STATS_APR
+fn create_bad_embedding_stats_apr() -> Arc<Vec<u8>> {
+    cached_bad_apr("bad_embedding_stats", build_bad_embedding_stats_apr)
 }
-fn create_bad_weight_std_apr() -> &'static [u8] {
-    &BAD_WEIGHT_STD_APR
+fn create_bad_weight_std_apr() -> Arc<Vec<u8>> {
+    cached_bad_apr("bad_weight_std", build_bad_weight_std_apr)
 }
 
 // =========================================================================
