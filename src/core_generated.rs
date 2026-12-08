@@ -1137,7 +1137,7 @@ impl WhisperApr {
             WhisperError::Audio("mel filterbank not available (Moonshine model?)".into())
         })?;
         let mel = mel_fb
-            .compute(&audio)
+            .compute(&audio::pad_or_trim(audio, Self::CHUNK_SAMPLES))
             .map_err(|e| WhisperError::Audio(e.to_string()))?;
 
         // Mel spectrogram is computed as [frames, mels] = [3000, 80]
@@ -1511,17 +1511,6 @@ impl WhisperApr {
             }
         }
 
-        // When the timestamps together beat the best text token, the step is a
-        // timestamp.
-        let ts_mass = log_sum_exp(&logits[ts_base..]);
-        let best_text = logits[..eot]
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-        if ts_mass > best_text {
-            logits[..ts_base].fill(f32::NEG_INFINITY);
-        }
-
         // Timestamps never go backwards.
         if let Some(last_ts) = seq.iter().rev().copied().find(|&t| is_ts(t)) {
             let last_ts = last_ts as usize;
@@ -1531,6 +1520,17 @@ impl WhisperApr {
                 last_ts + 1
             };
             logits[ts_base..lower.min(n)].fill(f32::NEG_INFINITY);
+        }
+
+        // When the timestamps together beat the best text/EOT token, the step
+        // is a timestamp.
+        let ts_mass = log_sum_exp(&logits[ts_base..]);
+        let best_text = logits[..=eot]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        if ts_mass > best_text {
+            logits[..ts_base].fill(f32::NEG_INFINITY);
         }
     }
 
