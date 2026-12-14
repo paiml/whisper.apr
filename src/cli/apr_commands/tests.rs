@@ -1402,6 +1402,174 @@ fn test_run_verify_sig_no_feature() {
     }
 }
 
+// -- format-signing: sign/verify round trip, refusals, and pinned format --
+
+#[cfg(feature = "format-signing")]
+const SIGN_TEST_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+#[cfg(feature = "format-signing")]
+const SIGN_TEST_OTHER_SEED_HEX: &str =
+    "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+#[cfg(feature = "format-signing")]
+const SIGN_KAT_MESSAGE: &[u8] = b"whisper-apr format-signing KAT v1";
+/// Expected output of `run_sign` for SIGN_TEST_SEED_HEX over SIGN_KAT_MESSAGE,
+/// produced by the origin/main code (ed25519-dalek 2.2.0).
+#[cfg(feature = "format-signing")]
+const SIGN_KAT_PUBKEY_HEX: &str =
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+#[cfg(feature = "format-signing")]
+const SIGN_KAT_SIGNATURE_HEX: &str = "b47488c25752a08a46839855caa21150d2e1b4f3763eeed4316a63731517c4fd98af4cb34ce74b51eaa85e10def907d970ede3e18cfb42cd1ad9ce00ed8bb008";
+
+#[cfg(feature = "format-signing")]
+fn write_seed_file(dir: &std::path::Path, name: &str, seed_hex: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, hex::decode(seed_hex).unwrap()).unwrap();
+    path
+}
+
+/// Sign `payload` with the seed `seed_hex`; returns the signed file path.
+#[cfg(feature = "format-signing")]
+fn sign_payload_with(dir: &std::path::Path, seed_hex: &str, payload: &[u8]) -> std::path::PathBuf {
+    let key = write_seed_file(dir, "key.bin", seed_hex);
+    let model = dir.join("model.bin");
+    std::fs::write(&model, payload).unwrap();
+    let signed = dir.join("signed.bin");
+    let args = AprSignArgs {
+        file: model,
+        key,
+        output: signed.clone(),
+    };
+    let global = make_test_global(true, false);
+    run_sign(&args, &global).expect("run_sign must succeed on a valid key");
+    signed
+}
+
+/// The 32-byte public key at the tail of a signed file, written to `name`.
+#[cfg(feature = "format-signing")]
+fn pubkey_file_from_signed(
+    dir: &std::path::Path,
+    signed: &std::path::Path,
+    name: &str,
+) -> std::path::PathBuf {
+    let bytes = std::fs::read(signed).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes[bytes.len() - 32..]).unwrap();
+    path
+}
+
+/// Run `run_verify_sig`; Err carries the error text.
+#[cfg(feature = "format-signing")]
+fn run_verify(file: &std::path::Path, pubkey: Option<std::path::PathBuf>) -> Result<(), String> {
+    let args = AprVerifySigArgs {
+        file: file.to_path_buf(),
+        pubkey,
+    };
+    let global = make_test_global(true, false);
+    run_verify_sig(&args, &global)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "format-signing")]
+fn flip_byte(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    index_from_end: usize,
+) -> std::path::PathBuf {
+    let mut bytes = std::fs::read(src).unwrap();
+    let idx = bytes.len() - index_from_end;
+    bytes[idx] ^= 0x01;
+    std::fs::write(dst, &bytes).unwrap();
+    dst.to_path_buf()
+}
+
+#[cfg(feature = "format-signing")]
+#[test]
+fn test_sign_then_verify_passes_embedded_and_pubkey_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let signed = sign_payload_with(dir.path(), SIGN_TEST_SEED_HEX, b"model payload bytes");
+    assert!(
+        run_verify(&signed, None).is_ok(),
+        "embedded-key verify must pass"
+    );
+    let pk = pubkey_file_from_signed(dir.path(), &signed, "pubkey.bin");
+    assert!(
+        run_verify(&signed, Some(pk)).is_ok(),
+        "--pubkey verify must pass"
+    );
+}
+
+#[cfg(feature = "format-signing")]
+#[test]
+fn test_verify_refuses_changed_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let signed = sign_payload_with(dir.path(), SIGN_TEST_SEED_HEX, b"model payload bytes");
+    // Offset from the end equal to the file length addresses payload byte 0.
+    let len = std::fs::metadata(&signed).unwrap().len() as usize;
+    let tampered = flip_byte(&signed, &dir.path().join("tampered.bin"), len);
+    let err = run_verify(&tampered, None).expect_err("changed payload must be refused");
+    assert!(
+        err.contains("Signature verification failed"),
+        "wrong error: {err}"
+    );
+}
+
+#[cfg(feature = "format-signing")]
+#[test]
+fn test_verify_refuses_changed_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let signed = sign_payload_with(dir.path(), SIGN_TEST_SEED_HEX, b"model payload bytes");
+    // 56 bytes from the end lands inside the S half of the 64-byte signature.
+    let tampered = flip_byte(&signed, &dir.path().join("tampered.bin"), 56);
+    let err = run_verify(&tampered, None).expect_err("changed signature must be refused");
+    assert!(
+        err.contains("Signature verification failed"),
+        "wrong error: {err}"
+    );
+}
+
+#[cfg(feature = "format-signing")]
+#[test]
+fn test_verify_refuses_wrong_pubkey() {
+    let dir = tempfile::tempdir().unwrap();
+    let signed = sign_payload_with(dir.path(), SIGN_TEST_SEED_HEX, b"model payload bytes");
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let other_signed =
+        sign_payload_with(&other_dir, SIGN_TEST_OTHER_SEED_HEX, b"model payload bytes");
+    let wrong_pk = pubkey_file_from_signed(dir.path(), &other_signed, "wrong_pubkey.bin");
+    let err = run_verify(&signed, Some(wrong_pk)).expect_err("wrong --pubkey must be refused");
+    assert!(
+        err.contains("Signature verification failed"),
+        "wrong error: {err}"
+    );
+}
+
+#[cfg(feature = "format-signing")]
+#[test]
+fn test_sign_known_answer_pins_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let signed = sign_payload_with(dir.path(), SIGN_TEST_SEED_HEX, SIGN_KAT_MESSAGE);
+    let bytes = std::fs::read(&signed).unwrap();
+    let n = bytes.len();
+    // Layout is [payload | signature(64) | pubkey(32)]; pin each part.
+    assert_eq!(
+        &bytes[..n - 96],
+        SIGN_KAT_MESSAGE,
+        "payload must be copied verbatim"
+    );
+    assert_eq!(
+        hex::encode(&bytes[n - 96..n - 32]),
+        SIGN_KAT_SIGNATURE_HEX,
+        "signature bytes changed"
+    );
+    assert_eq!(
+        hex::encode(&bytes[n - 32..]),
+        SIGN_KAT_PUBKEY_HEX,
+        "public key bytes changed"
+    );
+    assert!(run_verify(&signed, None).is_ok(), "KAT file must verify");
+}
+
 #[test]
 fn test_run_encrypt_no_feature() {
     #[cfg(not(feature = "format-encryption"))]
