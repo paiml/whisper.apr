@@ -112,7 +112,7 @@ contract_count: 14
 |--------|---------|-------|
 | **.apr** | Native | Optimized for WASM streaming |
 | **.gguf** | Direct load | Pre-quantized from HuggingFace |
-| **SafeTensors** | Convert to .apr | Via built-in converter |
+| **SafeTensors** | Convert to .apr | Via `whisper-convert` (needs `--features converter`); `model convert` refuses Whisper input |
 
 > **Note on HuggingFace Downloads**: If you manually download `.apr` files from HuggingFace via browser, ensure you click the **"download"** button (which uses the `/resolve/` URL). Using "Save Link As" on the file name will download an HTML page or a Git LFS pointer, resulting in `Checksum mismatch` errors.
 
@@ -263,7 +263,7 @@ Convert existing Whisper models to `.apr` format:
 ```text
 # From HuggingFace SafeTensors (auto-downloads)
 cargo run --bin whisper-convert --features converter -- \
-  --model tiny --output whisper-tiny.apr
+  tiny --output whisper-tiny.apr
 
 # Or load GGUF models directly (no conversion needed)
 whisper-apr transcribe -f audio.wav --model-path whisper-tiny.gguf
