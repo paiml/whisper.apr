@@ -399,3 +399,80 @@ fn test_average_attention_head_filtering() {
     assert_eq!(result.len(), 1);
     assert!((result[0][0] - 1.0).abs() < 0.01);
 }
+
+// =========================================================================
+// Monotonic (DTW) alignment tests (whisper.apr#176)
+// =========================================================================
+
+/// One layer, one head: `rows[i]` is the attention of token `i` over `frames`.
+fn single_head(rows: Vec<Vec<f32>>) -> Vec<Vec<Vec<Vec<f32>>>> {
+    vec![vec![rows]]
+}
+
+fn peaked(frames: usize, at: usize) -> Vec<f32> {
+    let mut row = vec![0.01f32; frames];
+    row[at] = 0.9;
+    row
+}
+
+#[test]
+fn test_token_alignments_are_monotonic_when_peaks_are_out_of_order() {
+    // Token 1 peaks BEFORE token 0 (an attention-head glitch). An argmax
+    // rule gives start times 8, 2, 14; the DTW path must never go backwards.
+    let alignment = CrossAttentionAlignment::new(AlignmentConfig::default().with_layers(vec![0]));
+    let weights = single_head(vec![peaked(20, 8), peaked(20, 2), peaked(20, 14)]);
+    let got = alignment
+        .extract_token_alignments(&weights, &[1, 2, 3], 20)
+        .expect("alignments");
+    assert_eq!(got.len(), 3);
+    for pair in got.windows(2) {
+        assert!(
+            pair[0].start_time <= pair[1].start_time,
+            "start times went backwards: {} then {}",
+            pair[0].start_time,
+            pair[1].start_time
+        );
+        assert!(pair[0].end_time <= pair[1].start_time + f32::EPSILON);
+    }
+    for token in &got {
+        assert!(token.start_time <= token.end_time);
+    }
+}
+
+#[test]
+fn test_token_alignments_follow_clean_diagonal_peaks() {
+    let alignment = CrossAttentionAlignment::new(AlignmentConfig::default().with_layers(vec![0]));
+    let weights = single_head(vec![peaked(30, 3), peaked(30, 12), peaked(30, 21)]);
+    let got = alignment
+        .extract_token_alignments(&weights, &[1, 2, 3], 30)
+        .expect("alignments");
+    let starts: Vec<usize> = got
+        .iter()
+        .map(|t| (t.start_time * AUDIO_FRAME_RATE).round() as usize)
+        .collect();
+    assert_eq!(starts[1], 12);
+    assert_eq!(starts[2], 21);
+    assert!(starts[0] <= 3);
+}
+
+#[test]
+fn test_last_token_ends_at_real_frame_count_not_padded_window() {
+    // 20 real frames inside a 100-frame matrix: the caller passes 20.
+    let alignment = CrossAttentionAlignment::new(AlignmentConfig::default().with_layers(vec![0]));
+    let weights = single_head(vec![peaked(20, 4), peaked(20, 15)]);
+    let got = alignment
+        .extract_token_alignments(&weights, &[1, 2], 20)
+        .expect("alignments");
+    let last = got.last().expect("last token");
+    assert!(last.end_time <= 20.0 / AUDIO_FRAME_RATE + f32::EPSILON);
+}
+
+#[test]
+fn test_default_layers_for_model_use_upper_half() {
+    assert_eq!(AlignmentConfig::layers_for_decoder(4), vec![2, 3]);
+    assert_eq!(
+        AlignmentConfig::layers_for_decoder(12),
+        vec![6, 7, 8, 9, 10, 11]
+    );
+    assert_eq!(AlignmentConfig::layers_for_decoder(1), vec![0]);
+}

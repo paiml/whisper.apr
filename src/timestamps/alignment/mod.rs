@@ -16,6 +16,8 @@
 //! 4. Convert frame positions to timestamps
 //! 5. Group tokens into words
 
+mod dtw;
+
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +54,14 @@ impl Default for AlignmentConfig {
 }
 
 impl AlignmentConfig {
+    /// Alignment layers for a decoder with `n_layers` blocks: the upper half,
+    /// where cross-attention tracks time most sharply. The fixed `0..=5`
+    /// default is wrong for any model that is not 6 layers deep.
+    #[must_use]
+    pub fn layers_for_decoder(n_layers: usize) -> Vec<usize> {
+        (n_layers / 2..n_layers.max(1)).collect()
+    }
+
     /// Create config optimized for accuracy
     #[must_use]
     pub fn for_accuracy() -> Self {
@@ -239,7 +249,8 @@ impl CrossAttentionAlignment {
         // Average attention across selected layers and heads
         let averaged = self.average_attention(attention_weights, num_frames, token_ids.len())?;
 
-        // Find peak frame for each token
+        // Monotonic boundaries: a token never starts before the previous one
+        let bounds = dtw::boundaries(&averaged, num_frames);
         let mut alignments = Vec::with_capacity(token_ids.len());
 
         for (token_idx, (&token_id, token_attention)) in
@@ -248,14 +259,11 @@ impl CrossAttentionAlignment {
             let (peak_frame, peak_value) = self.find_peak(token_attention);
 
             let confidence = self.compute_confidence(token_attention, peak_frame, peak_value);
+            let (start_frame, end_frame) = bounds[token_idx];
 
             let mut alignment = TokenAlignment::new(token_idx, token_id, peak_frame, confidence)
                 .with_attention_weights(token_attention.clone());
-
-            // Set end time based on next token or frame boundary
-            let end_frame = averaged
-                .get(token_idx + 1)
-                .map_or(num_frames, |next| self.find_peak(next).0);
+            alignment.start_time = start_frame as f32 / AUDIO_FRAME_RATE;
             alignment.set_end_time(end_frame);
 
             alignments.push(alignment);
