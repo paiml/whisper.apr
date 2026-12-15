@@ -1,12 +1,8 @@
 //! Monotonic token boundaries from cross-attention via dynamic time warping.
 
-/// Monotonic token boundaries via dynamic time warping.
-///
-/// Cost is the negated, per-frame z-scored attention, so the cheapest
-/// path follows the strongest attention while never moving backwards in
-/// time. Returns `(start_frame, end_frame)` per token; each token starts
-/// where the path first reaches its row and ends where the next begins
-/// (the last ends at `num_frames`).
+/// Monotonic `(start_frame, end_frame)` per token. Cost is the negated,
+/// per-frame z-scored attention; a token starts where the cheapest path first
+/// reaches its row and ends where the next begins (the last at `num_frames`).
 pub(super) fn boundaries(averaged: &[Vec<f32>], num_frames: usize) -> Vec<(usize, usize)> {
     let n = averaged.len();
     let f = num_frames;
