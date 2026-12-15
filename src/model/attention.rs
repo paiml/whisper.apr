@@ -4,4 +4,6 @@
 #[allow(clippy::all)]
 mod impl_;
 
+mod cross_weights;
+
 pub use impl_::*;
