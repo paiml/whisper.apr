@@ -34,6 +34,8 @@ use crate::model::moonshine::MoonshineDecoderBlock;
 use crate::model::{AttentionType, ModelConfig, MultiHeadAttention, PositionalEncoding};
 use trueno::Matrix;
 
+mod cross_trace;
+
 #[cfg(feature = "realizar-inference")]
 use crate::model::encoder::FusedFFN;
 
@@ -2407,30 +2409,6 @@ impl Decoder {
         trace.push(("last_logits".to_string(), l2_last_logits));
 
         Ok((logits, trace))
-    }
-
-    /// Embed token IDs to vectors
-    fn embed_tokens(&self, tokens: &[u32]) -> WhisperResult<Vec<f32>> {
-        let seq_len = tokens.len();
-        let mut embeddings = vec![0.0_f32; seq_len * self.d_model];
-
-        for (pos, &token) in tokens.iter().enumerate() {
-            let token_idx = token as usize;
-            if token_idx >= self.n_vocab {
-                return Err(WhisperError::Model(format!(
-                    "token {} out of vocabulary range {}",
-                    token, self.n_vocab
-                )));
-            }
-
-            let emb_start = token_idx * self.d_model;
-            let out_start = pos * self.d_model;
-
-            embeddings[out_start..out_start + self.d_model]
-                .copy_from_slice(&self.token_embedding[emb_start..emb_start + self.d_model]);
-        }
-
-        Ok(embeddings)
     }
 
     /// Project hidden states to vocabulary logits
