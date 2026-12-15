@@ -242,6 +242,9 @@ fn reject_unbuilt_word_flags(args: &TranscribeArgs) -> CliResult<()> {
     if args.split_on_word {
         refused.push("--split-on-word");
     }
+    if args.word_thold.is_some() {
+        refused.push("--word-thold");
+    }
     if refused.is_empty() {
         return Ok(());
     }
@@ -1357,7 +1360,7 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         temperature_inc: 0.2,
         no_fallback: false,
         split_on_word: false,
-        word_thold: 0.01,
+        word_thold: None,
         word_timestamps: false,
         repetition_penalty: false,
         timestamps: false,
@@ -4426,7 +4429,7 @@ mod tests {
             temperature_inc: 0.2,
             no_fallback: false,
             split_on_word: false,
-            word_thold: 0.01,
+            word_thold: None,
             word_timestamps: false,
             repetition_penalty: false,
             timestamps: false,
@@ -6396,6 +6399,15 @@ mod word_flag_refusal_tests {
         assert!(
             msg.contains("--max-len") && msg.contains("--split-on-word"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn word_thold_is_refused_when_set_explicitly() {
+        let msg = error_text(&["--word-thold", "0.5"]);
+        assert!(
+            msg.contains("--word-thold") && msg.contains("#176"),
+            "unexpected message: {msg}"
         );
     }
 
