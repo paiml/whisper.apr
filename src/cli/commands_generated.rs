@@ -229,6 +229,29 @@ fn resolve_gpu_backend(requested: bool, global: &Args) -> CliResult<bool> {
     }
 }
 
+/// Word-level times are not produced yet (#176). These flags were accepted and ignored,
+/// so they now fail closed before any model is loaded.
+fn reject_unbuilt_word_flags(args: &TranscribeArgs) -> CliResult<()> {
+    let mut refused = Vec::new();
+    if args.word_timestamps {
+        refused.push("--word-timestamps");
+    }
+    if args.max_len > 0 {
+        refused.push("--max-len");
+    }
+    if args.split_on_word {
+        refused.push("--split-on-word");
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: word-level timestamps are not produced yet (whisper-apr#176). \
+         Remove the flag(s); segment timestamps are always written.",
+        refused.join(", ")
+    )))
+}
+
 /// Build transcription options from CLI arguments
 fn build_transcribe_options(args: &TranscribeArgs, _verbose: bool) -> TranscribeOptions {
     let task = if args.translate {
@@ -536,6 +559,7 @@ fn finalize_transcription(
 
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
+    reject_unbuilt_word_flags(&args)?;
     let start = Instant::now();
     let mut timings = Timings::default();
     let use_gpu = resolve_gpu_backend(args.gpu, global)?;
@@ -6324,5 +6348,60 @@ mod parity_like_for_like {
         assert_eq!(opts.language.as_deref(), Some("en"));
         assert!(matches!(opts.strategy, DecodingStrategy::Greedy));
         assert!(!opts.word_timestamps);
+    }
+}
+
+#[cfg(test)]
+mod word_flag_refusal_tests {
+    //! #176: word-level times are not produced yet, so the word flags must fail closed
+    //! before any model is loaded. Accepting them and printing segment times was the defect.
+    use super::*;
+
+    fn quiet() -> Args {
+        Args {
+            command: Command::Tui,
+            verbose: false,
+            quiet: true,
+            json: false,
+            trace: None,
+            no_color: false,
+        }
+    }
+
+    fn parse(extra: &[&str]) -> TranscribeArgs {
+        let mut argv = vec!["transcribe", "-f", "/nonexistent/whisper-176.wav"];
+        argv.extend_from_slice(extra);
+        <TranscribeArgs as clap::Parser>::try_parse_from(argv).expect("parse transcribe args")
+    }
+
+    fn error_text(extra: &[&str]) -> String {
+        match run_transcribe(parse(extra), &quiet()) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected an error for {extra:?}"),
+        }
+    }
+
+    #[test]
+    fn word_timestamps_is_refused_and_names_the_issue() {
+        let msg = error_text(&["--word-timestamps"]);
+        assert!(
+            msg.contains("--word-timestamps") && msg.contains("#176"),
+            "unexpected message: {msg}"
+        );
+    }
+
+    #[test]
+    fn max_len_and_split_on_word_are_refused() {
+        let msg = error_text(&["--max-len", "1", "--split-on-word"]);
+        assert!(
+            msg.contains("--max-len") && msg.contains("--split-on-word"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn plain_transcribe_is_not_refused_by_the_word_gate() {
+        let msg = error_text(&[]);
+        assert!(!msg.contains("#176"), "plain transcribe was refused: {msg}");
     }
 }
