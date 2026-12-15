@@ -477,6 +477,33 @@ fn test_non_finite_attention_does_not_panic_and_stays_monotonic() {
 }
 
 #[test]
+fn test_finite_overflow_attention_cannot_underflow_backtrace() {
+    // Every input is finite, but column sums overflow f32, so the z-scored
+    // cost is inf/NaN. The boundary steps must still stay inside the table.
+    let alignment = CrossAttentionAlignment::new(AlignmentConfig::default().with_layers(vec![0]));
+    let cases = [
+        vec![vec![f32::MAX; 4], vec![f32::MAX; 4], vec![f32::MAX; 4]],
+        vec![vec![f32::MAX; 4], vec![-f32::MAX; 4], vec![f32::MAX; 4]],
+    ];
+    for rows in cases {
+        let weights = single_head(rows);
+        let got = alignment
+            .extract_token_alignments(&weights, &[1, 2, 3], 4)
+            .expect("alignments");
+        assert_eq!(got.len(), 3);
+        for pair in got.windows(2) {
+            assert!(pair[0].start_time <= pair[1].start_time);
+            assert!((pair[0].end_time - pair[1].start_time).abs() < 1e-6);
+        }
+        for token in &got {
+            assert!(token.start_time <= token.end_time);
+        }
+        let end = got.last().expect("last token").end_time;
+        assert!((end - 4.0 / AUDIO_FRAME_RATE).abs() < 1e-4, "end {end}");
+    }
+}
+
+#[test]
 fn test_default_layers_for_model_use_upper_half() {
     assert_eq!(AlignmentConfig::layers_for_decoder(4), vec![2, 3]);
     assert_eq!(

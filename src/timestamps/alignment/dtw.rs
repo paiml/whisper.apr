@@ -38,6 +38,9 @@ fn cost_matrix(averaged: &[Vec<f32>], f: usize) -> Vec<f32> {
 
 /// Fill the accumulated-cost table; returns the step taken into each cell
 /// (0 = diagonal, 1 = same frame, next token, 2 = same token, next frame).
+/// Column 0 and row 0 have one predecessor each, so their steps are forced
+/// (1 and 2) instead of compared: with non-finite costs a comparison could
+/// pick a step that leaves the table and underflows the backtrace.
 fn fill(cost: &[f32], n: usize, f: usize) -> Vec<u8> {
     let mut acc = vec![f32::INFINITY; n * f];
     let mut step = vec![0u8; n * f];
@@ -54,7 +57,13 @@ fn fill(cost: &[f32], n: usize, f: usize) -> Vec<u8> {
                     f32::INFINITY
                 }
             };
-            let (best, s) = cheapest_step(prev(1, 1), prev(1, 0), prev(0, 1));
+            let (best, s) = if j == 0 {
+                (prev(1, 0), 1)
+            } else if i == 0 {
+                (prev(0, 1), 2)
+            } else {
+                cheapest_step(prev(1, 1), prev(1, 0), prev(0, 1))
+            };
             acc[i * f + j] = best + cost[i * f + j];
             step[i * f + j] = s;
         }
@@ -62,7 +71,8 @@ fn fill(cost: &[f32], n: usize, f: usize) -> Vec<u8> {
     step
 }
 
-/// Pick the cheapest predecessor; ties prefer diagonal, then down.
+/// Pick the cheapest of the three predecessors of an interior cell (i > 0,
+/// j > 0); ties prefer diagonal, then down. Boundary cells never reach here.
 fn cheapest_step(diag: f32, down: f32, right: f32) -> (f32, u8) {
     if diag <= down && diag <= right {
         (diag, 0)
