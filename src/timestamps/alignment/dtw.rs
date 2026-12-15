@@ -24,7 +24,7 @@ fn cost_matrix(averaged: &[Vec<f32>], f: usize) -> Vec<f32> {
     for j in 0..f {
         let col: Vec<f32> = averaged
             .iter()
-            .map(|row| row.get(j).copied().unwrap_or(0.0))
+            .map(|row| row.get(j).copied().filter(|v| v.is_finite()).unwrap_or(0.0))
             .collect();
         let mean = col.iter().sum::<f32>() / n as f32;
         let var = col.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
@@ -42,28 +42,19 @@ fn fill(cost: &[f32], n: usize, f: usize) -> Vec<u8> {
     let mut acc = vec![f32::INFINITY; n * f];
     let mut step = vec![0u8; n * f];
     acc[0] = cost[0];
-    let at = |acc: &[f32], i: usize, j: usize| acc[i * f + j];
     for i in 0..n {
         for j in 0..f {
             if i == 0 && j == 0 {
                 continue;
             }
-            let diag = if i > 0 && j > 0 {
-                at(&acc, i - 1, j - 1)
-            } else {
-                f32::INFINITY
+            let prev = |di: usize, dj: usize| {
+                if i >= di && j >= dj {
+                    acc[(i - di) * f + (j - dj)]
+                } else {
+                    f32::INFINITY
+                }
             };
-            let down = if i > 0 {
-                at(&acc, i - 1, j)
-            } else {
-                f32::INFINITY
-            };
-            let right = if j > 0 {
-                at(&acc, i, j - 1)
-            } else {
-                f32::INFINITY
-            };
-            let (best, s) = cheapest_step(diag, down, right);
+            let (best, s) = cheapest_step(prev(1, 1), prev(1, 0), prev(0, 1));
             acc[i * f + j] = best + cost[i * f + j];
             step[i * f + j] = s;
         }

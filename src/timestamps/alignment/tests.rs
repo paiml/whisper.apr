@@ -400,10 +400,6 @@ fn test_average_attention_head_filtering() {
     assert!((result[0][0] - 1.0).abs() < 0.01);
 }
 
-// =========================================================================
-// Monotonic (DTW) alignment tests (whisper.apr#176)
-// =========================================================================
-
 /// One layer, one head: `rows[i]` is the attention of token `i` over `frames`.
 fn single_head(rows: Vec<Vec<f32>>) -> Vec<Vec<Vec<Vec<f32>>>> {
     vec![vec![rows]]
@@ -459,12 +455,25 @@ fn test_token_alignments_follow_clean_diagonal_peaks() {
 fn test_last_token_ends_at_real_frame_count_not_padded_window() {
     // 20 real frames inside a 100-frame matrix: the caller passes 20.
     let alignment = CrossAttentionAlignment::new(AlignmentConfig::default().with_layers(vec![0]));
-    let weights = single_head(vec![peaked(20, 4), peaked(20, 15)]);
+    let weights = single_head(vec![peaked(100, 4), peaked(100, 15)]);
     let got = alignment
         .extract_token_alignments(&weights, &[1, 2], 20)
         .expect("alignments");
-    let last = got.last().expect("last token");
-    assert!(last.end_time <= 20.0 / AUDIO_FRAME_RATE + f32::EPSILON);
+    let end = got.last().expect("last token").end_time;
+    assert!((end - 20.0 / AUDIO_FRAME_RATE).abs() < 1e-4, "end {end}");
+}
+
+#[test]
+fn test_non_finite_attention_does_not_panic_and_stays_monotonic() {
+    let alignment = CrossAttentionAlignment::new(AlignmentConfig::default().with_layers(vec![0]));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut first = peaked(20, 3);
+        first[0] = bad;
+        let weights = single_head(vec![first, vec![bad; 20], peaked(20, 14)]);
+        let got = alignment.extract_token_alignments(&weights, &[1, 2, 3], 20);
+        let got = got.expect("alignments");
+        assert!(got.windows(2).all(|p| p[0].start_time <= p[1].start_time));
+    }
 }
 
 #[test]
@@ -475,4 +484,5 @@ fn test_default_layers_for_model_use_upper_half() {
         vec![6, 7, 8, 9, 10, 11]
     );
     assert_eq!(AlignmentConfig::layers_for_decoder(1), vec![0]);
+    assert!(AlignmentConfig::layers_for_decoder(0).is_empty());
 }

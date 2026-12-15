@@ -54,12 +54,10 @@ impl Default for AlignmentConfig {
 }
 
 impl AlignmentConfig {
-    /// Alignment layers for a decoder with `n_layers` blocks: the upper half,
-    /// where cross-attention tracks time most sharply. The fixed `0..=5`
-    /// default is wrong for any model that is not 6 layers deep.
+    /// Alignment layers for a decoder with `n_layers` blocks: the upper half.
     #[must_use]
     pub fn layers_for_decoder(n_layers: usize) -> Vec<usize> {
-        (n_layers / 2..n_layers.max(1)).collect()
+        (n_layers / 2..n_layers).collect()
     }
 
     /// Create config optimized for accuracy
