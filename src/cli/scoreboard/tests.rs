@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli::parity::levenshtein_distance;
 use crate::cli::{run, Args, CliError, Command};
 use clap::Parser;
 use std::fs;
@@ -49,17 +50,150 @@ fn misspelt_word_is_one_error() {
 fn empty_hypothesis_is_one_hundred_percent() {
     let words = normalize_words(REF).len();
     assert_eq!(errors(REF, ""), words);
+    let all_lost = WordErrors {
+        lost: words,
+        ..WordErrors::default()
+    };
     assert_eq!(
-        summary_line(ReferenceKind::Script, words, words),
-        format!("WER 100.0% against script text ({words} errors in {words} words)")
+        summary_line(ReferenceKind::Script, all_lost, words),
+        format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented)")
     );
 }
 
 #[test]
 fn summary_line_states_kind_rate_and_counts() {
+    let errors = WordErrors {
+        substituted: 1,
+        lost: 1,
+        invented: 0,
+    };
     assert_eq!(
-        summary_line(ReferenceKind::AgentCorrected, 2, 30),
-        "WER 6.7% against agent-corrected text (2 errors in 30 words)"
+        summary_line(ReferenceKind::AgentCorrected, errors, 30),
+        "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented)"
+    );
+}
+
+fn split(reference: &str, scored: &str) -> WordErrors {
+    count_word_errors(&normalize_words(reference), &normalize_words(scored))
+}
+
+#[test]
+fn deleted_sentence_is_only_lost_words() {
+    let errors = split(REF, SECOND);
+    assert_eq!(
+        errors,
+        WordErrors {
+            substituted: 0,
+            lost: normalize_words(FIRST).len(),
+            invented: 0,
+        }
+    );
+}
+
+#[test]
+fn added_sentence_is_only_invented_words() {
+    let hyp = format!("{REF} Extra words appear here now.");
+    assert_eq!(
+        split(REF, &hyp),
+        WordErrors {
+            substituted: 0,
+            lost: 0,
+            invented: 5,
+        }
+    );
+}
+
+#[test]
+fn misspelt_word_is_one_substitution() {
+    assert_eq!(
+        split("the quick brown fox", "the quik brown fox"),
+        WordErrors {
+            substituted: 1,
+            lost: 0,
+            invented: 0,
+        }
+    );
+}
+
+#[test]
+fn swapping_the_texts_swaps_lost_and_invented() {
+    let forward = split("alpha beta gamma delta", "alpha beta xray");
+    let backward = split("alpha beta xray", "alpha beta gamma delta");
+    assert_eq!(
+        forward,
+        WordErrors {
+            substituted: 1,
+            lost: 1,
+            invented: 0,
+        }
+    );
+    assert_eq!(
+        backward,
+        WordErrors {
+            substituted: 1,
+            lost: 0,
+            invented: 1,
+        }
+    );
+}
+
+#[test]
+fn empty_scored_text_is_all_lost() {
+    let words = normalize_words(REF).len();
+    assert_eq!(
+        split(REF, ""),
+        WordErrors {
+            substituted: 0,
+            lost: words,
+            invented: 0,
+        }
+    );
+}
+
+#[test]
+fn total_equals_levenshtein_and_split_keeps_word_counts() {
+    let pairs = [
+        ("a b c", "a x c"),
+        ("a b", "b a"),
+        ("alpha beta gamma", "alpha gamma"),
+        ("kitten sat", "sitting sat on"),
+        ("x y z", "p q r s"),
+        ("a a b", "b a a"),
+        ("one two", ""),
+        ("", "three four"),
+    ];
+    for (reference, scored) in pairs {
+        let (r, s) = (normalize_words(reference), normalize_words(scored));
+        let errors = count_word_errors(&r, &s);
+        assert_eq!(
+            errors.total(),
+            levenshtein_distance(&r, &s),
+            "{reference:?} vs {scored:?}"
+        );
+        let lost_minus_invented = errors.lost as isize - errors.invented as isize;
+        assert_eq!(lost_minus_invented, r.len() as isize - s.len() as isize);
+    }
+}
+
+#[test]
+fn tie_prefers_the_alignment_with_fewer_substitutions() {
+    // Two substitutions and one lost plus one invented both cost 2; the second has no substitution
+    assert_eq!(
+        split("a b", "b a"),
+        WordErrors {
+            substituted: 0,
+            lost: 1,
+            invented: 1,
+        }
+    );
+}
+
+#[test]
+fn summary_line_with_split_is_printed_to_the_user() {
+    let errors = split("one two three", "one four");
+    assert_eq!(
+        summary_line(ReferenceKind::HumanChecked, errors, 3),
+        "WER 66.7% against human-checked text (2 errors in 3 words: 1 substituted, 1 lost, 0 invented)"
     );
 }
 

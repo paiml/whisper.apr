@@ -1220,6 +1220,11 @@ pub struct ScoreArgs {
     /// a '.' or ',' between two digits stays in the number ("3.5"); other punctuation
     /// separates words; numbers are not converted to words. For .srt, cue numbers,
     /// timestamps and whole [TAG] words are dropped.
+    ///
+    /// Errors are split into substituted, lost (in the reference only) and invented
+    /// (in the scored text only). The split comes from the alignment with the fewest
+    /// errors and, among those, the fewest substitutions; so lost minus invented always
+    /// equals reference words minus scored words.
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 

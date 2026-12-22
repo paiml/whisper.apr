@@ -9,7 +9,6 @@ use clap::ValueEnum;
 
 use super::args::{Args, ScoreArgs};
 use super::commands::{parse_srt_entries, CliError, CliResult, CommandResult};
-use super::parity::levenshtein_distance;
 
 /// What the reference text is, stated in every report.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -74,14 +73,98 @@ pub fn words_of(content: &str, is_srt: bool) -> Vec<String> {
     normalize_words(&kept)
 }
 
-/// The one-line report: total word error rate, the reference kind and the error count
+/// Word errors of one alignment, split by kind
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WordErrors {
+    /// Reference words replaced by a different word in the scored text
+    pub substituted: usize,
+    /// Reference words missing from the scored text
+    pub lost: usize,
+    /// Scored words that are not in the reference
+    pub invented: usize,
+}
+
+impl WordErrors {
+    /// All word errors: substituted, lost and invented
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.substituted + self.lost + self.invented
+    }
+}
+
+/// Counts the word errors of `scored` against `reference`. The alignment has the fewest
+/// errors and, among those, the fewest substitutions (most words matched), so the split
+/// does not depend on order: `lost - invented` always equals `reference.len() -
+/// scored.len()`. The total equals the Levenshtein distance of the two word lists.
 #[must_use]
-pub fn summary_line(kind: ReferenceKind, errors: usize, reference_words: usize) -> String {
+pub fn count_word_errors<T: PartialEq>(reference: &[T], scored: &[T]) -> WordErrors {
+    let mut prev: Vec<WordErrors> = (0..=scored.len())
+        .map(|invented| WordErrors {
+            invented,
+            ..WordErrors::default()
+        })
+        .collect();
+    for (i, r) in reference.iter().enumerate() {
+        let mut curr = vec![WordErrors {
+            lost: i + 1,
+            ..WordErrors::default()
+        }];
+        for (j, s) in scored.iter().enumerate() {
+            curr.push(cheapest_cell(prev[j], prev[j + 1], curr[j], r == s));
+        }
+        prev = curr;
+    }
+    prev.last().copied().unwrap_or_default()
+}
+
+/// Best alignment ending at one cell of the edit table. `diagonal` ends one reference word
+/// and one scored word earlier, `above` one reference word earlier (lost), `left` one scored
+/// word earlier (invented). A pair of equal words costs nothing on the diagonal.
+fn cheapest_cell(
+    diagonal: WordErrors,
+    above: WordErrors,
+    left: WordErrors,
+    same: bool,
+) -> WordErrors {
+    let diagonal = if same {
+        diagonal
+    } else {
+        WordErrors {
+            substituted: diagonal.substituted + 1,
+            ..diagonal
+        }
+    };
+    let lost = WordErrors {
+        lost: above.lost + 1,
+        ..above
+    };
+    let invented = WordErrors {
+        invented: left.invented + 1,
+        ..left
+    };
+    [diagonal, lost, invented]
+        .into_iter()
+        .min_by_key(|e| (e.total(), e.substituted))
+        .unwrap_or_default()
+}
+
+/// The one-line report: total word error rate, the reference kind and the error counts
+#[must_use]
+pub fn summary_line(kind: ReferenceKind, errors: WordErrors, reference_words: usize) -> String {
     let kind_name = kind
         .to_possible_value()
         .map_or_else(String::new, |v| v.get_name().to_owned());
-    let wer = errors as f64 / reference_words as f64 * 100.0;
-    format!("WER {wer:.1}% against {kind_name} text ({errors} errors in {reference_words} words)")
+    let total = errors.total();
+    let wer = total as f64 / reference_words as f64 * 100.0;
+    let WordErrors {
+        substituted,
+        lost,
+        invented,
+    } = errors;
+    format!(
+        "WER {wer:.1}% against {kind_name} text ({total} errors in {reference_words} words: \
+         {substituted} substituted, {lost} lost, {invented} invented)"
+    )
 }
 
 fn read_text(path: &Path) -> CliResult<String> {
@@ -122,7 +205,7 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
         )));
     }
     let hypothesis = words_of(&read_text(&args.input)?, is_srt(&args.input));
-    let errors = levenshtein_distance(&reference, &hypothesis);
+    let errors = count_word_errors(&reference, &hypothesis);
     let line = summary_line(kind, errors, reference.len());
     println!("{line}");
     Ok(CommandResult::success(line))
