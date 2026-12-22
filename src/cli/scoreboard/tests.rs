@@ -58,8 +58,8 @@ fn empty_hypothesis_is_one_hundred_percent() {
 #[test]
 fn summary_line_states_kind_rate_and_counts() {
     assert_eq!(
-        summary_line(ReferenceKind::AgentCorrected, 14, 226),
-        "WER 6.2% against agent-corrected text (14 errors in 226 words)"
+        summary_line(ReferenceKind::AgentCorrected, 2, 30),
+        "WER 6.7% against agent-corrected text (2 errors in 30 words)"
     );
 }
 
