@@ -3287,14 +3287,14 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
 }
 
 /// A parsed SRT entry
-pub(crate) struct SrtEntry {
-    pub(crate) start_secs: f64,
-    pub(crate) end_secs: f64,
-    pub(crate) text: String,
+struct SrtEntry {
+    start_secs: f64,
+    end_secs: f64,
+    text: String,
 }
 
 /// Parse SRT file content into entries
-pub(crate) fn parse_srt_entries(content: &str) -> Vec<SrtEntry> {
+fn parse_srt_entries(content: &str) -> Vec<SrtEntry> {
     let mut entries = Vec::new();
     // Normalize line endings and split on blank lines
     let normalized = content.replace("\r\n", "\n");
@@ -3317,7 +3317,7 @@ pub(crate) fn parse_srt_entries(content: &str) -> Vec<SrtEntry> {
 }
 
 /// Parse an SRT timestamp line like "00:00:01,500 --> 00:00:04,200"
-fn parse_srt_timestamp_line(line: &str) -> Option<(f64, f64)> {
+pub(crate) fn parse_srt_timestamp_line(line: &str) -> Option<(f64, f64)> {
     let parts: Vec<&str> = line.split("-->").collect();
     if parts.len() != 2 {
         return None;

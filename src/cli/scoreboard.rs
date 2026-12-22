@@ -8,7 +8,7 @@ use std::path::Path;
 use clap::ValueEnum;
 
 use super::args::{Args, ScoreArgs};
-use super::commands::{parse_srt_entries, CliError, CliResult, CommandResult};
+use super::commands::{parse_srt_timestamp_line, CliError, CliResult, CommandResult};
 
 /// What the reference text is, stated in every report.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -54,23 +54,36 @@ fn digits_around(chars: &[char], i: usize) -> bool {
     before.is_some_and(char::is_ascii_digit) && chars.get(i + 1).is_some_and(char::is_ascii_digit)
 }
 
-/// Words of a reference or hypothesis file. For `.srt`, the cue text is taken
-/// (cue numbers and timestamps are not text) and whole `[TAG]` words are removed.
-#[must_use]
-pub fn words_of(content: &str, is_srt: bool) -> Vec<String> {
-    if !is_srt {
-        return normalize_words(content);
-    }
+/// Text lines of one trimmed cue block, or `None` when the block cannot be read: an
+/// optional number line, a timestamp line, then text lines, none of which holds "-->".
+fn cue_text<'a, 'b>(block: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let timed = match block.split_first() {
+        Some((first, rest)) if first.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => block,
+    };
+    let (stamp, text) = timed.split_first()?;
+    parse_srt_timestamp_line(stamp)?;
+    let one_cue = !text.iter().any(|l| l.contains("-->"));
+    one_cue.then_some(text)
+}
+
+/// The text of every cue of an SRT file without whole `[TAG]` words.
+/// `Err` holds the number, counted from 1, of the first block that cannot be read.
+fn srt_text(content: &str) -> Result<String, usize> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let lines: Vec<&str> = content.lines().map(str::trim).collect();
+    let blocks = lines.split(|l| l.is_empty()).filter(|b| !b.is_empty());
     let mut kept = String::new();
-    for entry in parse_srt_entries(content) {
-        for token in entry.text.split_whitespace() {
+    for (i, block) in blocks.enumerate() {
+        let text = cue_text(block).ok_or(i + 1)?;
+        for token in text.iter().flat_map(|l| l.split_whitespace()) {
             if !(token.starts_with('[') && token.ends_with(']')) {
                 kept.push_str(token);
                 kept.push(' ');
             }
         }
     }
-    normalize_words(&kept)
+    Ok(kept)
 }
 
 /// Word errors of one alignment, split by kind
@@ -167,23 +180,32 @@ pub fn summary_line(kind: ReferenceKind, errors: WordErrors, reference_words: us
     )
 }
 
-fn read_text(path: &Path) -> CliResult<String> {
+/// Words of a reference or hypothesis file; `.srt` by extension, anything else is plain text
+fn read_words(path: &Path) -> CliResult<Vec<String>> {
     if !path.exists() {
         return Err(CliError::FileNotFound(path.display().to_string()));
     }
-    Ok(fs::read_to_string(path)?)
-}
-
-fn is_srt(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+    let content = fs::read_to_string(path)?;
+    let is_srt = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("srt"));
+    if !is_srt {
+        return Ok(normalize_words(&content));
+    }
+    let text = srt_text(&content).map_err(|block| {
+        CliError::InvalidArgument(format!(
+            "{}: cannot read SRT cue block {block}",
+            path.display()
+        ))
+    })?;
+    Ok(normalize_words(&text))
 }
 
 /// Entry point of `score` when `--reference` is given.
 ///
 /// # Errors
-/// Returns an error for `--json` (not supported yet), a missing file or an empty reference.
+/// Returns an error for `--json` (not supported yet), a missing file, an unreadable SRT cue
+/// or an empty reference.
 pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
     if global.json {
         return Err(CliError::InvalidArgument(
@@ -197,14 +219,14 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
     let kind = args
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--reference needs --reference-kind".into()))?;
-    let reference = words_of(&read_text(reference_path)?, is_srt(reference_path));
+    let reference = read_words(reference_path)?;
     if reference.is_empty() {
         return Err(CliError::InvalidArgument(format!(
             "reference {} has no words after the word rules",
             reference_path.display()
         )));
     }
-    let hypothesis = words_of(&read_text(&args.input)?, is_srt(&args.input));
+    let hypothesis = read_words(&args.input)?;
     let errors = count_word_errors(&reference, &hypothesis);
     let line = summary_line(kind, errors, reference.len());
     println!("{line}");
