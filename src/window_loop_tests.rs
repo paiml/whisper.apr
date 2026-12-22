@@ -1,0 +1,323 @@
+//! The window loop is shared by every backend (contract
+//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-007..012).
+//!
+//! No model is loaded. The audio carries its own sample index, so the stand-in
+//! decoder below knows which window it was handed and can answer the way
+//! Whisper does: it closes the sentences that end inside the window and stops.
+
+use crate::{Segment, TranscribeOptions, TranscriptionResult, WhisperApr, WhisperError};
+
+const RATE: f32 = 16_000.0;
+
+/// `(start, end, text)` in seconds. Sentences run across 30 s and 60 s, where a
+/// loop with a constant stride cuts them.
+const SPEECH: &[(f32, f32, &str)] = &[
+    (0.5, 9.0, "alpha"),
+    (9.5, 18.0, "bravo"),
+    (18.5, 26.0, "charlie"),
+    (26.0, 33.0, "delta"),
+    (33.5, 42.0, "echo"),
+    (42.5, 52.5, "foxtrot"),
+    (52.5, 61.0, "golf"),
+    (61.5, 69.0, "hotel"),
+];
+
+fn audio(secs: usize) -> Vec<f32> {
+    (0..secs * 16_000).map(|i| i as f32).collect()
+}
+
+fn result(segments: Vec<Segment>) -> TranscriptionResult {
+    TranscriptionResult {
+        text: segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        language: "en".to_string(),
+        segments,
+        profiling: None,
+    }
+}
+
+/// Every sentence that starts and ends inside the window, in window-local time.
+fn closed_sentences(window: &[f32]) -> TranscriptionResult {
+    let from = window[0] / RATE;
+    let to = from + window.len() as f32 / RATE;
+    result(
+        SPEECH
+            .iter()
+            .filter(|&&(start, end, _)| start >= from - 0.01 && end <= to)
+            .map(|&(start, end, text)| Segment {
+                start: (start - from).max(0.0),
+                end: end - from,
+                text: text.to_string(),
+                tokens: vec![],
+            })
+            .collect(),
+    )
+}
+
+/// FALSIFY-CHUNKGAP-007 — a sentence that runs across a window edge is decoded
+/// again by the next window. A constant 30 s stride loses "delta" and "golf".
+#[test]
+fn no_sentence_is_lost_at_a_window_edge() {
+    let out =
+        WhisperApr::transcribe_windows(&audio(70), &TranscribeOptions::default(), |window, _| {
+            Ok(closed_sentences(window))
+        })
+        .expect("the stand-in decoder never fails");
+
+    let want: Vec<&str> = SPEECH.iter().map(|s| s.2).collect();
+    let cues: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(cues, want, "every sentence once, in order");
+    assert_eq!(out.text, want.join(" "), "the text agrees with the cues");
+    for (cue, &(start, end, text)) in out.segments.iter().zip(SPEECH) {
+        assert!(
+            (cue.start - start).abs() < 0.01 && (cue.end - end).abs() < 0.01,
+            "{text}: cue {:.2}..{:.2}, spoken {start:.2}..{end:.2}",
+            cue.start,
+            cue.end
+        );
+    }
+}
+
+/// FALSIFY-CHUNKGAP-008 — the model can claim 30 s of speech inside a 2 s tail.
+/// No cue may end after the audio does.
+#[test]
+fn no_cue_ends_after_the_audio() {
+    let out =
+        WhisperApr::transcribe_windows(&audio(32), &TranscribeOptions::default(), |window, _| {
+            Ok(result(vec![Segment {
+                start: 0.0,
+                end: 30.0,
+                text: format!("from {:.0}", window[0] / RATE),
+                tokens: vec![],
+            }]))
+        })
+        .expect("the stand-in decoder never fails");
+
+    assert!(!out.segments.is_empty());
+    for cue in &out.segments {
+        assert!(cue.end <= 32.0 + 1e-3, "cue ends at {:.2} of 32 s", cue.end);
+    }
+}
+
+/// FALSIFY-CHUNKGAP-008, audio of one window: a cue that starts after the end is
+/// dropped and one that crosses it is cut.
+#[test]
+fn no_cue_ends_after_a_short_recording() {
+    let cue = |start, end| Segment {
+        start,
+        end,
+        text: "a".to_string(),
+        tokens: vec![],
+    };
+    let out = WhisperApr::transcribe_windows(&audio(2), &TranscribeOptions::default(), |_, _| {
+        Ok(result(vec![cue(0.0, 30.0), cue(20.0, 30.0)]))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(out.segments.len(), 1, "{:?}", out.segments);
+    assert_eq!(out.text, "a", "the text has the words of the kept cue only");
+    assert!((out.segments[0].end - 2.0).abs() < 1e-3);
+}
+
+/// The caller's options reach every window, and each window fits the encoder.
+#[test]
+fn every_window_gets_the_options_and_fits_the_encoder() {
+    let options = TranscribeOptions {
+        hotwords: vec!["trueno".to_string()],
+        repetition_penalty: true,
+        ..TranscribeOptions::default()
+    };
+    let mut windows = 0;
+    WhisperApr::transcribe_windows(&audio(70), &options, |window, opts| {
+        windows += 1;
+        assert!(window.len() <= 30 * 16_000);
+        assert_eq!(opts.language.as_deref(), Some("en"));
+        assert_eq!(opts.hotwords, ["trueno"]);
+        assert!(opts.repetition_penalty);
+        Ok(closed_sentences(window))
+    })
+    .expect("the stand-in decoder never fails");
+    assert!(windows >= 3, "70 s needs at least 3 windows, ran {windows}");
+}
+
+/// One word per second, named after the second it is spoken in: "s0 s1 .. s69".
+/// A second that is decoded twice or never shows up in the text.
+fn words_in(window: &[f32]) -> Vec<String> {
+    let from = (window[0] / RATE).round() as usize;
+    (from..from + window.len() / 16_000)
+        .map(|s| format!("s{s}"))
+        .collect()
+}
+
+fn assert_every_second_once(out: &TranscriptionResult, secs: usize) {
+    let want: Vec<String> = (0..secs).map(|s| format!("s{s}")).collect();
+    assert_eq!(out.text, want.join(" "), "text");
+    let cues: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(cues.join(" "), want.join(" "), "cues");
+    for pair in out.segments.windows(2) {
+        assert!(pair[1].start >= pair[0].end - 0.01, "{pair:?} overlap");
+    }
+}
+
+/// FALSIFY-CHUNKGAP-011 — a decode without timestamps (English-only models) has no
+/// cue boundary to start again from, so its whole window is taken and the next
+/// window starts where it ended. A 25 s advance says s25..s29 twice.
+#[test]
+fn an_untimed_decode_says_every_second_once() {
+    for secs in [20, 31, 70] {
+        let out = WhisperApr::transcribe_windows(
+            &audio(secs),
+            &TranscribeOptions::default(),
+            |window, _| {
+                Ok(TranscriptionResult {
+                    text: words_in(window).join(" "),
+                    ..result(vec![])
+                })
+            },
+        )
+        .expect("the stand-in decoder never fails");
+        assert_every_second_once(&out, secs);
+    }
+}
+
+/// FALSIFY-CHUNKGAP-011, with timestamps: one cue that runs to the window edge is
+/// kept, so none of it may be decoded again.
+#[test]
+fn a_cue_kept_to_the_window_edge_is_said_once() {
+    let out =
+        WhisperApr::transcribe_windows(&audio(70), &TranscribeOptions::default(), |window, _| {
+            Ok(result(vec![Segment {
+                start: 0.0,
+                end: window.len() as f32 / RATE,
+                text: words_in(window).join(" "),
+                tokens: vec![],
+            }]))
+        })
+        .expect("the stand-in decoder never fails");
+    assert_every_second_once(&out, 70);
+}
+
+/// FALSIFY-CHUNKGAP-012 — a last cue that ends between 25 s and 29 s is kept, so the
+/// next window starts at its end. With the advance capped at 25 s the last words of
+/// the window were decoded and emitted a second time.
+#[test]
+fn a_kept_cue_is_not_decoded_again() {
+    for cue_secs in [24, 25, 26, 27, 28, 29] {
+        let out =
+            WhisperApr::transcribe_windows(&audio(70), &TranscribeOptions::default(), |w, _| {
+                let heard = &w[..w.len().min(cue_secs * RATE as usize)];
+                Ok(result(vec![Segment {
+                    start: 0.0,
+                    end: heard.len() as f32 / RATE,
+                    text: words_in(heard).join(" "),
+                    tokens: vec![],
+                }]))
+            })
+            .expect("the stand-in decoder never fails");
+        assert_every_second_once(&out, 70);
+    }
+}
+
+/// FALSIFY-CHUNKGAP-002 — every window starts after the one before it, also when the
+/// last kept cue ends at or next to the window start and when nothing is heard.
+#[test]
+fn every_window_moves_the_loop_forward() {
+    let cue = |start, end| Segment {
+        start,
+        end,
+        text: "a".to_string(),
+        tokens: vec![],
+    };
+    // (the cues of every window, the most windows 70 s may take)
+    for (heard, most) in [
+        (vec![], 3),
+        (vec![cue(0.0, 0.0)], 3),
+        (vec![cue(0.0, 0.06)], 70),
+        (vec![cue(0.0, 0.3), cue(0.3, 30.0)], 70),
+    ] {
+        let mut starts: Vec<f32> = Vec::new();
+        WhisperApr::transcribe_windows(&audio(70), &TranscribeOptions::default(), |w, _| {
+            starts.push(w[0]);
+            assert!(starts.len() <= most, "{heard:?}: {starts:?}");
+            Ok(result(heard.clone()))
+        })
+        .expect("the stand-in decoder never fails");
+        assert!(starts.windows(2).all(|s| s[0] < s[1]), "{starts:?}");
+        assert!(
+            starts.last().is_some_and(|&s| s >= 40.0 * RATE),
+            "stopped early"
+        );
+    }
+}
+
+/// The loop ends when a cue is kept to the edge and a tail of under a second with no
+/// speech follows. An advance of "what was covered" alone would be zero there.
+#[test]
+fn a_silent_short_tail_ends_the_loop() {
+    let recording = &audio(31)[..(30.7 * RATE) as usize];
+    let mut windows = 0;
+    let out = WhisperApr::transcribe_windows(recording, &TranscribeOptions::default(), |w, _| {
+        windows += 1;
+        assert!(windows < 10, "the loop does not end");
+        if w[0] > 0.0 {
+            return Ok(result(vec![]));
+        }
+        Ok(result(vec![Segment {
+            start: 0.0,
+            end: 30.0,
+            text: words_in(w).join(" "),
+            tokens: vec![],
+        }]))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_every_second_once(&out, 30);
+}
+
+/// Both pipelines get their segments here: a decode without timestamps has none,
+/// and the window loop makes the cues.
+#[test]
+fn a_decode_without_timestamps_has_no_segments() {
+    let decode = |_: &[u32]| Some("words".to_string());
+    assert!(WhisperApr::segments_from_tokens(&[100, 101], decode).is_empty());
+    let ts = crate::tokenizer::special_tokens::TIMESTAMP_BASE;
+    assert_eq!(
+        WhisperApr::segments_from_tokens(&[ts, 100, ts + 50], decode).len(),
+        1
+    );
+}
+
+/// FALSIFY-CHUNKGAP-009 — a failed window fails the run. Returning what the
+/// other windows produced would be a transcript with a silent hole.
+#[test]
+fn a_failed_window_fails_the_run() {
+    let mut windows = 0;
+    let out =
+        WhisperApr::transcribe_windows(&audio(70), &TranscribeOptions::default(), |window, _| {
+            windows += 1;
+            if windows == 2 {
+                return Err(WhisperError::Inference("window 2".to_string()));
+            }
+            Ok(closed_sentences(window))
+        });
+    assert!(out.is_err());
+    assert_eq!(windows, 2, "no window runs after the failure");
+}
+
+/// FALSIFY-CHUNKGAP-010 — the CUDA pipeline had its own copy of the loop, so the
+/// fix for issue #84 never reached it. It needs a GPU to run, which CI does not
+/// have, so this reads the source: the pipeline calls the shared loop and does
+/// not step through the audio itself.
+#[test]
+fn the_cuda_pipeline_uses_the_shared_window_loop() {
+    let source = include_str!("cuda/impl_generated.rs");
+    assert!(
+        source.contains("WhisperApr::transcribe_windows("),
+        "the CUDA pipeline does not call the shared window loop"
+    );
+    assert!(
+        !source.contains("offset += "),
+        "the CUDA pipeline advances an audio offset itself"
+    );
+}

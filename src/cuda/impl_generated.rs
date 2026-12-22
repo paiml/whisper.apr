@@ -3348,14 +3348,9 @@ impl WhisperCuda {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
-        const N_SAMPLES_30S: usize = 480_000; // 30 seconds at 16kHz
-
-        // Use chunked processing for audio longer than 30 seconds
-        if audio.len() > N_SAMPLES_30S {
-            return self.transcribe_gpu_chunked(audio, options);
-        }
-
-        self.transcribe_gpu_single_chunk(audio, &options)
+        crate::WhisperApr::transcribe_windows(audio, &options, |window, window_options| {
+            self.transcribe_gpu_single_chunk(window, window_options)
+        })
     }
 
     /// Transcribe a single chunk of audio (<=30 seconds) on GPU.
@@ -3436,80 +3431,12 @@ impl WhisperCuda {
             );
         }
 
-        let segments = Self::build_segments(&tokens, &text, audio.len(), &self.tokenizer);
+        let segments = Self::build_segments(&tokens, &self.tokenizer);
 
         Ok(TranscriptionResult {
             text,
             language,
             segments,
-            profiling: None,
-        })
-    }
-
-    /// Transcribe long audio using chunked streaming on GPU.
-    ///
-    /// Splits audio into 30-second chunks, transcribes each independently,
-    /// then merges results with timestamp adjustment.
-    fn transcribe_gpu_chunked(
-        &mut self,
-        audio: &[f32],
-        #[allow(clippy::needless_pass_by_value)] options: TranscribeOptions,
-    ) -> WhisperResult<TranscriptionResult> {
-        const CHUNK_SAMPLES: usize = 480_000; // 30 seconds at 16kHz
-
-        let language = options.language.clone().unwrap_or_else(|| "en".to_string());
-        let mut all_segments: Vec<crate::Segment> = Vec::new();
-        let mut all_text = String::new();
-
-        let mut offset = 0;
-        while offset < audio.len() {
-            let chunk_end = (offset + CHUNK_SAMPLES).min(audio.len());
-            let chunk = &audio[offset..chunk_end];
-
-            // Skip very short final chunks (less than 0.5 seconds)
-            if chunk.len() < crate::audio::SAMPLE_RATE as usize / 2 {
-                break;
-            }
-
-            let chunk_options = TranscribeOptions {
-                language: Some(language.clone()),
-                task: options.task,
-                strategy: options.strategy,
-                word_timestamps: options.word_timestamps,
-                profile: options.profile,
-                prompt: options.prompt.clone(),
-                hotwords: options.hotwords.clone(),
-                repetition_penalty: options.repetition_penalty,
-            };
-
-            let chunk_result = self.transcribe_gpu_single_chunk(chunk, &chunk_options)?;
-            let time_offset = offset as f32 / crate::audio::SAMPLE_RATE as f32;
-
-            // Append text
-            if !chunk_result.text.trim().is_empty() {
-                if !all_text.is_empty() {
-                    all_text.push(' ');
-                }
-                all_text.push_str(&chunk_result.text);
-            }
-
-            // Adjust segment timestamps and collect
-            for mut seg in chunk_result.segments {
-                seg.start += time_offset;
-                seg.end += time_offset;
-                all_segments.push(seg);
-            }
-
-            offset += CHUNK_SAMPLES;
-        }
-
-        // Split any remaining long segments at sentence boundaries
-        let final_segments = crate::timestamps::split_long_segments(&all_segments, 10.0);
-
-        Ok(TranscriptionResult {
-            text: all_text,
-            language,
-            segments: final_segments,
             profiling: None,
         })
     }
@@ -3549,15 +3476,8 @@ impl WhisperCuda {
     }
 
     /// Build segments from decoded tokens (shared with the CPU path).
-    fn build_segments(
-        tokens: &[u32],
-        text: &str,
-        audio_len: usize,
-        tokenizer: &BpeTokenizer,
-    ) -> Vec<crate::Segment> {
-        crate::WhisperApr::segments_from_tokens(tokens, text, audio_len, |ts| {
-            tokenizer.decode(ts).ok()
-        })
+    fn build_segments(tokens: &[u32], tokenizer: &BpeTokenizer) -> Vec<crate::Segment> {
+        crate::WhisperApr::segments_from_tokens(tokens, |ts| tokenizer.decode(ts).ok())
     }
 
     /// Print trace summary to stderr.

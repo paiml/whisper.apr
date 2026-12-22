@@ -451,22 +451,17 @@ impl WhisperApr {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
-        // Use chunked processing for audio longer than 30 seconds
-        if audio.len() > Self::CHUNK_SAMPLES {
-            return self.transcribe_chunked(audio, options);
-        }
-
-        // Process short audio in a single pass
-        self.transcribe_single_chunk(audio, options)
+        Self::transcribe_windows(audio, &options, |window, window_options| {
+            self.transcribe_single_chunk(window, window_options.clone())
+        })
     }
 
     /// Transcribe a single chunk of audio (≤30 seconds)
     ///
     /// Internal method for processing audio that fits in a single chunk.
-    /// Segments for one decoded window: from timestamp tokens when the decode
-    /// produced them, otherwise one cue split at sentence boundaries.
-    fn segments_from_decode(&self, tokens: &[u32], text: &str, audio_len: usize) -> Vec<Segment> {
-        Self::segments_from_tokens(tokens, text, audio_len, |ts| self.tokenizer.decode(ts).ok())
+    /// Segments of one decoded window, from its timestamp tokens.
+    fn segments_from_decode(&self, tokens: &[u32]) -> Vec<Segment> {
+        Self::segments_from_tokens(tokens, |ts| self.tokenizer.decode(ts).ok())
     }
 
     fn transcribe_single_chunk(
@@ -590,8 +585,8 @@ impl WhisperApr {
         // 6. Convert full token sequence to text
         let text = self.tokenizer.decode(&tokens)?;
 
-        // 7. Extract segments with timestamps (fallback: sentence-split for full audio)
-        let segments = self.segments_from_decode(&tokens, &text, audio.len());
+        // 7. Extract segments with timestamps
+        let segments = self.segments_from_decode(&tokens);
 
         // 8. Build result with profiling from BrickProfiler (sovereign tooling)
         #[cfg(feature = "std")]
@@ -715,26 +710,7 @@ impl WhisperApr {
         })
     }
 
-    /// Transcribe long audio using chunked streaming with overlap
-    ///
-    /// Splits audio into 30-second chunks with 2-second overlap, transcribes
-    /// each chunk independently, then merges results to avoid duplication
-    /// at chunk boundaries.
-    ///
-    /// # Algorithm (per spec §3.4)
-    ///
-    /// 1. Split audio into chunks: `windows(CHUNK + OVERLAP).step_by(CHUNK)`
-    /// 2. Transcribe each chunk independently
-    /// 3. Merge overlapping text by finding common subsequences
-    /// 4. Adjust segment timestamps based on chunk offset
-    ///
-    /// # Arguments
-    /// * `audio` - Audio samples (mono, 16kHz, any length)
-    /// * `options` - Transcription options
-    ///
-    /// # Returns
-    /// Merged transcription result
-    /// The audio windows `transcribe_chunked` will hand to the encoder.
+    /// The audio windows `transcribe_windows` will hand to the encoder.
     ///
     /// Pure and model-free ON PURPOSE. The bug this replaces produced 35s
     /// windows for a 30s encoder, and no test could see it: the only chunking
@@ -770,9 +746,9 @@ impl WhisperApr {
                 break;
             }
             // The plan a fully-transcribed run produces: a window that decodes
-            // end to end advances by the step, which is where the overlap
-            // comes from. Shares `window_advance` with the real loop so the
-            // plan and the loop cannot drift apart.
+            // end to end is followed by the next one without overlap. Shares
+            // `window_advance` with the real loop so the plan and the loop cannot
+            // drift apart.
             offset += Self::window_advance(window, window);
         }
         out
@@ -796,11 +772,12 @@ impl WhisperApr {
     /// * `covered == 0` — the decode ran over the whole window and put nothing
     ///   on the timeline. That audio was examined and rejected, not skipped, so
     ///   the stride applies.
-    /// * otherwise — advance by the covered span, capped at the step (a window
-    ///   that decoded past the step keeps the declared overlap) and floored at
+    /// * otherwise — advance by the covered span: the next window starts where the
+    ///   last kept cue ends. A cap at the step made it start up to 5 s earlier, in
+    ///   the middle of a kept cue, and those words were emitted twice. Floored at
     ///   `MIN_ADVANCE_SAMPLES` so the loop cannot crawl.
     ///
-    /// Contract `window_advance`, FALSIFY-CHUNKGAP-001/002/003.
+    /// Contract `window_advance`, FALSIFY-CHUNKGAP-001/002/003/012.
     #[must_use]
     #[provable_contracts_macros::contract("whisper-chunk-advance-v1", equation = "window_advance")]
     pub fn window_advance(window_samples: usize, covered_samples: usize) -> usize {
@@ -809,7 +786,7 @@ impl WhisperApr {
             return step.min(window_samples);
         }
         let floor = Self::MIN_ADVANCE_SAMPLES.min(window_samples);
-        covered_samples.min(step).max(floor)
+        covered_samples.max(floor)
     }
 
     /// How much of a `window_samples`-long window these segments put on the
@@ -877,10 +854,8 @@ impl WhisperApr {
 
     /// Settle one window's segments onto the absolute timeline (#105).
     ///
-    /// Windows overlap by `OVERLAP_SAMPLES`, so the next window re-decodes
-    /// audio the previous one already emitted. Like the reference seek, the
-    /// timeline is only extended up to `decoded_until` (absolute seconds),
-    /// the end of the last closed segment:
+    /// Like the reference seek, the timeline is only extended from `decoded_until`
+    /// (absolute seconds), the end of the last closed segment:
     ///
     /// * segments that end at or before `decoded_until` are the same speech
     ///   again and are dropped;
@@ -921,125 +896,147 @@ impl WhisperApr {
         (kept, seek)
     }
 
-    fn transcribe_chunked(
-        &self,
+    /// Transcribe audio of any length, one encoder window at a time, for every
+    /// backend. `decode_window` transcribes one window and returns its segments
+    /// in window-local seconds.
+    ///
+    /// The CPU and the CUDA pipeline each used to have their own loop. The CPU copy
+    /// was fixed for issues #84 and #105 and the CUDA copy was not: it kept a
+    /// constant 30 s stride and lost the speech between the last closed segment
+    /// and the window edge. There is one loop now, so there is one advance rule.
+    ///
+    /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
+    /// the encoder accepts at most 1500 frames (30 s).
+    ///
+    /// Contract `timeline_coverage`, FALSIFY-CHUNKGAP-007..012.
+    ///
+    /// # Errors
+    /// Returns the first error of `decode_window`; no partial transcript.
+    #[provable_contracts_macros::contract(
+        "whisper-chunk-advance-v1",
+        equation = "timeline_coverage"
+    )]
+    pub(crate) fn transcribe_windows(
         audio: &[f32],
-        options: TranscribeOptions,
+        options: &TranscribeOptions,
+        mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<TranscriptionResult>,
     ) -> WhisperResult<TranscriptionResult> {
-        let chunk_size = Self::CHUNK_SAMPLES;
+        // Audio that fits one window is decoded as it is. The decoder can still
+        // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
+        if audio.len() <= Self::CHUNK_SAMPLES {
+            let mut decoded = decode_window(audio, options)?;
+            let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
+            decoded.segments = if decoded.segments.is_empty() {
+                Self::untimed_cues(&decoded.text, audio_secs, 0.0)
+            } else {
+                Self::place_window_segments(decoded.segments, audio_secs, 0.0)
+            };
+            decoded.text = Self::text_of(&decoded.segments);
+            return Ok(decoded);
+        }
 
-        // Determine language from first chunk (for consistency)
+        let sample_rate = audio::SAMPLE_RATE as f32;
+        // One language for the whole recording.
         let language = options.language.clone().unwrap_or_else(|| "en".to_string());
+        let window_options = TranscribeOptions {
+            language: Some(language.clone()),
+            ..options.clone()
+        };
 
         let mut all_segments: Vec<Segment> = Vec::new();
-        let mut all_text = String::new();
-
         // Absolute time (seconds) the timeline has reached: the end of the last
         // closed segment. Everything before it is emitted; the next window
         // decodes from here (#105).
         let mut decoded_until = 0.0_f32;
 
-        // Process audio in chunks
         let mut offset = 0;
         while offset < audio.len() {
-            // Calculate chunk boundaries.
-            //
-            // The window is `chunk_size` and NOT `chunk_size + overlap`: the
-            // encoder accepts at most 1500 mel frames (30s), and a 35s window
-            // is 1750, so every audio longer than one chunk failed with
-            // "sequence length 1750 exceeds max 1500". Overlap comes from the
-            // shorter `step` above, which is where it belongs — extending the
-            // window instead only made it too big for the model to accept.
-            let chunk_end = (offset + chunk_size).min(audio.len());
-            let chunk = &audio[offset..chunk_end];
-
-            // Skip very short final chunks (less than 0.5 seconds)
-            if chunk.len() < audio::SAMPLE_RATE as usize / 2 {
+            let window_end = (offset + Self::CHUNK_SAMPLES).min(audio.len());
+            let window = &audio[offset..window_end];
+            // Skip very short final windows (less than 0.5 seconds)
+            if window.len() < audio::SAMPLE_RATE as usize / 2 {
                 break;
             }
 
-            // Transcribe this chunk
-            let chunk_options = TranscribeOptions {
-                language: Some(language.clone()),
-                task: options.task,
-                strategy: options.strategy,
-                word_timestamps: options.word_timestamps,
-                profile: options.profile,
-                prompt: options.prompt.clone(),
-                hotwords: options.hotwords.clone(),
-                repetition_penalty: options.repetition_penalty,
-            };
-
-            let chunk_result = self.transcribe_single_chunk(chunk, chunk_options)?;
-
-            // Calculate time offset for this chunk
-            let time_offset = offset as f32 / audio::SAMPLE_RATE as f32;
+            let decoded = decode_window(window, &window_options)?;
 
             // Settle this window onto the timeline: drop the audio the earlier
             // windows already emitted (the overlap), and hand a segment cut at
             // the window edge to the next window.
-            let window_secs = chunk.len() as f32 / audio::SAMPLE_RATE as f32;
-            let is_last_window = chunk_end >= audio.len();
-            let text_fallback = chunk_result.segments.is_empty();
+            let time_offset = offset as f32 / sample_rate;
+            let window_secs = window.len() as f32 / sample_rate;
+            if decoded.segments.is_empty() && !decoded.text.trim().is_empty() {
+                // No timestamps, so no cue boundary to start again from: the whole
+                // window is taken, and the next one starts where it ended.
+                all_segments.extend(Self::untimed_cues(&decoded.text, window_secs, time_offset));
+                offset = window_end;
+                decoded_until = offset as f32 / sample_rate;
+                continue;
+            }
             let (kept, seek) = Self::seek_window_segments(
-                chunk_result.segments,
+                decoded.segments,
                 window_secs,
                 time_offset,
-                is_last_window,
+                window_end >= audio.len(),
                 decoded_until,
             );
-
-            // Text comes from the kept segments, so the text and the cues agree
-            // and nothing emitted twice.
-            let chunk_text = if text_fallback {
-                chunk_result.text.clone()
-            } else {
-                kept.iter()
-                    .map(|seg| seg.text.trim())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            if !chunk_text.is_empty() {
-                if !all_text.is_empty() {
-                    all_text.push(' ');
-                }
-                all_text.push_str(&chunk_text);
-            }
             all_segments.extend(kept);
 
             // Advance to where the timeline now ends, never past what the
             // decode covered. A constant stride here is what dropped 8s and
             // 14s of speech in issue #84.
-            let covered = ((seek - time_offset).max(0.0) * audio::SAMPLE_RATE as f32) as usize;
+            let covered =
+                (((seek - time_offset).max(0.0) * sample_rate) as usize).min(window.len());
             decoded_until = seek;
-            offset += Self::window_advance(chunk.len(), covered.min(chunk.len()));
+            offset += Self::window_advance(window.len(), covered);
         }
 
-        // Merge overlapping segments if any
-        let merged_segments = self.merge_overlapping_segments(all_segments);
-
-        // Split long segments at sentence boundaries for proper subtitles
-        let final_segments =
-            timestamps::split_long_segments(&merged_segments, Self::MAX_SUBTITLE_SECS);
+        // The text is the kept cues, so the two agree.
+        let text = Self::text_of(&all_segments);
+        // Merge overlapping segments, then split long ones at sentence
+        // boundaries for proper subtitles.
+        let segments = timestamps::split_long_segments(
+            &Self::stitch_segments(all_segments),
+            Self::MAX_SUBTITLE_SECS,
+        );
 
         Ok(TranscriptionResult {
-            text: all_text,
+            text,
             language,
-            segments: final_segments,
+            segments,
             profiling: None,
         })
     }
 
-    /// Merge overlapping segments from chunked transcription
-    ///
-    /// Combines segments that overlap in time, preferring the segment
-    /// with more text content.
-    fn merge_overlapping_segments(&self, segments: Vec<Segment>) -> Vec<Segment> {
-        Self::stitch_segments(segments)
+    /// Cues for a window that was decoded without timestamps: its whole text over its
+    /// whole length, split at sentence ends. The times inside it are estimates.
+    fn untimed_cues(text: &str, window_secs: f32, time_offset: f32) -> Vec<Segment> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let whole = Segment {
+            start: time_offset,
+            end: time_offset + window_secs,
+            text: text.to_string(),
+            tokens: vec![],
+        };
+        timestamps::split_long_segments(&[whole], Self::MAX_SUBTITLE_SECS)
     }
 
-    /// Stitch per-window segments onto one timeline (see `merge_overlapping_segments`).
+    /// The words of the cues, separated by one space.
+    fn text_of(segments: &[Segment]) -> String {
+        segments
+            .iter()
+            .map(|seg| seg.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Stitch per-window segments onto one timeline.
+    ///
+    /// Combines segments that overlap in time.
     #[must_use]
     pub fn stitch_segments(segments: Vec<Segment>) -> Vec<Segment> {
         if segments.is_empty() {
@@ -1296,27 +1293,17 @@ impl WhisperApr {
         detector.detect(logits_fn)
     }
 
-    /// Timestamped segments from the token stream, or the whole text split by sentence
-    /// when the decoder emitted no timestamps.
+    /// Timestamped segments from the token stream. Empty when the decoder emitted no
+    /// timestamps: `transcribe_windows` then makes the cues from the text.
     pub(crate) fn segments_from_tokens(
         tokens: &[u32],
-        text: &str,
-        audio_len: usize,
         decode: impl Fn(&[u32]) -> Option<String>,
     ) -> Vec<Segment> {
         if timestamps::has_timestamps(tokens) {
-            return timestamps::extract_segments(tokens, decode);
+            timestamps::extract_segments(tokens, decode)
+        } else {
+            Vec::new()
         }
-        if text.trim().is_empty() {
-            return Vec::new();
-        }
-        let single = vec![Segment {
-            start: 0.0,
-            end: audio_len as f32 / audio::SAMPLE_RATE as f32,
-            text: text.to_string(),
-            tokens: tokens.to_vec(),
-        }];
-        timestamps::split_long_segments(&single, Self::MAX_SUBTITLE_SECS)
     }
 
     /// Decode tokens from audio features
@@ -5859,12 +5846,11 @@ mod tests {
         }
     }
 
-    /// The overlap the constant promises is actually delivered — it comes from
-    /// the step, not from a longer window. Without this the bug could be
-    /// "fixed" by dropping overlap entirely, which would break the text merge
-    /// that assumes overlap sits at each later chunk's start.
+    /// FALSIFY-CHUNKGAP-012 — a window that was decoded to its end is followed by the
+    /// next one: an overlap would decode, and emit, its last seconds twice. The old
+    /// text merge that needed an overlap is gone; the text is the words of the cues.
     #[test]
-    fn consecutive_windows_overlap_by_the_declared_amount() {
+    fn fully_decoded_windows_follow_each_other_without_overlap() {
         let windows = WhisperApr::chunk_windows(145 * 16_000);
         assert!(
             windows.len() >= 3,
@@ -5877,11 +5863,7 @@ mod tests {
             if prev_end == 145 * 16_000 {
                 continue; // final window is clamped
             }
-            assert_eq!(
-                prev_end - next_start,
-                WhisperApr::OVERLAP_SAMPLES,
-                "overlap between windows is not OVERLAP_SAMPLES"
-            );
+            assert_eq!(prev_end, next_start, "the windows overlap or leave a gap");
         }
     }
 
@@ -5899,7 +5881,7 @@ mod tests {
         );
         for pair in windows.windows(2) {
             assert!(
-                pair[1].0 < pair[0].1,
+                pair[1].0 <= pair[0].1,
                 "gap between windows: {:?} then {:?}",
                 pair[0],
                 pair[1]
@@ -5997,19 +5979,15 @@ mod tests {
         assert_eq!(short_rows, 5, "every row must be a short decode");
     }
 
-    /// FALSIFY-CHUNKGAP-002 — the declared overlap survives. A window that
-    /// decodes past the step still advances by the step, so the text merge
-    /// keeps something to trim. Without this the #84 fix could be "advance by
-    /// covered always", which silently deletes the overlap.
+    /// FALSIFY-CHUNKGAP-002 — a decode that goes past the step advances by all of it, a
+    /// decode with nothing in it by the step, and the loop always moves.
     #[test]
-    fn a_full_decode_still_advances_by_the_step() {
+    fn the_advance_is_the_decoded_span_and_never_zero() {
         let step = WhisperApr::CHUNK_SAMPLES - WhisperApr::OVERLAP_SAMPLES;
         let window = WhisperApr::CHUNK_SAMPLES;
-        assert_eq!(WhisperApr::window_advance(window, window), step);
-        assert_eq!(
-            WhisperApr::window_advance(window, (29.6 * 16_000.0) as usize),
-            step
-        );
+        assert_eq!(WhisperApr::window_advance(window, window), window);
+        let covered = (28.6 * 16_000.0) as usize;
+        assert_eq!(WhisperApr::window_advance(window, covered), covered);
         // A decode that produced nothing examined the whole window: stride.
         assert_eq!(WhisperApr::window_advance(window, 0), step);
         // ...but never past the end of a short final window.
@@ -6172,33 +6150,27 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_empty() {
-        let whisper = WhisperApr::tiny();
         let segments: Vec<Segment> = vec![];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert!(merged.is_empty());
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_single() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![Segment {
             start: 0.0,
             end: 5.0,
             text: "Hello".to_string(),
             tokens: vec![1, 2, 3],
         }];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "Hello");
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_no_overlap() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![
             Segment {
                 start: 0.0,
@@ -6213,16 +6185,14 @@ mod tests {
                 tokens: vec![2],
             },
         ];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "Hello");
         assert_eq!(merged[1].text, "World");
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_with_overlap() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![
             Segment {
                 start: 0.0,
@@ -6237,7 +6207,7 @@ mod tests {
                 tokens: vec![2],
             },
         ];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "Hello World");
         assert_eq!(merged[0].start, 0.0);
@@ -6246,9 +6216,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_multiple_overlaps() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![
             Segment {
                 start: 0.0,
@@ -6275,7 +6243,7 @@ mod tests {
                 tokens: vec![4],
             },
         ];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "A B C");
         assert_eq!(merged[0].end, 15.0);

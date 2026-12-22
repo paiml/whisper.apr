@@ -1,5 +1,5 @@
 metadata:
-  version: "1.0.0"
+  version: "2.0.0"
   author: "Sovereign AI Stack"
   description: "Long-audio window advance contract: the window loop follows what the decode covered, so no voiced span is absent from the emitted timeline"
   crate: "whisper-apr"
@@ -7,16 +7,18 @@ metadata:
     - "whisper.apr issue #84 (multi-second spans of speech silently dropped: 17.00->25.00 on a 52.58s recording, 36.00->50.00 plus a 4.96s tail on a 193.40s recording)"
     - "whisper.apr issue #82/#83 (window WIDTH; this contract is about window ADVANCE and is a different failure)"
     - "src/core_generated.rs WhisperApr::window_advance — single source of truth for the advance"
+    - "src/core_generated.rs WhisperApr::transcribe_windows — the one window loop; the CPU and the CUDA pipeline both call it"
+    - "whisper.apr issues #82 and #105: the 5 s overlap (rule 002 up to 1.x) protected a word cut by the window edge while the step was constant. Since #105 a cue that reaches the edge is dropped and decoded again (rule 007), so the overlap only repeated kept words"
     - "OpenAI whisper transcribe(): seek advances to the last emitted timestamp, never by a constant stride"
 
 equations:
   window_advance:
-    formula: "advance(w, c) = if c = 0 then min(step, w) else max(min(c, step), min(floor, w))"
+    formula: "advance(w, c) = if c = 0 then min(step, w) else max(c, min(floor, w))"
     domain: "w = window samples > 0, c = covered samples in [0, w], step = CHUNK_SAMPLES - OVERLAP_SAMPLES, floor = MIN_ADVANCE_SAMPLES"
     invariants:
       - "c > 0 and c >= floor implies advance(w, c) <= c — the loop never starts a window past the point the previous decode reached"
       - "advance(w, c) >= 1 — the loop always makes progress and terminates"
-      - "c >= step implies advance(w, c) = step — a window that decoded past the step keeps the declared overlap"
+      - "c >= floor implies advance(w, c) = c — the next window starts where the last kept cue ends, so no kept cue is decoded again"
       - "c = 0 implies advance(w, c) = min(step, w) — a window the decode examined and rejected is strided past, not re-examined forever"
   decoded_coverage:
     formula: "covered(S, w) = min(w, round(max{ seg.end : seg in S } * SAMPLE_RATE))"
@@ -26,15 +28,21 @@ equations:
       - "covered(S, w) <= w — a hallucinated over-long segment cannot inflate the advance past its own window"
   timeline_coverage:
     formula: "union over windows i of [offset_i, offset_i + covered_i] = [0, audio_len]"
-    domain: "the window loop of transcribe_chunked over any audio longer than CHUNK_SAMPLES"
+    domain: "transcribe_windows, for every backend, over any audio longer than CHUNK_SAMPLES"
     invariants:
       - "offset_{i+1} <= offset_i + covered_i — the emitted timeline has no hole"
       - "the last window's decoded span reaches audio_len (up to the 0.5s tail guard)"
+      - "a segment cut by a window edge is decoded again by the next window and emitted once"
+      - "when something was kept, offset_{i+1} = offset_i + covered_i (at least the floor), so none of it is emitted twice"
+      - "the text is the words of the kept cues"
+      - "no backend steps through the audio itself"
+      - "an error in one window is the result of the run — a transcript never has a silent hole"
   segment_placement:
     formula: "place(S, w_secs, t0) = { (max(s.start,0)+t0, min(s.end,w_secs)+t0) : s in S, s.start < w_secs }"
     domain: "S = one window's segments in window-local seconds, w_secs = window duration, t0 = window offset"
     invariants:
       - "no emitted cue ends after the end of the window it was decoded from"
+      - "no emitted cue ends after the end of the audio, also when the audio fits one window"
   overlap_trim:
     formula: "skip(n, o, w) = if o = 0 then 0 else min(n, floor(n * (o / w) * 0.8))"
     domain: "n = words in this window's text, o = MEASURED overlap samples with the previous decode, w = window samples"
@@ -52,8 +60,8 @@ proof_obligations:
     formal: "forall w > 0, c: window_advance(w, c) > 0"
     applies_to: all
   - type: invariant
-    property: "Declared overlap survives a full decode"
-    formal: "c >= step implies window_advance(w, c) = step"
+    property: "The advance is the decoded span"
+    formal: "c >= MIN_ADVANCE_SAMPLES implies window_advance(w, c) = c"
     applies_to: all
   - type: invariant
     property: "No hole in the emitted timeline"
@@ -67,6 +75,26 @@ proof_obligations:
     property: "Only a measured overlap is trimmed"
     formal: "overlap_skip_words(n, 0, w) = 0"
     applies_to: all
+  - type: invariant
+    property: "Every sentence is emitted once"
+    formal: "forall s in speech: count(s, segments(transcribe_windows(audio, o, d))) = 1, for a decoder d that closes the sentences ending inside its window"
+    applies_to: all
+  - type: invariant
+    property: "Every second of speech is emitted once without cue boundaries"
+    formal: "forall t < len(audio): count(t, text(transcribe_windows(audio, o, d))) = 1, for a decoder d that returns no timestamps or one cue over the whole window"
+    applies_to: all
+  - type: invariant
+    property: "No cue ends after the audio"
+    formal: "forall s in segments(transcribe_windows(audio, o, d)): s.end <= len(audio) / SAMPLE_RATE"
+    applies_to: all
+  - type: invariant
+    property: "A failed window fails the run"
+    formal: "(exists i: d(window_i) = Err) implies transcribe_windows(audio, o, d) = Err"
+    applies_to: all
+  - type: invariant
+    property: "One window loop for every backend"
+    formal: "forall b in {CPU, CUDA}: transcribe_b(audio, o) = transcribe_windows(audio, o, d_b)"
+    applies_to: all
 
 falsification_tests:
   - id: FALSIFY-CHUNKGAP-001
@@ -75,10 +103,10 @@ falsification_tests:
     prediction: "verified"
     if_fails: "A window that decoded 17s of its 30s advances 25s, so 8s of speech is never handed to the model again (issue #84 regression)"
   - id: FALSIFY-CHUNKGAP-002
-    rule: "Declared overlap survives a full decode; loop terminates"
-    test: "a_full_decode_still_advances_by_the_step"
+    rule: "The advance is the decoded span; loop terminates"
+    test: "the_advance_is_the_decoded_span_and_never_zero"
     prediction: "verified"
-    if_fails: "Either the 5s overlap was silently deleted, or a degenerate decode makes the loop crawl one sample at a time"
+    if_fails: "Either a window that decoded past 25 s is partly decoded again, or a degenerate decode makes the loop crawl one sample at a time"
   - id: FALSIFY-CHUNKGAP-003
     rule: "No hole in the emitted timeline"
     test: "decoded_spans_leave_no_hole_in_the_audio"
@@ -99,6 +127,36 @@ falsification_tests:
     test: "coverage_is_measured_from_the_segments"
     prediction: "verified"
     if_fails: "Coverage is assumed rather than measured, or a hallucinated over-long segment inflates the advance past its window"
+  - id: FALSIFY-CHUNKGAP-007
+    rule: "Every sentence is emitted once"
+    test: "no_sentence_is_lost_at_a_window_edge"
+    prediction: "verified"
+    if_fails: "A loop with a constant 30 s stride never decodes the sentence that runs across the window edge; the CUDA pipeline did this until the loops were merged"
+  - id: FALSIFY-CHUNKGAP-008
+    rule: "No cue ends after the audio"
+    test: "no_cue_ends_after_the_audio"
+    prediction: "verified"
+    if_fails: "A 2 s tail window emits a cue that ends 28 s after the recording"
+  - id: FALSIFY-CHUNKGAP-009
+    rule: "A failed window fails the run"
+    test: "a_failed_window_fails_the_run"
+    prediction: "verified"
+    if_fails: "The transcript is returned with the failed window missing and no error"
+  - id: FALSIFY-CHUNKGAP-010
+    rule: "One window loop for every backend"
+    test: "the_cuda_pipeline_uses_the_shared_window_loop"
+    prediction: "verified"
+    if_fails: "A backend has its own copy of the loop again, and a fix to one does not reach the other"
+  - id: FALSIFY-CHUNKGAP-011
+    rule: "Every second of speech is emitted once without cue boundaries"
+    test: "an_untimed_decode_says_every_second_once"
+    prediction: "verified"
+    if_fails: "The next window starts 25 s after a window whose 30 s were all emitted, and 5 s of speech appear twice"
+  - id: FALSIFY-CHUNKGAP-012
+    rule: "The advance is the decoded span"
+    test: "a_kept_cue_is_not_decoded_again"
+    prediction: "verified"
+    if_fails: "A cue that ends at 28.6 s is kept, the next window starts at 25 s, and up to 5 s of words appear twice"
 
 qa_gate:
   id: QA-CHUNK-ADVANCE
@@ -107,11 +165,23 @@ qa_gate:
   max_complexity: 10
   required_tests:
     - window_advance_never_outruns_the_decode
-    - a_full_decode_still_advances_by_the_step
+    - the_advance_is_the_decoded_span_and_never_zero
+    - fully_decoded_windows_follow_each_other_without_overlap
+    - a_kept_cue_is_not_decoded_again
+    - every_window_moves_the_loop_forward
     - decoded_spans_leave_no_hole_in_the_audio
     - text_merge_trims_only_the_overlap_that_is_really_there
     - segments_never_escape_their_window
     - coverage_is_measured_from_the_segments
+    - no_sentence_is_lost_at_a_window_edge
+    - no_cue_ends_after_the_audio
+    - no_cue_ends_after_a_short_recording
+    - an_untimed_decode_says_every_second_once
+    - a_cue_kept_to_the_window_edge_is_said_once
+    - a_silent_short_tail_ends_the_loop
+    - a_decode_without_timestamps_has_no_segments
+    - a_failed_window_fails_the_run
+    - the_cuda_pipeline_uses_the_shared_window_loop
 
 kani_harnesses:
   - id: chunk-advance-kani-001
