@@ -314,3 +314,12 @@ fn srt_unreadable_reference_is_refused() {
     let result = score(("good-hyp.txt", "Hello"), ("bad-ref.srt", srt));
     assert_refused(result, "bad-ref.srt", 1);
 }
+
+#[test]
+fn srt_joined_cue_with_unparsed_timestamp_is_refused() {
+    let stamp = "00:00:02,000 --> 00:00:04,000 X1:10 X2:20";
+    assert!(crate::cli::commands::parse_srt_timestamp_line(stamp).is_none());
+    let srt = format!("1\n00:00:00,000 --> 00:00:02,000\nzebra\n2\n{stamp}\nzebra\n");
+    let result = score(("positioned.srt", &srt), ("positioned.txt", "Hello"));
+    assert_refused(result, "positioned.srt", 1);
+}

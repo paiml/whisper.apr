@@ -56,7 +56,7 @@ fn digits_around(chars: &[char], i: usize) -> bool {
 }
 
 /// Text lines of one trimmed cue block, or `None` when the block cannot be read: an
-/// optional number line, a timestamp line, then text holding no further timestamp line.
+/// optional number line, a timestamp line, then text lines, none of which holds "-->".
 fn cue_text<'a, 'b>(block: &'a [&'b str]) -> Option<&'a [&'b str]> {
     let timed = match block.split_first() {
         Some((first, rest)) if first.bytes().all(|b| b.is_ascii_digit()) => rest,
@@ -64,7 +64,7 @@ fn cue_text<'a, 'b>(block: &'a [&'b str]) -> Option<&'a [&'b str]> {
     };
     let (stamp, text) = timed.split_first()?;
     parse_srt_timestamp_line(stamp)?;
-    let one_cue = text.iter().all(|l| parse_srt_timestamp_line(l).is_none());
+    let one_cue = !text.iter().any(|l| l.contains("-->"));
     one_cue.then_some(text)
 }
 
