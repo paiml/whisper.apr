@@ -30,6 +30,7 @@ pub mod gpu_fit;
 pub mod model_loader;
 pub mod output;
 pub mod parity;
+pub mod scoreboard;
 
 pub use args::{Args, Command};
 pub use commands::{run, CliError, CliResult};

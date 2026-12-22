@@ -172,6 +172,9 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Export(e) => run_export(e.clone(), &args),
         Command::Apr(a) => crate::cli::apr_commands::run_apr(a, &args),
         Command::Selftest(s) => run_selftest(s.clone(), &args),
+        Command::Score(s) if s.reference.is_some() => {
+            crate::cli::scoreboard::run_reference(s, &args)
+        }
         Command::Score(s) => run_score(s.clone(), &args),
     }
 }
@@ -3314,7 +3317,7 @@ fn parse_srt_entries(content: &str) -> Vec<SrtEntry> {
 }
 
 /// Parse an SRT timestamp line like "00:00:01,500 --> 00:00:04,200"
-fn parse_srt_timestamp_line(line: &str) -> Option<(f64, f64)> {
+pub(crate) fn parse_srt_timestamp_line(line: &str) -> Option<(f64, f64)> {
     let parts: Vec<&str> = line.split("-->").collect();
     if parts.len() != 2 {
         return None;

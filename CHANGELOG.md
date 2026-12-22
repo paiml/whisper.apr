@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   domain-specific vocabulary (e.g. `--hotwords "Databricks,PySpark,SparkSQL"`) without the
   hallucination risk of `--prompt`. Safe with all model sizes including tiny/base. The existing
   `HotwordBooster` engine applies logit biasing during decoding — this flag exposes it to CLI users.
+- `whisper-apr score --reference <text|srt> --reference-kind <human-checked|agent-corrected|script|other-engine>`
+  reports the total word error rate of `-f` against a reference, with the word rules in the help. Without
+  `--reference` the output is unchanged; `--json` with `--reference` is refused for now (#182).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).

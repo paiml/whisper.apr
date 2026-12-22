@@ -1,0 +1,325 @@
+use super::*;
+use crate::cli::{run, Args, CliError, Command};
+use clap::Parser;
+use std::fs;
+use std::path::PathBuf;
+
+const FIRST: &str = "The quick brown fox jumps over the lazy dog.";
+const SECOND: &str = "Nobody expected the speech recognizer to finish early.";
+const REF: &str = "The quick brown fox jumps over the lazy dog. Nobody expected the speech recognizer to finish early.";
+
+fn errors(reference: &str, hypothesis: &str) -> usize {
+    levenshtein_distance(&normalize_words(reference), &normalize_words(hypothesis))
+}
+
+fn temp_file(name: &str, content: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("scoreboard-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join(name);
+    fs::write(&path, content).expect("write");
+    path
+}
+
+fn parse(argv: &[&str]) -> Result<Args, clap::Error> {
+    Args::try_parse_from(argv)
+}
+
+#[test]
+fn identical_text_has_no_errors() {
+    assert_eq!(errors(REF, REF), 0);
+}
+
+#[test]
+fn deleted_sentence_is_all_errors() {
+    assert_eq!(errors(REF, SECOND), normalize_words(FIRST).len());
+}
+
+#[test]
+fn added_sentence_is_all_errors() {
+    let hyp = format!("{REF} Extra words appear here now.");
+    assert_eq!(errors(REF, &hyp), 5);
+}
+
+#[test]
+fn misspelt_word_is_one_error() {
+    assert_eq!(errors("the quick brown fox", "the quik brown fox"), 1);
+}
+
+#[test]
+fn empty_hypothesis_is_one_hundred_percent() {
+    let words = normalize_words(REF).len();
+    assert_eq!(errors(REF, ""), words);
+    assert_eq!(
+        summary_line(ReferenceKind::Script, words, words),
+        format!("WER 100.0% against script text ({words} errors in {words} words)")
+    );
+}
+
+#[test]
+fn summary_line_states_kind_rate_and_counts() {
+    assert_eq!(
+        summary_line(ReferenceKind::AgentCorrected, 2, 30),
+        "WER 6.7% against agent-corrected text (2 errors in 30 words)"
+    );
+}
+
+#[test]
+fn word_rules() {
+    let cases: &[(&str, &[&str])] = &[
+        ("Don't stop", &["dont", "stop"]),
+        ("don\u{2019}t", &["dont"]),
+        ("state-of-the-art", &["state", "of", "the", "art"]),
+        ("AC/DC", &["ac", "dc"]),
+        ("snake_case_name", &["snake", "case", "name"]),
+        ("a \u{2013} b \u{2014} c", &["a", "b", "c"]),
+        (
+            "pi is 3.5 and 1,000 items",
+            &["pi", "is", "3.5", "and", "1,000", "items"],
+        ),
+        ("end.Next", &["end", "next"]),
+        ("version 2.x", &["version", "2", "x"]),
+        ("Costs $5, then 7%.", &["costs", "5", "then", "7"]),
+        ("twenty 20 stays", &["twenty", "20", "stays"]),
+        (
+            "caf\u{e9} \u{dc}n\u{ef}code",
+            &["caf\u{e9}", "\u{fc}n\u{ef}code"],
+        ),
+        ("", &[]),
+        ("(...)", &[]),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(normalize_words(input), *expected, "input {input:?}");
+    }
+}
+
+#[test]
+fn missing_kind_is_refused_by_clap() {
+    assert!(parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        "a.srt",
+        "--reference",
+        "r.txt"
+    ])
+    .is_err());
+    assert!(parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        "a.srt",
+        "--reference-kind",
+        "script"
+    ])
+    .is_err());
+    assert!(parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        "a.srt",
+        "--reference",
+        "r.txt",
+        "--reference-kind",
+        "nope"
+    ])
+    .is_err());
+}
+
+#[test]
+fn empty_reference_is_an_error() {
+    let ref_path = temp_file("empty-ref.txt", "  ...  \n");
+    let hyp_path = temp_file("empty-ref-hyp.txt", "hello there");
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        hyp_path.to_str().expect("utf8"),
+        "--reference",
+        ref_path.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+}
+
+#[test]
+fn missing_file_is_file_not_found() {
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        "/nonexistent/hyp.srt",
+        "--reference",
+        "/nonexistent/ref.txt",
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    assert!(matches!(run(args), Err(CliError::FileNotFound(_))));
+}
+
+#[test]
+fn json_with_reference_is_refused() {
+    let hyp = temp_file("json-hyp.txt", SECOND);
+    let reference = temp_file("json-ref.txt", REF);
+    let args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "-f",
+        hyp.to_str().expect("utf8"),
+        "--reference",
+        reference.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+}
+
+#[test]
+fn run_entry_with_reference_measures_and_succeeds() {
+    let hyp = temp_file("entry-hyp.txt", SECOND);
+    let reference = temp_file("entry-ref.txt", REF);
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        hyp.to_str().expect("utf8"),
+        "--reference",
+        reference.to_str().expect("utf8"),
+        "--reference-kind",
+        "human-checked",
+    ])
+    .expect("parse");
+    let result = run(args).expect("run");
+    assert!(result.success);
+    assert_eq!(
+        result.message,
+        "WER 52.9% against human-checked text (9 errors in 17 words)"
+    );
+}
+
+#[test]
+fn old_path_without_reference_is_unchanged() {
+    let srt = "1\n00:00:00,000 --> 00:00:03,000\nOne two three four five six seven eight nine ten eleven twelve.\n";
+    let path = temp_file("old-path.srt", srt);
+    let args = parse(&["whisper-apr", "score", "-f", path.to_str().expect("utf8")]).expect("parse");
+    let result = run(args).expect("run");
+    assert!(result.message.starts_with("Score: "), "{}", result.message);
+}
+
+#[test]
+fn command_is_score() {
+    let args = parse(&["whisper-apr", "score", "-f", "a.srt"]).expect("parse");
+    assert!(matches!(args.command, Command::Score(_)));
+}
+
+/// Run `score --reference` on two files made from the given names and contents
+fn score(hyp: (&str, &str), reference: (&str, &str)) -> Result<String, CliError> {
+    let hyp = temp_file(hyp.0, hyp.1);
+    let reference = temp_file(reference.0, reference.1);
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        hyp.to_str().expect("utf8"),
+        "--reference",
+        reference.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    run(args).map(|r| r.message)
+}
+
+fn no_errors(words: usize) -> String {
+    format!("WER 0.0% against script text (0 errors in {words} words)")
+}
+
+/// Assert that the run was refused, naming the file and block and none of the text
+fn assert_refused(result: Result<String, CliError>, file: &str, block: usize) {
+    let Err(CliError::InvalidArgument(message)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert!(message.contains(file), "{message}");
+    assert!(message.ends_with(&format!("block {block}")), "{message}");
+    assert!(!message.contains("zebra"), "{message}");
+}
+
+#[test]
+fn srt_against_same_plain_text_is_zero() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\n[MUSIC]\nHello there.\n\n2\n00:00:02,000 --> 00:00:04,000\nGeneral Kenobi [Swoosh]\n";
+    let result = score(
+        ("same.srt", srt),
+        ("same.txt", "Hello there. General Kenobi"),
+    );
+    assert_eq!(result.expect("run"), no_errors(4));
+}
+
+#[test]
+fn srt_blank_separator_with_spaces_splits_cues() {
+    let srt =
+        "1\n00:00:00,000 --> 00:00:02,000\nHello\n \n2\n00:00:02,000 --> 00:00:04,000\nWorld\n";
+    let result = score(("spaced.srt", srt), ("spaced.txt", "Hello World"));
+    assert_eq!(result.expect("run"), no_errors(2));
+}
+
+#[test]
+fn srt_cue_without_number_is_read() {
+    let srt = "00:00:00,000 --> 00:00:02,000\nHello there\n";
+    let result = score(("unnumbered.srt", srt), ("unnumbered.txt", "Hello there"));
+    assert_eq!(result.expect("run"), no_errors(2));
+}
+
+#[test]
+fn srt_with_crlf_is_read() {
+    let srt = "1\r\n00:00:00,000 --> 00:00:02,000\r\nHello\r\n\r\n2\r\n00:00:02,000 --> 00:00:04,000\r\nWorld\r\n";
+    let result = score(("crlf.srt", srt), ("crlf.txt", "Hello World"));
+    assert_eq!(result.expect("run"), no_errors(2));
+}
+
+#[test]
+fn srt_cue_without_text_has_no_words() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\n\n2\n00:00:02,000 --> 00:00:04,000\nWorld\n";
+    let result = score(("textless.srt", srt), ("textless.txt", "World"));
+    assert_eq!(result.expect("run"), no_errors(1));
+}
+
+#[test]
+fn srt_leading_byte_order_mark_is_allowed() {
+    let srt = "\u{feff}1\n00:00:00,000 --> 00:00:02,000\nHello\n";
+    let result = score(("bom.srt", srt), ("bom.txt", "Hello"));
+    assert_eq!(result.expect("run"), no_errors(1));
+}
+
+#[test]
+fn srt_junk_block_is_refused() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nHello\n\nzebra zebra\nzebra\n";
+    let result = score(("junk.srt", srt), ("junk.txt", "Hello"));
+    assert_refused(result, "junk.srt", 2);
+}
+
+#[test]
+fn srt_cues_without_separator_are_refused() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nzebra\n2\n00:00:02,000 --> 00:00:04,000\nzebra\n";
+    let result = score(("joined.srt", srt), ("joined.txt", "Hello"));
+    assert_refused(result, "joined.srt", 1);
+}
+
+#[test]
+fn srt_unreadable_reference_is_refused() {
+    let srt = "zebra\n";
+    let result = score(("good-hyp.txt", "Hello"), ("bad-ref.srt", srt));
+    assert_refused(result, "bad-ref.srt", 1);
+}
+
+#[test]
+fn srt_joined_cue_with_unparsed_timestamp_is_refused() {
+    let stamp = "00:00:02,000 --> 00:00:04,000 X1:10 X2:20";
+    assert!(crate::cli::commands::parse_srt_timestamp_line(stamp).is_none());
+    let srt = format!("1\n00:00:00,000 --> 00:00:02,000\nzebra\n2\n{stamp}\nzebra\n");
+    let result = score(("positioned.srt", &srt), ("positioned.txt", "Hello"));
+    assert_refused(result, "positioned.srt", 1);
+}
