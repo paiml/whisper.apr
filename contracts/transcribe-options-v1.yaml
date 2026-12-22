@@ -1,0 +1,80 @@
+metadata:
+  kind: pattern
+  version: "1.0.0"
+  author: "Sovereign AI Stack"
+  description: "transcribe command options: an option has its effect or is refused; --offset-t and --duration select a part of the audio and keep its cue times"
+  crate: "whisper-apr"
+  references:
+    - "whisper.apr issue #154 (whisper.cpp option parity)"
+    - "whisper.apr issue #176 (word options refused, the pattern used here)"
+    - "src/cli/transcribe_options.rs — the list of refused options and the range"
+
+equations:
+  no_silent_option:
+    formula: "forall o in set(args): has_effect(o) or run(args) = Err(InvalidArgument naming o)"
+    domain: "options of the transcribe command, set to a value other than the one that asks for no change"
+    invariants:
+      - "a refused option is named in the error"
+      - "the refusal comes before any audio or model is loaded"
+      - "an option that asks for what already happens is accepted"
+  range_on_file_timeline:
+    formula: "cues(audio, offset, duration) = shift(cues(audio[offset .. min(offset + duration, len)]), offset)"
+    domain: "16 kHz mono audio; offset and duration in milliseconds; duration 0 means to the end"
+    invariants:
+      - "only samples inside the range are decoded"
+      - "cue times are times in the input file, not in the range"
+      - "an offset at or after the end of the audio is an error, before the model is loaded"
+
+proof_obligations:
+  - type: invariant
+    property: "The range is decoded and cue times are file times"
+    formal: "forall c in cues(audio, offset, duration): offset <= c.start and c.end <= offset + duration"
+    applies_to: all
+  - type: invariant
+    property: "An offset past the end is an error"
+    formal: "offset > 0 and offset >= len(audio) implies Err"
+    applies_to: all
+  - type: invariant
+    property: "No option is accepted and ignored"
+    formal: "forall o in unread_options: run(o) = Err"
+    applies_to: all
+  - type: invariant
+    property: "Working options are not refused"
+    formal: "forall o not in unread_options: reject_unread_options(o) = Ok"
+    applies_to: all
+
+falsification_tests:
+  - id: FALSIFY-TOPT-001
+    rule: "The range is decoded and cue times are file times"
+    test: "offset_and_duration_select_the_range_and_keep_file_time"
+    prediction: "verified"
+    if_fails: "--offset-t and --duration are accepted and the whole file is transcribed, or the cues start at zero again"
+  - id: FALSIFY-TOPT-002
+    rule: "An offset past the end is an error"
+    test: "an_offset_past_the_end_is_refused"
+    prediction: "verified"
+    if_fails: "An offset outside the audio gives an empty or a full transcript and exit 0"
+  - id: FALSIFY-TOPT-003
+    rule: "No option is accepted and ignored"
+    test: "every_unread_option_is_refused_by_name"
+    prediction: "verified"
+    if_fails: "The user sets an option, gets exit 0 and a transcript made without it"
+  - id: FALSIFY-TOPT-004
+    rule: "Working options are not refused"
+    test: "options_that_have_their_effect_are_not_refused"
+    prediction: "verified"
+    if_fails: "A command line that worked is refused"
+
+qa_gate:
+  id: QA-TRANSCRIBE-OPTIONS
+  name: "transcribe options contract"
+  min_coverage: 0.90
+  max_complexity: 10
+  required_tests:
+    - offset_and_duration_select_the_range_and_keep_file_time
+    - a_part_second_offset_is_not_rounded
+    - no_range_is_the_whole_audio_and_a_long_duration_stops_at_the_end
+    - an_offset_past_the_end_is_refused
+    - every_unread_option_is_refused_by_name
+    - options_that_have_their_effect_are_not_refused
+

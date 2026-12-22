@@ -257,8 +257,8 @@ pub struct TranscribeArgs {
     // Decoding strategy arguments
     // -------------------------------------------------------------------------
     /// Best-of candidates for sampling (whisper.cpp: -bo)
-    #[arg(long = "best-of", default_value = "2")]
-    pub best_of: u32,
+    #[arg(long = "best-of")]
+    pub best_of: Option<u32>,
 
     /// Beam search size (-1 = greedy) (whisper.cpp: -bs)
     #[arg(long = "beam-size", default_value = "-1")]
@@ -269,8 +269,8 @@ pub struct TranscribeArgs {
     pub temperature: f32,
 
     /// Temperature increment on fallback (whisper.cpp: -tpi)
-    #[arg(long = "temperature-inc", default_value = "0.2")]
-    pub temperature_inc: f32,
+    #[arg(long = "temperature-inc")]
+    pub temperature_inc: Option<f32>,
 
     /// Disable temperature fallback (whisper.cpp: -nf)
     #[arg(long = "no-fallback")]
@@ -307,16 +307,16 @@ pub struct TranscribeArgs {
     // Threshold arguments
     // -------------------------------------------------------------------------
     /// Entropy threshold for decoder (whisper.cpp: -et)
-    #[arg(long = "entropy-thold", default_value = "2.40")]
-    pub entropy_thold: f32,
+    #[arg(long = "entropy-thold")]
+    pub entropy_thold: Option<f32>,
 
     /// Log probability threshold (whisper.cpp: -lpt)
-    #[arg(long = "logprob-thold", default_value = "-1.0")]
-    pub logprob_thold: f32,
+    #[arg(long = "logprob-thold")]
+    pub logprob_thold: Option<f32>,
 
     /// No-speech probability threshold (whisper.cpp: -nth)
-    #[arg(long = "no-speech-thold", default_value = "0.6")]
-    pub no_speech_thold: f32,
+    #[arg(long = "no-speech-thold")]
+    pub no_speech_thold: Option<f32>,
 
     // -------------------------------------------------------------------------
     // Prompt/grammar arguments
@@ -348,8 +348,8 @@ pub struct TranscribeArgs {
     pub grammar_rule: String,
 
     /// Grammar penalty (whisper.cpp: --grammar-penalty)
-    #[arg(long = "grammar-penalty", default_value = "100.0")]
-    pub grammar_penalty: f32,
+    #[arg(long = "grammar-penalty")]
+    pub grammar_penalty: Option<f32>,
 
     // -------------------------------------------------------------------------
     // VAD arguments (§6.5)
@@ -363,28 +363,28 @@ pub struct TranscribeArgs {
     pub vad_model: Option<PathBuf>,
 
     /// VAD threshold (whisper.cpp: -vt)
-    #[arg(long = "vad-threshold", default_value = "0.5")]
-    pub vad_threshold: f32,
+    #[arg(long = "vad-threshold")]
+    pub vad_threshold: Option<f32>,
 
     /// Min speech duration in ms (whisper.cpp: -vspd)
-    #[arg(long = "vad-min-speech-ms", default_value = "250")]
-    pub vad_min_speech_ms: u32,
+    #[arg(long = "vad-min-speech-ms")]
+    pub vad_min_speech_ms: Option<u32>,
 
     /// Min silence duration in ms (whisper.cpp: -vsd)
-    #[arg(long = "vad-min-silence-ms", default_value = "100")]
-    pub vad_min_silence_ms: u32,
+    #[arg(long = "vad-min-silence-ms")]
+    pub vad_min_silence_ms: Option<u32>,
 
     /// Max speech duration in seconds (whisper.cpp: -vmsd)
     #[arg(long = "vad-max-speech-s")]
     pub vad_max_speech_s: Option<f32>,
 
     /// Speech padding in ms (whisper.cpp: -vp)
-    #[arg(long = "vad-pad-ms", default_value = "30")]
-    pub vad_pad_ms: u32,
+    #[arg(long = "vad-pad-ms")]
+    pub vad_pad_ms: Option<u32>,
 
     /// VAD samples overlap (whisper.cpp: -vo)
-    #[arg(long = "vad-overlap", default_value = "0.1")]
-    pub vad_overlap: f32,
+    #[arg(long = "vad-overlap")]
+    pub vad_overlap: Option<f32>,
 
     // -------------------------------------------------------------------------
     // Hardware/performance arguments
@@ -1660,7 +1660,7 @@ mod tests {
                 assert!(t.timestamps);
                 assert!(t.word_timestamps);
                 assert!(t.vad);
-                assert!((t.vad_threshold - 0.7).abs() < 0.01);
+                assert_eq!(t.vad_threshold, Some(0.7));
                 assert!(t.gpu);
                 assert_eq!(t.threads, Some(4));
                 assert_eq!(t.beam_size, 3);

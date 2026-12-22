@@ -88,11 +88,11 @@ mod argument_parsing {
                 assert_eq!(t.language, "en");
                 assert_eq!(t.beam_size, 5);
                 assert!((t.temperature - 0.2).abs() < f32::EPSILON);
-                assert_eq!(t.best_of, 3);
+                assert_eq!(t.best_of, Some(3));
                 assert_eq!(t.max_context, 16);
-                assert!((t.entropy_thold - 2.5).abs() < f32::EPSILON);
+                assert_eq!(t.entropy_thold, Some(2.5));
                 assert!(t.vad);
-                assert!((t.vad_threshold - 0.6).abs() < f32::EPSILON);
+                assert_eq!(t.vad_threshold, Some(0.6));
                 assert!(t.translate);
             }
             _ => panic!("Expected Transcribe command"),
@@ -248,11 +248,11 @@ mod argument_parsing {
         match args.command {
             Command::Transcribe(t) => {
                 assert!(t.vad);
-                assert!((t.vad_threshold - 0.7).abs() < f32::EPSILON);
-                assert_eq!(t.vad_min_speech_ms, 300);
-                assert_eq!(t.vad_min_silence_ms, 150);
-                assert_eq!(t.vad_pad_ms, 50);
-                assert!((t.vad_overlap - 0.2).abs() < f32::EPSILON);
+                assert_eq!(t.vad_threshold, Some(0.7));
+                assert_eq!(t.vad_min_speech_ms, Some(300));
+                assert_eq!(t.vad_min_silence_ms, Some(150));
+                assert_eq!(t.vad_pad_ms, Some(50));
+                assert_eq!(t.vad_overlap, Some(0.2));
             }
             _ => panic!("Expected Transcribe command"),
         }
@@ -3498,7 +3498,7 @@ mod section_d_parity {
             .command
         {
             Command::Transcribe(t) => {
-                assert!((t.no_speech_thold - 0.7).abs() < f32::EPSILON);
+                assert_eq!(t.no_speech_thold, Some(0.7));
             }
             _ => panic!("Expected Transcribe command"),
         }
@@ -3591,7 +3591,7 @@ mod section_d_parity {
         match result.expect("Logprob threshold args should parse").command {
             Command::Transcribe(t) => {
                 assert!(
-                    (t.logprob_thold - (-0.5)).abs() < f32::EPSILON,
+                    t.logprob_thold == Some(-0.5),
                     "D.19: Logprob threshold should be -0.5"
                 );
             }

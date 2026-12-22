@@ -41,6 +41,7 @@ use crate::cli::args::{
 };
 
 use crate::cli::output::{format_output, OutputFormat};
+use crate::cli::transcribe_options::{reject_unread_options, select_range, transcribe_range};
 
 /// CLI error type
 #[derive(Debug, thiserror::Error)]
@@ -396,12 +397,10 @@ fn write_transcription_output(
     Ok(())
 }
 
-/// Loaded audio data with timing and duration metadata.
+/// Loaded audio data with timing metadata.
 struct LoadedAudio {
     /// Resampled audio samples at 16kHz
     samples: Vec<f32>,
-    /// Audio duration in seconds
-    duration_secs: f64,
     /// Time spent loading audio in milliseconds
     load_ms: f64,
 }
@@ -462,11 +461,7 @@ fn load_audio_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<Loa
         );
     }
 
-    Ok(LoadedAudio {
-        samples,
-        duration_secs,
-        load_ms,
-    })
+    Ok(LoadedAudio { samples, load_ms })
 }
 
 /// Run GPU-accelerated transcription via CUDA backend.
@@ -563,6 +558,7 @@ fn finalize_transcription(
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
+    reject_unread_options(&args)?;
     let start = Instant::now();
     let mut timings = Timings::default();
     let use_gpu = resolve_gpu_backend(args.gpu, global)?;
@@ -574,32 +570,33 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         return Err(CliError::FileNotFound(args.input.display().to_string()));
     }
 
+    // Audio first: a range outside the audio is refused before the slow model load
+    let audio = load_audio_with_timing(&args, global)?;
+    timings.audio_load_ms = audio.load_ms;
+    let range_secs =
+        select_range(&audio.samples, args.offset_t, args.duration)?.len() as f64 / 16000.0;
+
     // Load model
     let (whisper, model_load_ms) = load_model_with_timing(&args, global)?;
     timings.model_load_ms = model_load_ms;
-
-    // Load and parse audio
-    let audio = load_audio_with_timing(&args, global)?;
-    timings.audio_load_ms = audio.load_ms;
 
     // Transcribe
     let transcribe_start = Instant::now();
     let options = build_transcribe_options(&args, global.verbose);
 
-    #[cfg(feature = "realizar-gpu")]
-    let result = if use_gpu {
-        run_gpu_transcription(whisper, &audio.samples, options, global)?
-    } else {
-        whisper.transcribe(&audio.samples, options)?
+    let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
+        #[cfg(feature = "realizar-gpu")]
+        if use_gpu {
+            return run_gpu_transcription(whisper, samples, options, global);
+        }
+        Ok(whisper.transcribe(samples, options)?)
     };
-
-    #[cfg(not(feature = "realizar-gpu"))]
-    let result = whisper.transcribe(&audio.samples, options)?;
+    let result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
 
     timings.decode_ms = transcribe_start.elapsed().as_secs_f64() * 1000.0;
     timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let rtf = finalize_transcription(&result, &args, global, &timings, audio.duration_secs)?;
+    let rtf = finalize_transcription(&result, &args, global, &timings, range_secs)?;
 
     Ok(CommandResult::success(result.text)
         .with_timings(timings)
@@ -1354,10 +1351,10 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         max_context: -1,
         max_len: 0,
         audio_ctx: 0,
-        best_of: 2,
+        best_of: None,
         beam_size: -1,
         temperature: 0.0,
-        temperature_inc: 0.2,
+        temperature_inc: None,
         no_fallback: false,
         split_on_word: false,
         word_thold: None,
@@ -1365,23 +1362,23 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         repetition_penalty: false,
         timestamps: false,
         no_timestamps: false,
-        entropy_thold: 2.40,
-        logprob_thold: -1.0,
-        no_speech_thold: 0.6,
+        entropy_thold: None,
+        logprob_thold: None,
+        no_speech_thold: None,
         prompt: String::new(),
         hotwords: Vec::new(),
         suppress_regex: String::new(),
         grammar: String::new(),
         grammar_rule: String::new(),
-        grammar_penalty: 100.0,
+        grammar_penalty: None,
         vad: false,
         vad_model: None,
-        vad_threshold: 0.5,
-        vad_min_speech_ms: 250,
-        vad_min_silence_ms: 100,
+        vad_threshold: None,
+        vad_min_speech_ms: None,
+        vad_min_silence_ms: None,
         vad_max_speech_s: None,
-        vad_pad_ms: 30,
-        vad_overlap: 0.1,
+        vad_pad_ms: None,
+        vad_overlap: None,
         threads: None,
         processors: 1,
         gpu: false,
@@ -4423,10 +4420,10 @@ mod tests {
             max_context: -1,
             max_len: 0,
             audio_ctx: 0,
-            best_of: 2,
+            best_of: None,
             beam_size: -1,
             temperature: 0.0,
-            temperature_inc: 0.2,
+            temperature_inc: None,
             no_fallback: false,
             split_on_word: false,
             word_thold: None,
@@ -4434,23 +4431,23 @@ mod tests {
             repetition_penalty: false,
             timestamps: false,
             no_timestamps: false,
-            entropy_thold: 2.40,
-            logprob_thold: -1.0,
-            no_speech_thold: 0.6,
+            entropy_thold: None,
+            logprob_thold: None,
+            no_speech_thold: None,
             prompt: String::new(),
             hotwords: Vec::new(),
             suppress_regex: String::new(),
             grammar: String::new(),
             grammar_rule: String::new(),
-            grammar_penalty: 100.0,
+            grammar_penalty: None,
             vad: false,
             vad_model: None,
-            vad_threshold: 0.5,
-            vad_min_speech_ms: 250,
-            vad_min_silence_ms: 100,
+            vad_threshold: None,
+            vad_min_speech_ms: None,
+            vad_min_silence_ms: None,
             vad_max_speech_s: None,
-            vad_pad_ms: 30,
-            vad_overlap: 0.1,
+            vad_pad_ms: None,
+            vad_overlap: None,
             threads: None,
             processors: 1,
             gpu: false,
