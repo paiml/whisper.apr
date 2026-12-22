@@ -234,7 +234,7 @@ pub fn calculate_wer(reference: &str, hypothesis: &str) -> f64 {
 }
 
 /// Calculate Levenshtein distance between two sequences
-fn levenshtein_distance<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+pub(crate) fn levenshtein_distance<T: PartialEq>(a: &[T], b: &[T]) -> usize {
     let m = a.len();
     let n = b.len();
 

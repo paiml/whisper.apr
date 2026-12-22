@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 
+use crate::cli::scoreboard::ReferenceKind;
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// Parse temperature value with range validation (0.0 to 1.0)
@@ -1200,17 +1201,31 @@ pub enum ValidateOutputFormat {
 /// Arguments for score command (SRT transcript quality scoring)
 #[derive(Parser, Debug, Clone)]
 pub struct ScoreArgs {
-    /// Input SRT file to score
+    /// Input SRT file to score (the hypothesis when --reference is given)
     #[arg(short = 'f', long = "file")]
     pub input: PathBuf,
 
     /// Minimum passing score (0-100)
-    #[arg(long, default_value = "60")]
+    #[arg(long, default_value = "60", conflicts_with = "reference")]
     pub min_score: u32,
 
     /// Expected video duration in seconds (for silence ratio calc)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "reference")]
     pub duration: Option<f64>,
+
+    /// Reference text (plain text or .srt) to measure word errors against.
+    ///
+    /// Word rules, the same for every engine: lowercase; apostrophes (' and U+2019)
+    /// removed ("don't" -> "dont"); hyphens, dashes, slashes and underscores split words;
+    /// a '.' or ',' between two digits stays in the number ("3.5"); other punctuation
+    /// separates words; numbers are not converted to words. For .srt, cue numbers,
+    /// timestamps and whole [TAG] words are dropped.
+    #[arg(long, requires = "reference_kind")]
+    pub reference: Option<PathBuf>,
+
+    /// What the reference is; required with --reference
+    #[arg(long, value_enum, requires = "reference")]
+    pub reference_kind: Option<ReferenceKind>,
 }
 
 /// Arguments for diagnose command

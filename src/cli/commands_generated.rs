@@ -172,6 +172,9 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Export(e) => run_export(e.clone(), &args),
         Command::Apr(a) => crate::cli::apr_commands::run_apr(a, &args),
         Command::Selftest(s) => run_selftest(s.clone(), &args),
+        Command::Score(s) if s.reference.is_some() => {
+            crate::cli::scoreboard::run_reference(s, &args)
+        }
         Command::Score(s) => run_score(s.clone(), &args),
     }
 }
@@ -3284,14 +3287,14 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
 }
 
 /// A parsed SRT entry
-struct SrtEntry {
-    start_secs: f64,
-    end_secs: f64,
-    text: String,
+pub(crate) struct SrtEntry {
+    pub(crate) start_secs: f64,
+    pub(crate) end_secs: f64,
+    pub(crate) text: String,
 }
 
 /// Parse SRT file content into entries
-fn parse_srt_entries(content: &str) -> Vec<SrtEntry> {
+pub(crate) fn parse_srt_entries(content: &str) -> Vec<SrtEntry> {
     let mut entries = Vec::new();
     // Normalize line endings and split on blank lines
     let normalized = content.replace("\r\n", "\n");
