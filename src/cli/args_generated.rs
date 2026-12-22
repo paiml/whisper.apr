@@ -1219,7 +1219,8 @@ pub struct ScoreArgs {
     /// removed ("don't" -> "dont"); hyphens, dashes, slashes and underscores split words;
     /// a '.' or ',' between two digits stays in the number ("3.5"); other punctuation
     /// separates words; numbers are not converted to words. For .srt, cue numbers,
-    /// timestamps and whole [TAG] words are dropped.
+    /// timestamps and whole [TAG] words are dropped. An .srt with a cue that cannot be read
+    /// is refused.
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 

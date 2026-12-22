@@ -93,15 +93,6 @@ fn word_rules() {
 }
 
 #[test]
-fn srt_against_same_plain_text_is_zero() {
-    let srt = "1\n00:00:00,000 --> 00:00:02,000\n[MUSIC]\nHello there.\n\n2\n00:00:02,000 --> 00:00:04,000\nGeneral Kenobi [Swoosh]\n";
-    let plain = "Hello there. General Kenobi";
-    let from_srt = words_of(srt, true);
-    assert_eq!(from_srt, normalize_words(plain));
-    assert_eq!(levenshtein_distance(&words_of(plain, false), &from_srt), 0);
-}
-
-#[test]
 fn missing_kind_is_refused_by_clap() {
     assert!(parse(&[
         "whisper-apr",
@@ -202,7 +193,12 @@ fn run_entry_with_reference_measures_and_succeeds() {
         "human-checked",
     ])
     .expect("parse");
-    assert!(run(args).expect("run").success);
+    let result = run(args).expect("run");
+    assert!(result.success);
+    assert_eq!(
+        result.message,
+        "WER 52.9% against human-checked text (9 errors in 17 words)"
+    );
 }
 
 #[test]
@@ -218,4 +214,103 @@ fn old_path_without_reference_is_unchanged() {
 fn command_is_score() {
     let args = parse(&["whisper-apr", "score", "-f", "a.srt"]).expect("parse");
     assert!(matches!(args.command, Command::Score(_)));
+}
+
+/// Run `score --reference` on two files made from the given names and contents
+fn score(hyp: (&str, &str), reference: (&str, &str)) -> Result<String, CliError> {
+    let hyp = temp_file(hyp.0, hyp.1);
+    let reference = temp_file(reference.0, reference.1);
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        hyp.to_str().expect("utf8"),
+        "--reference",
+        reference.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    run(args).map(|r| r.message)
+}
+
+fn no_errors(words: usize) -> String {
+    format!("WER 0.0% against script text (0 errors in {words} words)")
+}
+
+/// Assert that the run was refused, naming the file and block and none of the text
+fn assert_refused(result: Result<String, CliError>, file: &str, block: usize) {
+    let Err(CliError::InvalidArgument(message)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert!(message.contains(file), "{message}");
+    assert!(message.ends_with(&format!("block {block}")), "{message}");
+    assert!(!message.contains("zebra"), "{message}");
+}
+
+#[test]
+fn srt_against_same_plain_text_is_zero() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\n[MUSIC]\nHello there.\n\n2\n00:00:02,000 --> 00:00:04,000\nGeneral Kenobi [Swoosh]\n";
+    let result = score(
+        ("same.srt", srt),
+        ("same.txt", "Hello there. General Kenobi"),
+    );
+    assert_eq!(result.expect("run"), no_errors(4));
+}
+
+#[test]
+fn srt_blank_separator_with_spaces_splits_cues() {
+    let srt =
+        "1\n00:00:00,000 --> 00:00:02,000\nHello\n \n2\n00:00:02,000 --> 00:00:04,000\nWorld\n";
+    let result = score(("spaced.srt", srt), ("spaced.txt", "Hello World"));
+    assert_eq!(result.expect("run"), no_errors(2));
+}
+
+#[test]
+fn srt_cue_without_number_is_read() {
+    let srt = "00:00:00,000 --> 00:00:02,000\nHello there\n";
+    let result = score(("unnumbered.srt", srt), ("unnumbered.txt", "Hello there"));
+    assert_eq!(result.expect("run"), no_errors(2));
+}
+
+#[test]
+fn srt_with_crlf_is_read() {
+    let srt = "1\r\n00:00:00,000 --> 00:00:02,000\r\nHello\r\n\r\n2\r\n00:00:02,000 --> 00:00:04,000\r\nWorld\r\n";
+    let result = score(("crlf.srt", srt), ("crlf.txt", "Hello World"));
+    assert_eq!(result.expect("run"), no_errors(2));
+}
+
+#[test]
+fn srt_cue_without_text_has_no_words() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\n\n2\n00:00:02,000 --> 00:00:04,000\nWorld\n";
+    let result = score(("textless.srt", srt), ("textless.txt", "World"));
+    assert_eq!(result.expect("run"), no_errors(1));
+}
+
+#[test]
+fn srt_leading_byte_order_mark_is_allowed() {
+    let srt = "\u{feff}1\n00:00:00,000 --> 00:00:02,000\nHello\n";
+    let result = score(("bom.srt", srt), ("bom.txt", "Hello"));
+    assert_eq!(result.expect("run"), no_errors(1));
+}
+
+#[test]
+fn srt_junk_block_is_refused() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nHello\n\nzebra zebra\nzebra\n";
+    let result = score(("junk.srt", srt), ("junk.txt", "Hello"));
+    assert_refused(result, "junk.srt", 2);
+}
+
+#[test]
+fn srt_cues_without_separator_are_refused() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nzebra\n2\n00:00:02,000 --> 00:00:04,000\nzebra\n";
+    let result = score(("joined.srt", srt), ("joined.txt", "Hello"));
+    assert_refused(result, "joined.srt", 1);
+}
+
+#[test]
+fn srt_unreadable_reference_is_refused() {
+    let srt = "zebra\n";
+    let result = score(("good-hyp.txt", "Hello"), ("bad-ref.srt", srt));
+    assert_refused(result, "bad-ref.srt", 1);
 }
