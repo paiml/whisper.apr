@@ -258,8 +258,8 @@ pub struct TranscribeArgs {
     // Decoding strategy arguments
     // -------------------------------------------------------------------------
     /// Best-of candidates for sampling (whisper.cpp: -bo)
-    #[arg(long = "best-of", default_value = "2")]
-    pub best_of: u32,
+    #[arg(long = "best-of")]
+    pub best_of: Option<u32>,
 
     /// Beam search size (-1 = greedy) (whisper.cpp: -bs)
     #[arg(long = "beam-size", default_value = "-1")]
@@ -270,8 +270,8 @@ pub struct TranscribeArgs {
     pub temperature: f32,
 
     /// Temperature increment on fallback (whisper.cpp: -tpi)
-    #[arg(long = "temperature-inc", default_value = "0.2")]
-    pub temperature_inc: f32,
+    #[arg(long = "temperature-inc")]
+    pub temperature_inc: Option<f32>,
 
     /// Disable temperature fallback (whisper.cpp: -nf)
     #[arg(long = "no-fallback")]
@@ -308,16 +308,16 @@ pub struct TranscribeArgs {
     // Threshold arguments
     // -------------------------------------------------------------------------
     /// Entropy threshold for decoder (whisper.cpp: -et)
-    #[arg(long = "entropy-thold", default_value = "2.40")]
-    pub entropy_thold: f32,
+    #[arg(long = "entropy-thold")]
+    pub entropy_thold: Option<f32>,
 
     /// Log probability threshold (whisper.cpp: -lpt)
-    #[arg(long = "logprob-thold", default_value = "-1.0")]
-    pub logprob_thold: f32,
+    #[arg(long = "logprob-thold")]
+    pub logprob_thold: Option<f32>,
 
     /// No-speech probability threshold (whisper.cpp: -nth)
-    #[arg(long = "no-speech-thold", default_value = "0.6")]
-    pub no_speech_thold: f32,
+    #[arg(long = "no-speech-thold")]
+    pub no_speech_thold: Option<f32>,
 
     // -------------------------------------------------------------------------
     // Prompt/grammar arguments
