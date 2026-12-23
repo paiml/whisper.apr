@@ -501,7 +501,7 @@ demo-all: demo-build demo-tier3 ## Build and validate all demos
 
 MODEL_PATH := models/whisper-tiny-fb.apr
 AUDIO_PATH := demos/test-audio/test-speech-1.5s.wav
-EXPECT_TEXT := birds
+EXPECT_TEXT = $(word 2,$(shell cat $(AUDIO_PATH).txt))
 
 install: ## Install whisper-apr binary via cargo install
 	@if command -v nvidia-smi >/dev/null 2>&1; then \
@@ -537,6 +537,7 @@ smoke-test: ## Quick smoke test via cargo run (no install required)
 	@echo "  [4/4] Transcription test..."
 	@test -f $(MODEL_PATH) || { echo "❌ Model not found: $(MODEL_PATH)"; exit 1; }
 	@test -f $(AUDIO_PATH) || { echo "❌ Audio not found: $(AUDIO_PATH)"; exit 1; }
+	@test -n "$(EXPECT_TEXT)" || { echo "❌ No expected word: $(AUDIO_PATH).txt is missing or empty"; exit 1; }
 	@OUTPUT=$$(cargo run --features cli -- transcribe -f $(AUDIO_PATH) --model-path $(MODEL_PATH) 2>&1); \
 	echo "  Output: $$OUTPUT"; \
 	echo "$$OUTPUT" | grep -qi "$(EXPECT_TEXT)" || { echo "❌ Expected '$(EXPECT_TEXT)' in output"; exit 1; }
@@ -556,6 +557,7 @@ dogfood: install ## Install binary and run end-to-end selftest
 	@echo "  [3/3] Selftest with transcription..."
 	@test -f $(MODEL_PATH) || { echo "❌ Model not found: $(MODEL_PATH)"; exit 1; }
 	@test -f $(AUDIO_PATH) || { echo "❌ Audio not found: $(AUDIO_PATH)"; exit 1; }
+	@test -n "$(EXPECT_TEXT)" || { echo "❌ No expected word: $(AUDIO_PATH).txt is missing or empty"; exit 1; }
 	@whisper-apr selftest --model $(MODEL_PATH) --audio $(AUDIO_PATH) --expect "$(EXPECT_TEXT)"
 	@echo ""
 	@echo "✅ Dogfood passed!"
