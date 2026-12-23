@@ -244,7 +244,7 @@ fn cpu_multihead_attention(
 
 /// Test FIX 1: Verify GPU gemm produces correct output projection.
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_gemm_output_projection() {
     // Load model
     let model_path = "models/whisper-tiny.apr";
@@ -329,7 +329,7 @@ fn test_gpu_gemm_output_projection() {
 /// - SAMPLE: Token sampling
 /// - DECODE: Detokenization
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_inference_tracing() {
     let model_path = "models/whisper-tiny.apr";
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
@@ -402,7 +402,7 @@ fn test_inference_tracing() {
 /// - CPU encoder: ~6.15s (98.7% of total time)
 /// - GPU encoder target: <300ms
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_encoder_performance() {
     let model_path = "models/whisper-tiny.apr";
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
@@ -492,7 +492,7 @@ fn test_gpu_encoder_performance() {
 /// - New path: 3 H2D (Q, K, V) + 1 D2H (output) = 4 total
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_resident_attention() {
     let model_path = "models/whisper-tiny.apr";
     // Load model
@@ -622,7 +622,7 @@ fn test_incremental_attention_numerical_parity() {
 /// Tests: self-attention (GPU) + FFN (CPU) path.
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_decoder_block_smoke() {
     let model_path = "models/whisper-tiny.apr";
     eprintln!("\n=== WAPR-PERF-013 Point 155: GPU Decoder Block Smoke Test ===");
@@ -706,7 +706,7 @@ fn test_gpu_decoder_block_smoke() {
 /// GpuResidentTensor-based forward pass.
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_executor_vs_gpu_decoder_parity() {
     let model_path = "models/whisper-tiny.apr";
     eprintln!("\n=== WAPR-PERF-014: Executor vs GPU Decoder Parity ===");
@@ -803,7 +803,7 @@ fn test_executor_vs_gpu_decoder_parity() {
 /// This is the critical test for detecting accumulation drift.
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_vs_cpu_decoder_parity() {
     let model_path = "models/whisper-tiny.apr";
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
@@ -941,7 +941,7 @@ fn test_gpu_vs_cpu_decoder_parity() {
 /// 2. Executor path (persistent compute_stream)
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_vs_executor_decode_benchmark() {
     let model_path = "models/whisper-tiny.apr";
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
@@ -1107,7 +1107,7 @@ fn test_gpu_vs_executor_decode_benchmark() {
 /// where numerical divergence begins.
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_decoder_step_diagnostic() {
     let model_path = "models/whisper-tiny.apr";
     eprintln!("\n=== WAPR-PERF-013 Point 156b: Step-by-step Divergence Diagnostic ===");
@@ -1584,7 +1584,7 @@ fn print_per_head_divergence(
 /// all decoder weights to CudaExecutor's weight_cache.
 #[test]
 #[cfg(feature = "cuda")]
-#[ignore = "needs an NVIDIA card and a whisper-tiny .apr model (WHISPER_MODEL_PATH)"]
+#[ignore = "needs an NVIDIA card, a whisper-tiny .apr model (WHISPER_MODEL_PATH) and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_executor_weight_upload() {
     // Load model
     let model_path = std::env::var("WHISPER_MODEL_PATH").unwrap_or_else(|_| {
@@ -1691,7 +1691,7 @@ fn test_executor_weight_upload() {
 /// - `forward_decoder_block_gpu`: Standard implementation (CPU LN, mixed streams)
 /// - `forward_decoder_block_gpu_stream`: All-GPU with external stream
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_stream_decoder_block_parity() {
     use trueno_gpu::driver::CudaStream;
 
@@ -1785,7 +1785,7 @@ fn test_gpu_stream_decoder_block_parity() {
 /// Verifies encoder output stays on GPU for cross-attention.
 /// Includes warmup to measure true encoder performance after kernel compilation.
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_encode_gpu_resident() {
     let model_path = "models/whisper-tiny.apr";
     eprintln!("\n============================================================");
@@ -1857,7 +1857,7 @@ fn test_encode_gpu_resident() {
 /// Tests the complete encoder -> cross-attention K/V population -> decoder flow.
 /// Includes warmup to measure true performance after kernel compilation.
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_gpu_cross_attention_pipeline() {
     let model_path = "models/whisper-tiny.apr";
     eprintln!("\n============================================================");
@@ -1980,7 +1980,7 @@ fn test_gpu_cross_attention_pipeline() {
 /// Verifies that warmup() pre-compiles all kernels and subsequent
 /// operations run at full speed.
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_warmup_method() {
     let model_path = "models/whisper-tiny.apr";
     eprintln!("\n============================================================");
@@ -2055,7 +2055,7 @@ fn test_warmup_method() {
 /// Compares CPU vs GPU at each step within a single encoder layer to
 /// isolate exactly which operation diverges.
 #[test]
-#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
+#[ignore = "needs an NVIDIA card, models/whisper-tiny.apr and TRUENO_FORCE_FP32_GEMM=1"]
 fn test_encoder_single_layer_step_by_step() {
     let model_path = "models/whisper-tiny.apr";
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
