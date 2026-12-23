@@ -263,7 +263,7 @@ fn missing_file_is_file_not_found() {
 }
 
 #[test]
-fn json_with_reference_is_refused() {
+fn json_with_reference_gives_every_field() {
     let hyp = temp_file("json-hyp.txt", SECOND);
     let reference = temp_file("json-ref.txt", REF);
     let args = parse(&[
@@ -278,7 +278,20 @@ fn json_with_reference_is_refused() {
         "script",
     ])
     .expect("parse");
-    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+    let mut report = json(&run(args).expect("run").message);
+    let rules = report["word_rules"].take();
+    assert!(rules.as_str().is_some_and(|r| r.starts_with("lowercase")));
+    let rate = report["wer_percent"].take().as_f64().expect("rate");
+    assert!((rate - 900.0 / 17.0).abs() < 1e-9, "{rate}");
+    let expected = serde_json::json!({
+        "reference_kind": "script", "word_rules": null, "wer_percent": null,
+        "words": 17, "substituted": 0, "lost": 9, "invented": 0, "longest_lost_run": 9
+    });
+    assert_eq!(report, expected);
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).expect("json")
 }
 
 #[test]
