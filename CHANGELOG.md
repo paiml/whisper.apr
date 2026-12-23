@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- Long audio no longer repeats up to 5 s of words after a window: the next window starts where the
+  last kept cue ends. The advance used to be capped at 25 s, also when a kept cue ended later.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
   through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
   `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but
@@ -28,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the default lint config (#55).
 - `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
   the audio to transcribe, and cue times stay times in the input file (#154).
+- `transcribe` decoding and threshold options that nothing reads (for example `--no-speech-thold`, `--best-of`)
+  are refused by name before a model is loaded, like the word options in #176. Their clap
+  defaults are gone where the default described behaviour that does not exist (#154).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
