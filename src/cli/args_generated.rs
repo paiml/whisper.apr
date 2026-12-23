@@ -258,8 +258,8 @@ pub struct TranscribeArgs {
     // Decoding strategy arguments
     // -------------------------------------------------------------------------
     /// Best-of candidates for sampling (whisper.cpp: -bo)
-    #[arg(long = "best-of", default_value = "2")]
-    pub best_of: u32,
+    #[arg(long = "best-of")]
+    pub best_of: Option<u32>,
 
     /// Beam search size (-1 = greedy) (whisper.cpp: -bs)
     #[arg(long = "beam-size", default_value = "-1")]
@@ -270,8 +270,8 @@ pub struct TranscribeArgs {
     pub temperature: f32,
 
     /// Temperature increment on fallback (whisper.cpp: -tpi)
-    #[arg(long = "temperature-inc", default_value = "0.2")]
-    pub temperature_inc: f32,
+    #[arg(long = "temperature-inc")]
+    pub temperature_inc: Option<f32>,
 
     /// Disable temperature fallback (whisper.cpp: -nf)
     #[arg(long = "no-fallback")]
@@ -308,16 +308,16 @@ pub struct TranscribeArgs {
     // Threshold arguments
     // -------------------------------------------------------------------------
     /// Entropy threshold for decoder (whisper.cpp: -et)
-    #[arg(long = "entropy-thold", default_value = "2.40")]
-    pub entropy_thold: f32,
+    #[arg(long = "entropy-thold")]
+    pub entropy_thold: Option<f32>,
 
     /// Log probability threshold (whisper.cpp: -lpt)
-    #[arg(long = "logprob-thold", default_value = "-1.0")]
-    pub logprob_thold: f32,
+    #[arg(long = "logprob-thold")]
+    pub logprob_thold: Option<f32>,
 
     /// No-speech probability threshold (whisper.cpp: -nth)
-    #[arg(long = "no-speech-thold", default_value = "0.6")]
-    pub no_speech_thold: f32,
+    #[arg(long = "no-speech-thold")]
+    pub no_speech_thold: Option<f32>,
 
     // -------------------------------------------------------------------------
     // Prompt/grammar arguments
@@ -1201,17 +1201,26 @@ pub enum ValidateOutputFormat {
 /// Arguments for score command (SRT transcript quality scoring)
 #[derive(Parser, Debug, Clone)]
 pub struct ScoreArgs {
-    /// Input SRT file to score (the hypothesis when --reference is given)
-    #[arg(short = 'f', long = "file")]
-    pub input: PathBuf,
+    /// Input SRT file to score (the hypothesis when --reference or --set is given)
+    #[arg(short = 'f', long = "file", required_unless_present = "set")]
+    pub input: Option<PathBuf>,
 
     /// Minimum passing score (0-100)
-    #[arg(long, default_value = "60", conflicts_with = "reference")]
+    #[arg(long, default_value = "60", conflicts_with_all = ["reference", "set"])]
     pub min_score: u32,
 
     /// Expected video duration in seconds (for silence ratio calc)
-    #[arg(long, conflicts_with = "reference")]
+    #[arg(long, conflicts_with_all = ["reference", "set"])]
     pub duration: Option<f64>,
+
+    /// Many files in one run: a list with one file per line, `<scored path><TAB><reference path>`.
+    ///
+    /// Blank lines and lines starting with '#' are ignored; a relative path is relative to
+    /// the folder of the list. The word rules are those of --reference. Each file gets one
+    /// line; then a TOTAL line pools all errors over all reference words (not the mean of the
+    /// file rates).
+    #[arg(long, requires = "reference_kind", conflicts_with_all = ["input", "reference", "min_score", "duration"])]
+    pub set: Option<PathBuf>,
 
     /// Reference text (plain text or .srt) to measure word errors against.
     ///
@@ -1221,11 +1230,16 @@ pub struct ScoreArgs {
     /// separates words; numbers are not converted to words. For .srt, cue numbers,
     /// timestamps and whole [TAG] words are dropped. An .srt with a cue that cannot be read
     /// is refused.
+    ///
+    /// Errors are split into substituted, lost (in the reference only) and invented
+    /// (in the scored text only). The split comes from the alignment with the fewest
+    /// errors and, among those, the fewest substitutions; so lost minus invented always
+    /// equals reference words minus scored words.
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 
-    /// What the reference is; required with --reference
-    #[arg(long, value_enum, requires = "reference")]
+    /// What the reference is; required with --reference or --set
+    #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
 }
 
@@ -2351,7 +2365,7 @@ mod tests {
         let args = args.expect("test parse should succeed");
         match args.command {
             Command::Score(s) => {
-                assert_eq!(s.input, PathBuf::from("transcript.srt"));
+                assert_eq!(s.input, Some(PathBuf::from("transcript.srt")));
                 assert_eq!(s.min_score, 60);
                 assert!(s.duration.is_none());
             }
@@ -2375,7 +2389,7 @@ mod tests {
         let args = args.expect("test parse should succeed");
         match args.command {
             Command::Score(s) => {
-                assert_eq!(s.input, PathBuf::from("video.srt"));
+                assert_eq!(s.input, Some(PathBuf::from("video.srt")));
                 assert_eq!(s.min_score, 75);
                 assert!((s.duration.unwrap() - 120.5).abs() < 0.01);
             }

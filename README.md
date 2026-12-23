@@ -2,9 +2,9 @@
 schema_version: "1.0"
 kind: library
 entrypoints: [src/lib.rs]
-contract_count: 14
+contract_count: 15
 ---
-<!-- CONTRACT_COUNT_START -->14<!-- CONTRACT_COUNT_END -->
+<!-- CONTRACT_COUNT_START -->15<!-- CONTRACT_COUNT_END -->
 
 <p align="center">
   <img src="docs/hero.svg" alt="whisper.apr - WASM-First Speech Recognition in Pure Rust" width="700">

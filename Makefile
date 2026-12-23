@@ -184,13 +184,15 @@ check: ## Type check the project
 	@echo "🔍 Type checking..."
 	@cargo check --all-targets --all-features
 
-check-features: ## Feature-matrix regression guard: crate must compile for wasm + minimal-lib
-	@echo "🔍 Feature matrix (no-default-features builds — parallel/rayon must be gated)..."
-	@echo "  [1/2] wasm32 (--no-default-features --features wasm)..."
+check-features: ## Feature-matrix regression guard: crate must compile for wasm, minimal-lib and GPU sets
+	@echo "🔍 Feature matrix (wasm, minimal and GPU sets)..."
+	@echo "  [1/3] wasm32 (--no-default-features --features wasm)..."
 	@cargo check --target wasm32-unknown-unknown --no-default-features --features wasm
-	@echo "  [2/2] minimal library (--no-default-features --features std)..."
+	@echo "  [2/3] minimal library (--no-default-features --features std)..."
 	@cargo check --no-default-features --features std
-	@echo "✅ Feature matrix OK — parallel/rayon correctly gated for wasm/minimal builds"
+	@echo "  [3/3] GPU (--lib --bins --features cli,realizar-gpu)..."
+	@cargo check --locked --lib --bins --features cli,realizar-gpu
+	@echo "✅ Feature matrix OK — wasm, minimal and GPU sets compile"
 
 # ============================================================================
 # COVERAGE (cargo llvm-cov test pattern — no nextest, no profraw explosion)

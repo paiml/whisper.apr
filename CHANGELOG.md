@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **BREAKING:** `WhisperCuda::transcribe` is removed; it cut its input to 30 s. Use `transcribe_gpu`.
 - **BREAKING (build-only): `cli` is now in default features.** `cargo install whisper-apr` (and
   `cargo install --path .` from a checkout) lands the `whisper-apr` binary on PATH without
   requiring `--features cli`. Library-only consumers (e.g. WASM targets) should opt out with
@@ -40,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it masked the structural error variants the test suite asserts on. Three latent
   `test_load_audio_*` tests (no_extension / unsupported_format / unknown_extension) now pass
   under the default lint config (#55).
+- `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
+  the audio to transcribe, and cue times stay times in the input file (#154).
+- `transcribe` decoding and threshold options that nothing reads (for example `--no-speech-thold`, `--best-of`)
+  are refused by name before a model is loaded, like the word options in #176. Their clap
+  defaults are gone where the default described behaviour that does not exist (#154).
+- The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
@@ -47,8 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hallucination risk of `--prompt`. Safe with all model sizes including tiny/base. The existing
   `HotwordBooster` engine applies logit biasing during decoding — this flag exposes it to CLI users.
 - `whisper-apr score --reference <text|srt> --reference-kind <human-checked|agent-corrected|script|other-engine>`
-  reports the total word error rate of `-f` against a reference, with the word rules in the help. Without
-  `--reference` the output is unchanged; `--json` with `--reference` is refused for now (#182).
+  reports the total word error rate of `-f` against a reference, with the word rules in the help. The
+  line also splits the errors into substituted, lost (in the reference only) and invented (in the scored
+  text only). Without `--reference` the output is unchanged; `--json` with `--reference` is refused for
+  now (#182).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
