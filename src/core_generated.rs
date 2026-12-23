@@ -587,7 +587,7 @@ impl WhisperApr {
         #[cfg(feature = "std")]
         let dec_ms = start_dec.map(|s| s.elapsed().as_secs_f64() * 1000.0);
 
-        // 6. Convert full token sequence to text
+        // 6. Convert the decoded tokens to text
         let text = self.tokenizer.decode(&tokens)?;
 
         // 7. Extract segments with timestamps
@@ -1341,6 +1341,10 @@ impl WhisperApr {
 
     /// The one token-generation loop, shared by the CPU and CUDA pipelines
     /// (whisper.apr#103: a second loop in the CUDA path returned empty text).
+    ///
+    /// Returns only the tokens the model said. `initial_tokens`, the prompt
+    /// among them, condition the decoder and are not returned (#213), so no
+    /// caller can put them into text or segments.
     pub(crate) fn decode_features(
         model_decoder: &model::Decoder,
         config: &model::ModelConfig,
@@ -1424,26 +1428,24 @@ impl WhisperApr {
                 Self::apply_timestamp_rules(&mut logits, tokens, initial_tokens.len(), specials);
             }
 
+            // What the model said so far. A prompt is not its output: it is
+            // no loop and no started hotword.
+            let said = tokens.get(initial_tokens.len()..).unwrap_or_default();
+
             // Apply hotword biasing (WAPR-170) — boost domain vocabulary
             if let Some(ref booster) = hotword_booster {
-                booster.apply_bias(&mut logits, tokens);
+                booster.apply_bias(&mut logits, said);
             }
 
             // N-gram repetition suppression (prevents hallucinated loops)
-            Self::suppress_repetitions(
-                &mut logits,
-                tokens,
-                eot,
-                n_vocab,
-                options.repetition_penalty,
-            );
+            Self::suppress_repetitions(&mut logits, said, eot, n_vocab, options.repetition_penalty);
             recorder.borrow_mut().offered(&logits);
 
             Ok(logits)
         };
 
         // Choose decoding strategy
-        let tokens = match options.strategy {
+        let mut tokens = match options.strategy {
             DecodingStrategy::Greedy => {
                 let decoder = inference::GreedyDecoder::new(max_tokens);
                 decoder.decode(logits_fn, initial_tokens, eot)
@@ -1470,7 +1472,8 @@ impl WhisperApr {
         recorder.chose_last(&tokens, initial_tokens.len());
         let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
         let stats = recorder.stats(beam);
-        Ok((tokens, stats))
+        let said = tokens.split_off(initial_tokens.len().min(tokens.len()));
+        Ok((said, stats))
     }
 
     /// Apply n-gram repetition suppression to logits
