@@ -300,3 +300,46 @@ fn translate_names_the_kind_of_model_it_refuses() {
         assert!(message.contains(kind), "{message}");
     }
 }
+
+/// What `--translate` gets from both commands on a model of this shape, without weights
+/// and with small dimensions.
+fn translate_refusals(shape: ModelConfig) -> [Option<String>; 2] {
+    let model = crate::WhisperApr::from_config(ModelConfig {
+        n_audio_state: 4,
+        n_audio_head: 1,
+        n_text_ctx: 12,
+        n_text_state: 4,
+        n_text_head: 1,
+        ..shape
+    });
+    let argv = ["whisper-apr", "transcribe", "-f", WAV, "--translate"];
+    let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+    let crate::cli::args::Command::Transcribe(args) = given.command else {
+        panic!("not transcribe")
+    };
+    [
+        reject_model_options(&args, &model).err(),
+        require_translation(&model).err(),
+    ]
+    .map(|error| error.map(|e| e.to_string()))
+}
+
+/// large-v3-turbo has the vocabulary of large-v3 but was not trained to translate.
+#[test]
+fn the_turbo_model_refuses_translation_in_both_commands() {
+    for message in translate_refusals(ModelConfig::large_v3_turbo()) {
+        let message = message.expect("turbo answers in the original language");
+        for part in ["not trained to translate", "tiny to large-v3"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+}
+
+#[test]
+fn large_v3_still_translates() {
+    let large_v3 = ModelConfig {
+        n_vocab: 51866,
+        ..ModelConfig::large()
+    };
+    assert_eq!(translate_refusals(large_v3), [None, None]);
+}
