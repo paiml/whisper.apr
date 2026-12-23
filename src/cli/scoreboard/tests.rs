@@ -1,4 +1,5 @@
 use super::*;
+use crate::cli::parity::levenshtein_distance;
 use crate::cli::{run, Args, CliError, Command};
 use clap::Parser;
 use std::fs;
@@ -50,16 +51,82 @@ fn empty_hypothesis_is_one_hundred_percent() {
     let words = normalize_words(REF).len();
     assert_eq!(errors(REF, ""), words);
     assert_eq!(
-        summary_line(ReferenceKind::Script, words, words),
-        format!("WER 100.0% against script text ({words} errors in {words} words)")
+        summary_line(ReferenceKind::Script, errs(0, words, 0), words),
+        format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented)")
     );
 }
 
 #[test]
 fn summary_line_states_kind_rate_and_counts() {
     assert_eq!(
-        summary_line(ReferenceKind::AgentCorrected, 2, 30),
-        "WER 6.7% against agent-corrected text (2 errors in 30 words)"
+        summary_line(ReferenceKind::AgentCorrected, errs(1, 1, 0), 30),
+        "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented)"
+    );
+}
+
+fn errs(substituted: usize, lost: usize, invented: usize) -> WordErrors {
+    WordErrors {
+        substituted,
+        lost,
+        invented,
+    }
+}
+
+fn split(reference: &str, scored: &str) -> WordErrors {
+    count_word_errors(&normalize_words(reference), &normalize_words(scored))
+}
+
+#[test]
+#[rustfmt::skip] // one case per line
+fn errors_are_split_by_kind() {
+    let added = format!("{REF} Extra words appear here now.");
+    let (first, all) = (normalize_words(FIRST).len(), normalize_words(REF).len());
+    let cases = [
+        ("deleted sentence is only lost words", REF, SECOND, errs(0, first, 0)),
+        ("added sentence is only invented words", REF, added.as_str(), errs(0, 0, 5)),
+        ("misspelt word is one substitution", "the quick brown fox", "the quik brown fox", errs(1, 0, 0)),
+        ("swap, forward", "alpha beta gamma delta", "alpha beta xray", errs(1, 1, 0)),
+        ("swap, backward", "alpha beta xray", "alpha beta gamma delta", errs(1, 0, 1)),
+        ("empty scored text is all lost", REF, "", errs(0, all, 0)),
+        // Two substitutions and one lost plus one invented both cost 2; the second has no substitution
+        ("tie prefers fewer substitutions", "a b", "b a", errs(0, 1, 1)),
+    ];
+    for (name, reference, scored, expected) in cases {
+        assert_eq!(split(reference, scored), expected, "{name}");
+    }
+}
+
+#[test]
+fn total_equals_levenshtein_and_split_keeps_word_counts() {
+    let pairs = [
+        ("a b c", "a x c"),
+        ("a b", "b a"),
+        ("alpha beta gamma", "alpha gamma"),
+        ("kitten sat", "sitting sat on"),
+        ("x y z", "p q r s"),
+        ("a a b", "b a a"),
+        ("one two", ""),
+        ("", "three four"),
+    ];
+    for (reference, scored) in pairs {
+        let (r, s) = (normalize_words(reference), normalize_words(scored));
+        let errors = count_word_errors(&r, &s);
+        assert_eq!(
+            errors.total(),
+            levenshtein_distance(&r, &s),
+            "{reference:?} vs {scored:?}"
+        );
+        let lost_minus_invented = errors.lost as isize - errors.invented as isize;
+        assert_eq!(lost_minus_invented, r.len() as isize - s.len() as isize);
+    }
+}
+
+#[test]
+fn summary_line_with_split_is_printed_to_the_user() {
+    let errors = split("one two three", "one four");
+    assert_eq!(
+        summary_line(ReferenceKind::HumanChecked, errors, 3),
+        "WER 66.7% against human-checked text (2 errors in 3 words: 1 substituted, 1 lost, 0 invented)"
     );
 }
 
@@ -197,7 +264,7 @@ fn run_entry_with_reference_measures_and_succeeds() {
     assert!(result.success);
     assert_eq!(
         result.message,
-        "WER 52.9% against human-checked text (9 errors in 17 words)"
+        "WER 52.9% against human-checked text (9 errors in 17 words: 0 substituted, 9 lost, 0 invented)"
     );
 }
 
@@ -235,7 +302,10 @@ fn score(hyp: (&str, &str), reference: (&str, &str)) -> Result<String, CliError>
 }
 
 fn no_errors(words: usize) -> String {
-    format!("WER 0.0% against script text (0 errors in {words} words)")
+    format!(
+        "WER 0.0% against script text (0 errors in {words} words: \
+         0 substituted, 0 lost, 0 invented)"
+    )
 }
 
 /// Assert that the run was refused, naming the file and block and none of the text
