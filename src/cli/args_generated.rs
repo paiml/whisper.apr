@@ -349,8 +349,8 @@ pub struct TranscribeArgs {
     pub grammar_rule: String,
 
     /// Grammar penalty (whisper.cpp: --grammar-penalty)
-    #[arg(long = "grammar-penalty", default_value = "100.0")]
-    pub grammar_penalty: f32,
+    #[arg(long = "grammar-penalty")]
+    pub grammar_penalty: Option<f32>,
 
     // -------------------------------------------------------------------------
     // VAD arguments (§6.5)
@@ -364,28 +364,28 @@ pub struct TranscribeArgs {
     pub vad_model: Option<PathBuf>,
 
     /// VAD threshold (whisper.cpp: -vt)
-    #[arg(long = "vad-threshold", default_value = "0.5")]
-    pub vad_threshold: f32,
+    #[arg(long = "vad-threshold")]
+    pub vad_threshold: Option<f32>,
 
     /// Min speech duration in ms (whisper.cpp: -vspd)
-    #[arg(long = "vad-min-speech-ms", default_value = "250")]
-    pub vad_min_speech_ms: u32,
+    #[arg(long = "vad-min-speech-ms")]
+    pub vad_min_speech_ms: Option<u32>,
 
     /// Min silence duration in ms (whisper.cpp: -vsd)
-    #[arg(long = "vad-min-silence-ms", default_value = "100")]
-    pub vad_min_silence_ms: u32,
+    #[arg(long = "vad-min-silence-ms")]
+    pub vad_min_silence_ms: Option<u32>,
 
     /// Max speech duration in seconds (whisper.cpp: -vmsd)
     #[arg(long = "vad-max-speech-s")]
     pub vad_max_speech_s: Option<f32>,
 
     /// Speech padding in ms (whisper.cpp: -vp)
-    #[arg(long = "vad-pad-ms", default_value = "30")]
-    pub vad_pad_ms: u32,
+    #[arg(long = "vad-pad-ms")]
+    pub vad_pad_ms: Option<u32>,
 
     /// VAD samples overlap (whisper.cpp: -vo)
-    #[arg(long = "vad-overlap", default_value = "0.1")]
-    pub vad_overlap: f32,
+    #[arg(long = "vad-overlap")]
+    pub vad_overlap: Option<f32>,
 
     // -------------------------------------------------------------------------
     // Hardware/performance arguments
@@ -1218,16 +1218,20 @@ pub struct ScoreArgs {
     /// Blank lines and lines starting with '#' are ignored; a relative path is relative to
     /// the folder of the list. The word rules are those of --reference. Each file gets one
     /// line; then a TOTAL line pools all errors over all reference words (not the mean of the
-    /// file rates).
+    /// file rates). The 95% range is found by drawing as many whole files as the list has,
+    /// with replacement, 10,000 times; the pooled rate of each draw is kept and the 2.5th and
+    /// 97.5th percentiles are printed. The seed is fixed, so the same list always prints the
+    /// same range. Few files make the range rough; one file prints no range.
     #[arg(long, requires = "reference_kind", conflicts_with_all = ["input", "reference", "min_score", "duration"])]
     pub set: Option<PathBuf>,
 
     /// Reference text (plain text or .srt) to measure word errors against.
     ///
     /// Word rules, the same for every engine: lowercase; apostrophes (' and U+2019)
-    /// removed ("don't" -> "dont"); hyphens, dashes, slashes and underscores split words;
-    /// a '.' or ',' between two digits stays in the number ("3.5"); other punctuation
-    /// separates words; numbers are not converted to words. For .srt, cue numbers,
+    /// removed ("don't" -> "dont"); a '.' or ',' directly between two digits 0 to 9 stays
+    /// in the number ("3.5"); every other character that is not a letter or number (Unicode
+    /// alphabetic or numeric) separates words, hyphens, dashes, slashes and underscores
+    /// among them; numbers are not converted to words. For .srt, cue numbers,
     /// timestamps and whole [TAG] words are dropped. An .srt with a cue that cannot be read
     /// is refused.
     ///
@@ -1235,6 +1239,12 @@ pub struct ScoreArgs {
     /// (in the scored text only). The split comes from the alignment with the fewest
     /// errors and, among those, the fewest substitutions; so lost minus invented always
     /// equals reference words minus scored words.
+    ///
+    /// The longest lost run is the most lost words that are neighbours in the reference; a
+    /// matched or substituted word ends a run. It depends on the alignment: where several
+    /// alignments have the same counts, the longest run among them is reported.
+    ///
+    /// With --json the report is one JSON object that also states these word rules.
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 
@@ -1690,7 +1700,7 @@ mod tests {
                 assert!(t.timestamps);
                 assert!(t.word_timestamps);
                 assert!(t.vad);
-                assert!((t.vad_threshold - 0.7).abs() < 0.01);
+                assert_eq!(t.vad_threshold, Some(0.7));
                 assert!(t.gpu);
                 assert_eq!(t.threads, Some(4));
                 assert_eq!(t.beam_size, 3);
