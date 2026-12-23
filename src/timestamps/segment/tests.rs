@@ -466,10 +466,9 @@ fn test_split_sentences_empty() {
 
 #[test]
 fn test_split_sentences_only_punctuation() {
-    // Each punctuation creates a sentence with just the punctuation
+    // Dots that follow each other end one sentence together
     let sentences = split_sentences("...");
-    assert_eq!(sentences.len(), 3);
-    assert!(sentences.iter().all(|s| s == "."));
+    assert_eq!(sentences, ["..."]);
 }
 
 #[test]
@@ -803,6 +802,7 @@ fn closing_quotes_and_brackets_stay_with_their_sentence() {
 
 #[test]
 fn punctuation_before_a_space_still_ends_a_sentence() {
+    assert_eq!(split_sentences("Really?! Yes."), ["Really?!", "Yes."]);
     let sentences = split_sentences("Wait... what?\nYes! Done.");
     assert_eq!(sentences, ["Wait...", "what?", "Yes!", "Done."]);
 }
