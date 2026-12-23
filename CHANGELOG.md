@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `run_rtf_benchmark_instrumented` are gone; they returned fixed, made-up timings (#150).
 - Dependency updates for security advisories, among them `zip` 2 to 9 (#122, #128, #150).
 - The nightly binary build is retired (#165).
+- `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
+  longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
+  remove it, and it still exits non-zero if duplicates are found, as before. It stops when
+  `cargo install` fails, and it takes the bin folder from cargo, so a `CARGO_HOME` or install root
+  elsewhere is not reported as another copy (#201).
 
 ### Fixed
 - `--gpu` no longer loses the sentence that runs across a 30 s window edge. The CUDA pipeline had
@@ -79,13 +84,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the word rules; a value that is not measured is `null` (#182).
 - `score --reference` and `score --set` print the longest run of lost words; the TOTAL line names the
   file that holds it (#182).
-
-### Changed
-- `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
-  longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
-  remove it, and it still exits non-zero if duplicates are found, as before. It stops when
-  `cargo install` fails, and it takes the bin folder from cargo, so a `CARGO_HOME` or install root
-  elsewhere is not reported as another copy (#201).
 
 ## [0.3.3] - 2026-08-15
 
