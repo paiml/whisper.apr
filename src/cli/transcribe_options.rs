@@ -7,6 +7,7 @@
 
 use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
 use super::commands::{CliError, CliResult};
+use crate::format::ModelFamily;
 use crate::{TranscriptionResult, WhisperApr};
 
 /// Samples in one millisecond of 16 kHz audio.
@@ -122,7 +123,14 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
 ///
 /// # Errors
 /// `InvalidArgument` naming the option.
-pub(crate) fn reject_model_options(_args: &TranscribeArgs, _model: &WhisperApr) -> CliResult<()> {
+pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) -> CliResult<()> {
+    if model.config().model_family == ModelFamily::Moonshine && args.no_speech_thold.is_some() {
+        return Err(CliError::InvalidArgument(
+            "--no-speech-thold not supported: a Moonshine model has no no-speech token \
+             (whisper-apr#187). Remove the option; the transcript is the same without it."
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 

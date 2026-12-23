@@ -111,6 +111,7 @@ pub struct TranscribeOptions {
     pub repetition_penalty: bool,
     /// No-speech probability above which a window of low average log
     /// probability is dropped (#187); `None` means 0.6. Greedy and sampling only.
+    /// A Moonshine model has no `<|nospeech|>` token, so the value has no effect there.
     pub no_speech_thold: Option<f32>,
 }
 
