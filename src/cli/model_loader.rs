@@ -738,17 +738,22 @@ fn load_mel_filters_from_preprocessor(
 /// GGUF magic bytes: "GGUF" in little-endian = 0x46554747
 const GGUF_MAGIC: u32 = 0x4655_4747;
 
+/// Open and map a model file. An error names the file and keeps its kind.
+fn map_model_file(path: &std::path::Path) -> std::io::Result<memmap2::Mmap> {
+    // SAFETY: The file is opened read-only and not modified during the lifetime
+    // of the mmap. The caller drops the mmap when the model is loaded.
+    fs::File::open(path)
+        .and_then(|file| unsafe { memmap2::Mmap::map(&file) })
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
 /// Load a model from a file path, auto-detecting APR vs GGUF format.
 ///
 /// Uses memory-mapped I/O for APR files to avoid copying the entire model
 /// into userspace memory. The OS pages in data on demand from the page cache,
 /// matching whisper.cpp's mmap-based loading strategy.
 fn load_model_from_path(path: &std::path::Path) -> ModelLoaderResult<WhisperApr> {
-    let file = fs::File::open(path)?;
-
-    // SAFETY: The file is opened read-only and not modified during the lifetime
-    // of the mmap. The mmap is used only within this function scope.
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    let mmap = map_model_file(path)?;
     let bytes: &[u8] = &mmap;
 
     // Check for GGUF magic in first 4 bytes
@@ -816,6 +821,29 @@ pub fn load_or_download_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::panic)]
+    fn a_model_file_that_cannot_be_opened_is_named() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let missing = dir.path().join("no-such-model.apr");
+        let not_found = Some(std::io::ErrorKind::NotFound);
+        // A directory can be opened on Linux but cannot be mapped.
+        for (path, kind) in [(missing.as_path(), not_found), (dir.path(), None)] {
+            let Err(ModelLoaderError::Io(e)) = load_model_from_path(path) else {
+                panic!("{}: expected an IO error", path.display());
+            };
+            let text = e.to_string();
+            assert!(
+                text.contains(&path.display().to_string()),
+                "not named: {text}"
+            );
+            assert!(text.contains("os error"), "no system reason: {text}");
+            if let Some(kind) = kind {
+                assert_eq!(e.kind(), kind);
+            }
+        }
+    }
 
     #[test]
     fn test_get_cache_dir() {

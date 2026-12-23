@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- A model file that cannot be opened is now named in the error, with the reason the system gives.
 - `apr profile` prints `not counted` (text) or `null` (JSON and Chrome trace) instead of 0 or a partial token count when cues lack tokens.
 - `--gpu` no longer loses the sentence that runs across a 30 s window edge. The CUDA pipeline had
   its own window loop with a fixed 30 s step; it now runs the same loop as the CPU pipeline
@@ -78,7 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--hotwords` for domain vocabulary biasing.
 - `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
   longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
-  remove it, and it still exits non-zero if duplicates are found, as before (#201).
+  remove it, and it still exits non-zero if duplicates are found, as before. It stops when
+  `cargo install` fails, and it takes the bin folder from cargo, so a `CARGO_HOME` or install root
+  elsewhere is not reported as another copy (#201).
 
 ## [0.3.2] - 2026-07-05
 
