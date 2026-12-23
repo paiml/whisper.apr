@@ -167,6 +167,9 @@ mod time_base_tests;
 mod window_loop_tests;
 
 #[cfg(test)]
+mod streaming_session_tests;
+
+#[cfg(test)]
 mod warmup_tests;
 
 #[cfg(test)]
