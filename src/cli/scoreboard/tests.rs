@@ -1,9 +1,10 @@
 use super::*;
+use crate::cli::commands::{CliResult, CommandResult};
 use crate::cli::parity::levenshtein_distance;
 use crate::cli::{run, Args, CliError, Command};
 use clap::Parser;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const FIRST: &str = "The quick brown fox jumps over the lazy dog.";
 const SECOND: &str = "Nobody expected the speech recognizer to finish early.";
@@ -383,6 +384,52 @@ fn srt_joined_cue_with_unparsed_timestamp_is_refused() {
     let srt = format!("1\n00:00:00,000 --> 00:00:02,000\nzebra\n2\n{stamp}\nzebra\n");
     let result = score(("positioned.srt", &srt), ("positioned.txt", "Hello"));
     assert_refused(result, "positioned.srt", 1);
+}
+
+// score --set
+
+fn set_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("scoreboard-set-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+fn write_file(dir: &Path, name: &str, content: &str) {
+    fs::write(dir.join(name), content).expect("write");
+}
+
+fn run_set_list(dir: &Path, list: &str) -> CliResult<CommandResult> {
+    write_file(dir, "list.tsv", list);
+    let list_path = dir.join("list.tsv");
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        list_path.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    run(args)
+}
+
+#[test]
+fn set_total_is_pooled_not_mean_of_rates() {
+    let dir = set_dir("pooled");
+    write_file(&dir, "long.txt", "a b c d e f g h i j");
+    write_file(&dir, "long-hyp.txt", "a b c d e f g h i j");
+    write_file(&dir, "short.txt", "red blue");
+    write_file(&dir, "short-hyp.txt", "green yellow");
+    let result =
+        run_set_list(&dir, "long-hyp.txt\tlong.txt\nshort-hyp.txt\tshort.txt\n").expect("run");
+    // Pooled 2 errors over 12 words is 16.7%; the mean of the file rates (0% and 100%) is 50%
+    assert!(
+        result.message.starts_with("TOTAL WER 16.7%, 2 files, "),
+        "{}",
+        result.message
+    );
+    assert!(result.message.contains("2 files"), "{}", result.message);
 }
 
 #[test]
