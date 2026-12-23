@@ -52,10 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `grammar_penalty`, `vad_threshold`, `vad_min_speech_ms`, `vad_min_silence_ms`, `vad_pad_ms` and
   `vad_overlap`. `ScoreArgs::input` is now `Option<PathBuf>`, and `ScoreArgs` has the new public
   fields `set`, `reference` and `reference_kind`.
-- Subtitle cues and untimed transcripts no longer cut inside numbers, domains, or abbreviations
-  (such as `3.5` or `example.com`). A full stop, exclamation mark, or question mark now ends a
-  sentence only when whitespace or the end of the text follows, with any closing quotes or
-  brackets kept on that sentence (#183).
+- Subtitle cues and untimed transcripts no longer cut inside numbers or domains (such as `3.5` or
+  `example.com`). A full stop, exclamation mark, or question mark now ends a sentence only when
+  whitespace, a Chinese or Japanese letter, or the end of the text follows, with any closing quotes
+  or brackets kept on that sentence. An abbreviation followed by a space (`Dr. Smith`, `e.g. this`)
+  still ends the cue (#183).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts

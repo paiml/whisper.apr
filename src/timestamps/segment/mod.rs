@@ -294,7 +294,31 @@ pub fn split_long_segments(segments: &[Segment], max_duration: f32) -> Vec<Segme
 fn is_sentence_closer(ch: char) -> bool {
     matches!(
         ch,
-        '"' | '\'' | ')' | ']' | '}' | '\u{2019}' | '\u{201d}' | '\u{00bb}' | '\u{203a}'
+        '"' | '\''
+            | ')'
+            | ']'
+            | '}'
+            | '\u{2019}'
+            | '\u{201d}'
+            | '\u{00bb}'
+            | '\u{203a}'
+            | '」'
+            | '』'
+    )
+}
+
+/// Chinese and Japanese are written without spaces between sentences. Korean uses
+/// spaces, so Hangul is not listed.
+fn is_chinese_or_japanese(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30ff}' // Hiragana, Katakana
+            | '\u{31f0}'..='\u{31ff}' // Katakana extensions
+            | '\u{ff66}'..='\u{ff9d}' // half-width Katakana
+            | '\u{3400}'..='\u{4dbf}' // Han
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{20000}'..='\u{3ffff}'
     )
 }
 
@@ -308,7 +332,9 @@ fn split_sentences(text: &str) -> Vec<String> {
             continue;
         }
         let after = text[idx + ch.len_utf8()..].trim_start_matches(is_sentence_closer);
-        if after.is_empty() || after.starts_with(char::is_whitespace) {
+        if after.is_empty()
+            || after.starts_with(|next: char| next.is_whitespace() || is_chinese_or_japanese(next))
+        {
             let end = text.len() - after.len();
             let trimmed = text[start..end].trim();
             if !trimmed.is_empty() {
