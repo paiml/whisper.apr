@@ -5,7 +5,10 @@
 //! what was run. Every option therefore either has its effect or is refused before any
 //! model is loaded.
 
-use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs, TranslateArgs};
+use super::args::{
+    Args, BackendArg, BenchmarkArgs, ModelSize, OutputFormatArg, SummarizeFormat, TranscribeArgs,
+    TranslateArgs,
+};
 use super::commands::{CliError, CliResult};
 use crate::format::ModelFamily;
 use crate::tokenizer::special_tokens::SpecialTokens;
@@ -198,6 +201,40 @@ pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) ->
          without them.",
         refused.join(", "),
         kind.name()
+    )))
+}
+
+/// Refuse `benchmark` options that have no effect, before any model is loaded.
+pub(crate) fn reject_benchmark_options(args: &BenchmarkArgs) -> CliResult<()> {
+    let whisper = [
+        ("--backend", args.backend != BackendArg::Simd),
+        ("--component without --lfm2", args.component != "all"),
+        ("--seq-len without --lfm2", args.seq_len != 128),
+        ("--full-size without --lfm2", args.full_size),
+    ];
+    let lfm2 = [
+        ("--backend", args.backend != BackendArg::Simd),
+        ("--model-path with --lfm2", args.model_path.is_some()),
+        ("a Whisper model with --lfm2", args.model != ModelSize::Tiny),
+    ];
+    let (reason, table): (&'static str, &[(&'static str, bool)]) = if args.lfm2 {
+        ("benchmark --lfm2 runs on CPU with its own config", &lfm2)
+    } else {
+        (
+            "benchmark runs on CPU (simd); LFM2 options need --lfm2",
+            &whisper,
+        )
+    };
+    let refused: Vec<_> = table
+        .iter()
+        .filter_map(|&(name, set)| set.then_some(name))
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: {reason} (whisper-apr#222).",
+        refused.join(", ")
     )))
 }
 

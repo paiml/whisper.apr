@@ -149,7 +149,7 @@ pub enum Command {
     /// Interactive terminal UI
     Tui,
 
-    /// Run backend E2E tests
+    /// Run backend smoke tests without weights (only checks that the code runs)
     Test(TestArgs),
 
     /// Manage models (download, list, convert)
@@ -1140,15 +1140,15 @@ pub enum ModelAction {
 /// Arguments for benchmark command
 #[derive(Parser, Debug, Clone)]
 pub struct BenchmarkArgs {
-    /// Model size to benchmark
+    /// Whisper model size to benchmark (refused with --lfm2)
     #[arg(default_value = "tiny")]
     pub model: ModelSize,
 
-    /// Path to a model file, instead of the named model
+    /// Path to a Whisper model file, instead of the named model (refused with --lfm2)
     #[arg(long = "model-path")]
     pub model_path: Option<PathBuf>,
 
-    /// Backend to use
+    /// Backend to use (CPU/simd only; other values are refused)
     #[arg(short, long, default_value = "simd")]
     pub backend: BackendArg,
 
@@ -1160,15 +1160,15 @@ pub struct BenchmarkArgs {
     #[arg(long)]
     pub lfm2: bool,
 
-    /// LFM2 component to benchmark (gqa, swiglu, rope, conv1d, full_layer, all)
+    /// LFM2 component (gqa, swiglu, rope, conv1d, full_layer, all; requires --lfm2)
     #[arg(long, default_value = "all")]
     pub component: String,
 
-    /// Sequence length for LFM2 benchmarks
+    /// Sequence length for --lfm2 benchmarks (requires --lfm2)
     #[arg(long, default_value = "128")]
     pub seq_len: usize,
 
-    /// Use LFM2-2.6B config (larger, slower) vs small test config
+    /// Use LFM2-2.6B config instead of small test config (requires --lfm2)
     #[arg(long)]
     pub full_size: bool,
 }

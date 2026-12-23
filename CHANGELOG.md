@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `benchmark` now loads the named model or `--model-path` (like `transcribe`) instead of an empty
+  tiny model, runs on CPU, and refuses unsupported options (`--backend` other than `simd`, LFM2
+  options without `--lfm2`, Whisper model options with `--lfm2`); `test` now states that it runs
+  without weights and only checks that the code runs. (#222)
 - `translate` and `transcribe --translate` now refuse `large-v3-turbo` (accepted before, though it
   was not trained to translate and returned the original language). Use `tiny` to `large-v3`. (#222)
 - Needs Rust 1.91; `rust-version` wrongly said 1.75. The `aprender` 0.82 crates require 1.91.

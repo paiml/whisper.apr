@@ -42,8 +42,8 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_model_options, reject_translate_options, reject_unread_options,
-    require_translation, select_range, transcribe_range,
+    message_flags, reject_benchmark_options, reject_model_options, reject_translate_options,
+    reject_unread_options, require_translation, select_range, transcribe_range,
 };
 
 /// CLI error type
@@ -2376,19 +2376,18 @@ pub fn run_test(args: TestArgs, global: &Args) -> CliResult<CommandResult> {
     // Summary
     let passed = results.iter().filter(|(_, r)| r.is_ok()).count();
     let total = results.len();
+    let summary = format!(
+        "{passed}/{total} backends passed (model without weights; only checks that the code runs)"
+    );
 
     if !global.quiet {
-        println!("\nSummary: {passed}/{total} backends passed");
+        println!("\nSummary: {summary}");
     }
 
     if passed == total {
-        Ok(CommandResult::success(format!(
-            "{passed}/{total} backends passed"
-        )))
+        Ok(CommandResult::success(summary))
     } else {
-        Ok(CommandResult::failure(format!(
-            "{passed}/{total} backends passed"
-        )))
+        Ok(CommandResult::failure(summary))
     }
 }
 
@@ -2967,19 +2966,26 @@ fn run_model_wasm_check(
 
 /// Run benchmark command
 pub fn run_benchmark(args: BenchmarkArgs, global: &Args) -> CliResult<CommandResult> {
+    reject_benchmark_options(&args)?;
+
     // LFM2 component benchmarks
     if args.lfm2 {
         return run_lfm2_benchmark(&args, global);
     }
 
+    let (whisper, _) =
+        load_model_with_timing(args.model, args.model_path.as_deref(), global.verbose)?;
+
     if !global.quiet {
+        let model = args
+            .model_path
+            .as_ref()
+            .map_or_else(|| args.model.to_string(), |p| p.display().to_string());
         println!(
-            "Benchmarking {} model with {} backend ({} iterations)...",
-            args.model, args.backend, args.iterations
+            "Benchmarking {model} on CPU ({} iterations)...",
+            args.iterations
         );
     }
-
-    let whisper = WhisperApr::tiny();
     let samples = vec![0.0f32; 16000 * 10]; // 10 seconds of silence
     let options = TranscribeOptions::default();
 
