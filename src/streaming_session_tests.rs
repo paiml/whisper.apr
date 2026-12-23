@@ -314,3 +314,77 @@ fn pre_roll_never_emits_silence_or_repeats_after_reset_flush_or_chunk() {
         .any(|&s| s.abs() > 0.7));
     check(&mut proc);
 }
+
+#[test]
+fn no_overlap_follows_a_pause() {
+    let mut proc = vad_speech(2.0);
+    proc.push_audio(&tone(30 * FRAME, 0.8, 0.8));
+    proc.push_audio(&[0.0_f32; 50 * FRAME]);
+    proc.process();
+    assert!(proc
+        .get_chunk()
+        .expect("utterance 1")
+        .iter()
+        .any(|&s| s.abs() > 0.7));
+    proc.push_audio(&tone(30 * FRAME, 0.3, 0.3));
+    proc.process();
+    assert_eq!(proc.state(), ProcessorState::AccumulatingSpeech, "VAD 2");
+    let c2 = proc.flush().expect("utterance 2");
+    assert!(
+        c2.iter().any(|&s| s.abs() > 0.25) && c2.iter().all(|&s| s.abs() <= 0.35),
+        "overlap"
+    );
+}
+
+#[test]
+fn full_chunk_cuts_in_quiet_gap_and_keeps_tail_accumulating() {
+    let cfg = StreamingConfig::with_sample_rate(RATE as u32)
+        .chunk_duration(4.5)
+        .chunk_overlap(1.5);
+    let mut proc = StreamingProcessor::new(cfg.min_speech_duration_ms(0).without_vad());
+    let gap = 120 * FRAME..130 * FRAME;
+    let level = |i| i as f32 * 1e-7 + if gap.contains(&i) { 0.01 } else { 0.5 };
+    let audio: Vec<f32> = (0..150 * FRAME).map(level).collect();
+    proc.push_audio(&audio);
+    proc.process();
+    let c1 = proc.get_chunk().expect("full chunk");
+    let (cut, acc) = (
+        trim_pad(&c1).len(),
+        proc.state() == ProcessorState::AccumulatingSpeech,
+    );
+    assert!(
+        (gap.start..=gap.end).contains(&cut) && acc,
+        "cut {cut} st {:?}",
+        proc.state()
+    );
+    assert!(proc.chunk_progress() > 0.0 && proc.chunk_progress() < 1.0);
+    assert!(
+        [trim_pad(&c1), trim_pad(&proc.flush().expect("tail"))].concat() == audio,
+        "tail"
+    );
+}
+
+#[test]
+fn continuous_stream_emits_each_sample_once_in_order() {
+    let cfg = StreamingConfig::with_sample_rate(RATE as u32).chunk_duration(3.0);
+    let (mut proc, mut state) = (StreamingProcessor::new(cfg), StreamingPushState::default());
+    let speech = tone(250 * FRAME, 0.4, 0.8);
+    let (mut got, mut chunks) = (Vec::new(), 0_usize);
+    let mut f = |c: &[f32], fin: bool| {
+        if fin {
+            chunks += 1;
+            got.extend_from_slice(trim_pad(c));
+        }
+        Ok(partial("ok", fin))
+    };
+    push_streaming_audio(&mut proc, &mut state, &[0.0_f32; 5 * FRAME], &mut f).expect("silence");
+    assert_eq!(proc.state(), ProcessorState::WaitingForSpeech, "silence");
+    push_streaming_audio(&mut proc, &mut state, &speech, &mut f).expect("speech");
+    assert_eq!(proc.state(), ProcessorState::AccumulatingSpeech, "VAD");
+    drain_streaming(&mut proc, &mut state, &[], true, &mut f).expect("flush");
+    let s = got.iter().take_while(|&&x| x == 0.0).count();
+    assert!(
+        chunks >= 3 && s <= 5 * FRAME && &got[s..] == speech.as_slice(),
+        "n={chunks} s={s}"
+    );
+}
