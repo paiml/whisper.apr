@@ -1200,7 +1200,6 @@ pub enum ValidateOutputFormat {
 
 /// Arguments for score command (SRT transcript quality scoring)
 #[derive(Parser, Debug, Clone)]
-#[group(id = "source", args = ["reference", "set"])]
 pub struct ScoreArgs {
     /// Input SRT file to score (the hypothesis when --reference or --set is given)
     #[arg(short = 'f', long = "file", required_unless_present = "set")]
@@ -1243,7 +1242,7 @@ pub struct ScoreArgs {
     pub reference: Option<PathBuf>,
 
     /// What the reference is; required with --reference or --set
-    #[arg(long, value_enum, requires = "source")]
+    #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
 }
 
