@@ -1882,22 +1882,19 @@ impl WhisperCuda {
         Ok(result)
     }
 
-    /// WAPR-PERF-020: Pre-compile all GPU kernels for predictable latency
+    /// Upload the encoder weights and run the encoder once (WAPR-PERF-020).
     ///
-    /// Runs a complete encoder+decoder forward pass with dummy data to JIT compile
-    /// all PTX kernels. This moves the ~200ms compilation overhead from first
-    /// transcription to model initialization.
+    /// This compiles the encoder kernels before the first transcription. Only the
+    /// encoder is prepared: `transcribe_gpu` generates the tokens on the CPU (#202).
     ///
     /// # When to Call
     ///
-    /// Call `warmup()` after `into_cuda()` to ensure all subsequent transcriptions
-    /// run at full speed (~10ms instead of ~200ms for first transcription).
+    /// Call `warmup()` after `into_cuda()`, before the first transcription.
     ///
     /// ```rust,ignore
     /// let mut cuda_model = apr.into_cuda(0)?;
-    /// cuda_model.warmup()?;  // ~200ms kernel compilation
-    /// // All subsequent calls now fast:
-    /// let result = cuda_model.transcribe_gpu(&audio, options)?;  // ~10ms
+    /// cuda_model.warmup()?;
+    /// let result = cuda_model.transcribe_gpu(&audio, options)?;
     /// ```
     ///
     /// # Returns
@@ -1905,63 +1902,23 @@ impl WhisperCuda {
     /// Time taken for warmup in milliseconds.
     #[cfg(feature = "cuda")]
     pub fn warmup(&mut self) -> WhisperResult<u64> {
-        use trueno_gpu::driver::CudaStream;
-
         let start = std::time::Instant::now();
 
-        // Step 1: Upload all weights
+        // Step 1: Upload the encoder weights
         self.upload_encoder_weights_to_gpu()?;
         self.upload_conv_weights_to_gpu()?;
-        self.upload_decoder_weights_to_gpu()?;
-        self.init_gpu_decoder_kv_cache_head_first()?;
 
-        // Step 2: Run encoder to compile kernels - match actual transcribe_gpu path
-        // WAPR-PERF-020: Check which encoder path will be used in transcribe_gpu
-        let use_gpu_encoder = std::env::var("WHISPER_GPU_ENCODER").is_ok();
-        let use_gpu_decoder = std::env::var("WHISPER_GPU_DECODER_OFFLOAD").is_ok();
-
+        // Step 2: Run the encoder to compile its kernels, on the path `transcribe_gpu` takes
         let n_mels = self.config.n_mels as usize;
         let n_frames = 3000; // Whisper expects exactly 3000 frames for 30s audio
-        let d_model = self.config.n_text_state as usize;
         let dummy_mel: Vec<f32> = vec![0.0; n_mels * n_frames];
-
-        let enc_output = if use_gpu_encoder {
+        if std::env::var("WHISPER_GPU_ENCODER").is_ok() {
             // Partial GPU encoder path - compile attention kernels
-            self.encode_gpu(&dummy_mel)?
+            self.encode_gpu(&dummy_mel)?;
         } else {
             // Full GPU encoder path - compile all encoder kernels
-            self.encode_gpu_total_offload(&dummy_mel)?
-        };
-        let enc_seq_len = enc_output.len() / d_model;
-
-        // Only warm up decoder kernels if GPU decoder will be used
-        if !use_gpu_decoder {
-            return Ok(start.elapsed().as_millis() as u64);
+            self.encode_gpu_total_offload(&dummy_mel)?;
         }
-
-        // Step 3: Get context and stream for GPU operations
-        let ctx = self.executor.context();
-        let stream = CudaStream::new(ctx)
-            .map_err(|e| WhisperError::Inference(format!("warmup stream: {e}")))?;
-
-        // Step 4: Upload encoder output to GPU for cross-attention warmup
-        let enc_gpu = GpuResidentTensor::from_host(ctx, &enc_output)
-            .map_err(|e| WhisperError::Inference(format!("warmup enc upload: {e}")))?;
-
-        // Step 5: Populate cross K/V to compile permute kernels
-        self.populate_cross_kv_caches_gpu(&enc_gpu, &stream)?;
-
-        // Step 4: Run decoder to compile decoder kernels
-        let dummy_embedding: Vec<f32> = vec![0.0; d_model];
-        let _dec_out =
-            self.forward_decoder_token_gpu_stream(&dummy_embedding, 0, &stream, Some(enc_seq_len))?;
-        stream
-            .synchronize()
-            .map_err(|e| WhisperError::Inference(format!("warmup sync: {e}")))?;
-
-        // Step 5: Reset decoder state for clean subsequent runs
-        self.reset_gpu_decoder_kv_cache();
-        self.init_gpu_decoder_kv_cache_head_first()?;
 
         Ok(start.elapsed().as_millis() as u64)
     }
@@ -3181,7 +3138,7 @@ impl WhisperCuda {
     /// Transcribe with the encoder on the GPU.
     ///
     /// The encoder runs on the GPU. Token generation is the same CPU loop the CPU
-    /// pipeline uses (`WHISPER_GPU_DECODER_OFFLOAD` is a separate, experimental path).
+    /// pipeline uses.
     ///
     /// # APR-Style Tracing
     ///

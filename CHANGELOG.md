@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- `warmup()` uploads and runs the encoder only. It also put the decoder weights and caches on the
+  card, which `transcribe --gpu` never used. `WHISPER_GPU_DECODER_OFFLOAD` no longer does
+  anything. (#202)
 - `--beam-size 1` chooses the same tokens as greedy decoding. Rounding could make it choose
   others. (#197)
 - Beam search holds the cross-attention data of the audio once, not once for every hypothesis.
