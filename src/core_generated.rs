@@ -451,13 +451,9 @@ impl WhisperApr {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
-        // Use chunked processing for audio longer than 30 seconds
-        if audio.len() > Self::CHUNK_SAMPLES {
-            return self.transcribe_chunked(audio, options);
-        }
-
-        // Process short audio in a single pass
-        self.transcribe_single_chunk(audio, options)
+        Self::transcribe_windows(audio, &options, |window, window_options| {
+            self.transcribe_single_chunk(window, window_options.clone())
+        })
     }
 
     /// Transcribe a single chunk of audio (≤30 seconds)
@@ -734,7 +730,7 @@ impl WhisperApr {
     ///
     /// # Returns
     /// Merged transcription result
-    /// The audio windows `transcribe_chunked` will hand to the encoder.
+    /// The audio windows `transcribe_windows` will hand to the encoder.
     ///
     /// Pure and model-free ON PURPOSE. The bug this replaces produced 35s
     /// windows for a 30s encoder, and no test could see it: the only chunking
@@ -921,15 +917,38 @@ impl WhisperApr {
         (kept, seek)
     }
 
-    fn transcribe_chunked(
-        &self,
+    /// Transcribe audio of any length, one encoder window at a time, for every
+    /// backend. `decode_window` transcribes one window and returns its segments
+    /// in window-local seconds.
+    ///
+    /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
+    /// the encoder accepts at most 1500 frames (30 s).
+    ///
+    /// Contract `timeline_coverage`.
+    ///
+    /// # Errors
+    /// Returns the first error of `decode_window`; no partial transcript.
+    #[provable_contracts_macros::contract(
+        "whisper-chunk-advance-v1",
+        equation = "timeline_coverage"
+    )]
+    pub(crate) fn transcribe_windows(
         audio: &[f32],
-        options: TranscribeOptions,
+        options: &TranscribeOptions,
+        mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<TranscriptionResult>,
     ) -> WhisperResult<TranscriptionResult> {
-        let chunk_size = Self::CHUNK_SAMPLES;
+        // Audio that fits one window is decoded as it is.
+        if audio.len() <= Self::CHUNK_SAMPLES {
+            return decode_window(audio, options);
+        }
 
-        // Determine language from first chunk (for consistency)
+        let sample_rate = audio::SAMPLE_RATE as f32;
+        // One language for the whole recording.
         let language = options.language.clone().unwrap_or_else(|| "en".to_string());
+        let window_options = TranscribeOptions {
+            language: Some(language.clone()),
+            ..options.clone()
+        };
 
         let mut all_segments: Vec<Segment> = Vec::new();
         let mut all_text = String::new();
@@ -939,60 +958,35 @@ impl WhisperApr {
         // decodes from here (#105).
         let mut decoded_until = 0.0_f32;
 
-        // Process audio in chunks
         let mut offset = 0;
         while offset < audio.len() {
-            // Calculate chunk boundaries.
-            //
-            // The window is `chunk_size` and NOT `chunk_size + overlap`: the
-            // encoder accepts at most 1500 mel frames (30s), and a 35s window
-            // is 1750, so every audio longer than one chunk failed with
-            // "sequence length 1750 exceeds max 1500". Overlap comes from the
-            // shorter `step` above, which is where it belongs — extending the
-            // window instead only made it too big for the model to accept.
-            let chunk_end = (offset + chunk_size).min(audio.len());
-            let chunk = &audio[offset..chunk_end];
-
-            // Skip very short final chunks (less than 0.5 seconds)
-            if chunk.len() < audio::SAMPLE_RATE as usize / 2 {
+            let window_end = (offset + Self::CHUNK_SAMPLES).min(audio.len());
+            let window = &audio[offset..window_end];
+            // Skip very short final windows (less than 0.5 seconds)
+            if window.len() < audio::SAMPLE_RATE as usize / 2 {
                 break;
             }
 
-            // Transcribe this chunk
-            let chunk_options = TranscribeOptions {
-                language: Some(language.clone()),
-                task: options.task,
-                strategy: options.strategy,
-                word_timestamps: options.word_timestamps,
-                profile: options.profile,
-                prompt: options.prompt.clone(),
-                hotwords: options.hotwords.clone(),
-                repetition_penalty: options.repetition_penalty,
-            };
-
-            let chunk_result = self.transcribe_single_chunk(chunk, chunk_options)?;
-
-            // Calculate time offset for this chunk
-            let time_offset = offset as f32 / audio::SAMPLE_RATE as f32;
+            let decoded = decode_window(window, &window_options)?;
 
             // Settle this window onto the timeline: drop the audio the earlier
             // windows already emitted (the overlap), and hand a segment cut at
             // the window edge to the next window.
-            let window_secs = chunk.len() as f32 / audio::SAMPLE_RATE as f32;
-            let is_last_window = chunk_end >= audio.len();
-            let text_fallback = chunk_result.segments.is_empty();
+            let time_offset = offset as f32 / sample_rate;
+            let window_secs = window.len() as f32 / sample_rate;
+            let text_fallback = decoded.segments.is_empty();
             let (kept, seek) = Self::seek_window_segments(
-                chunk_result.segments,
+                decoded.segments,
                 window_secs,
                 time_offset,
-                is_last_window,
+                window_end >= audio.len(),
                 decoded_until,
             );
 
             // Text comes from the kept segments, so the text and the cues agree
             // and nothing emitted twice.
             let chunk_text = if text_fallback {
-                chunk_result.text.clone()
+                decoded.text.clone()
             } else {
                 kept.iter()
                     .map(|seg| seg.text.trim())
@@ -1011,9 +1005,10 @@ impl WhisperApr {
             // Advance to where the timeline now ends, never past what the
             // decode covered. A constant stride here is what dropped 8s and
             // 14s of speech in issue #84.
-            let covered = ((seek - time_offset).max(0.0) * audio::SAMPLE_RATE as f32) as usize;
+            let covered =
+                (((seek - time_offset).max(0.0) * sample_rate) as usize).min(window.len());
             decoded_until = seek;
-            offset += Self::window_advance(chunk.len(), covered.min(chunk.len()));
+            offset += Self::window_advance(window.len(), covered);
         }
 
         // Merge overlapping segments if any

@@ -154,3 +154,6 @@ pub use error::{WhisperError, WhisperResult};
 #[allow(clippy::all)]
 mod core_generated;
 pub use core_generated::*;
+
+#[cfg(test)]
+mod window_loop_tests;
