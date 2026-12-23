@@ -175,15 +175,6 @@ fn missing_kind_is_refused_by_clap() {
         "score",
         "-f",
         "a.srt",
-        "--reference-kind",
-        "script"
-    ])
-    .is_err());
-    assert!(parse(&[
-        "whisper-apr",
-        "score",
-        "-f",
-        "a.srt",
         "--reference",
         "r.txt",
         "--reference-kind",
@@ -392,4 +383,18 @@ fn srt_joined_cue_with_unparsed_timestamp_is_refused() {
     let srt = format!("1\n00:00:00,000 --> 00:00:02,000\nzebra\n2\n{stamp}\nzebra\n");
     let result = score(("positioned.srt", &srt), ("positioned.txt", "Hello"));
     assert_refused(result, "positioned.srt", 1);
+}
+
+#[test]
+fn reference_kind_needs_reference_or_set() {
+    let argv = [
+        "whisper-apr",
+        "score",
+        "-f",
+        "a.srt",
+        "--reference-kind",
+        "script",
+    ];
+    let args = parse(&argv).expect("clap accepts the flag; run refuses it");
+    assert!(crate::cli::run(args).is_err());
 }
