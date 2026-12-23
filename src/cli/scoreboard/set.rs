@@ -67,9 +67,23 @@ pub(super) fn run_set_to(
             summary_line(kind, row.errors, row.words)
         )?;
     }
-    let line = summary_with_range("TOTAL WER", &range_text(&rows), kind, pooled, words);
+    let line = summary_with_range(
+        "TOTAL WER",
+        &range_text(&rows),
+        kind,
+        pooled,
+        words,
+        &run_file(&rows, pooled.longest_lost_run),
+    );
     writeln!(out, "{line}")?;
     Ok(CommandResult::success(line))
+}
+
+/// " in NAME" for the first file with the longest lost run; empty when no word was lost
+fn run_file(rows: &[Scored], run: usize) -> String {
+    rows.iter()
+        .find(|r| run > 0 && r.errors.longest_lost_run == run)
+        .map_or_else(String::new, |r| format!(" in {}", r.name))
 }
 
 /// Scores every row of the list, in order. Any error stops the run before a line is printed.

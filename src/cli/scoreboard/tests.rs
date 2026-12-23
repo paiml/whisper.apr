@@ -71,6 +71,8 @@ fn errs(substituted: usize, lost: usize, invented: usize) -> WordErrors {
         substituted,
         lost,
         invented,
+        // In the cases that use this helper the lost words are neighbours
+        longest_lost_run: lost,
     }
 }
 
@@ -586,6 +588,7 @@ fn row(errors: usize, words: usize) -> Scored {
             substituted: errors,
             lost: 0,
             invented: 0,
+            longest_lost_run: 0,
         },
         words,
     }

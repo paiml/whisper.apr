@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file, in list order, then one TOTAL line that pools all errors over all reference words, with a 95%
   range found by resampling whole files (10,000 draws, fixed seed). Each list row is
   `<scored path><TAB><reference path>`; `--json` with `--set` is refused for now (#182).
+- `score --reference` and `score --set` print the longest run of lost words; the TOTAL line names the
+  file that holds it (#182).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
