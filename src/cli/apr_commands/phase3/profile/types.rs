@@ -35,7 +35,7 @@ pub(super) struct ProfileRun {
     pub decode_ms: f64,
     pub total_ms: f64,
     pub rtf: f64,
-    pub token_count: usize,
+    pub token_count: Option<usize>,
     pub text: String,
     /// BrickProfiler category breakdown (WAPR-PROFILE-001 Gap 1)
     pub brick_detail: Option<BrickDetail>,
@@ -77,7 +77,7 @@ pub(super) struct ProfileSummary<'text> {
     pub avg_dec: f64,
     pub avg_total: f64,
     pub avg_rtf: f64,
-    pub avg_tokens: usize,
+    pub avg_tokens: Option<usize>,
     pub text: &'text str,
     pub audio_duration_s: f64,
     /// BrickProfiler category breakdown averaged across runs (WAPR-PROFILE-001 Gap 1)
