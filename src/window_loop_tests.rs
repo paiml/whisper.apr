@@ -81,6 +81,46 @@ fn no_sentence_is_lost_at_a_window_edge() {
     }
 }
 
+/// FALSIFY-CHUNKGAP-008 — the model can claim 30 s of speech inside a 2 s tail.
+/// No cue may end after the audio does.
+#[test]
+fn no_cue_ends_after_the_audio() {
+    let out =
+        WhisperApr::transcribe_windows(&audio(32), &TranscribeOptions::default(), |window, _| {
+            Ok(result(vec![Segment {
+                start: 0.0,
+                end: 30.0,
+                text: format!("from {:.0}", window[0] / RATE),
+                tokens: vec![],
+            }]))
+        })
+        .expect("the stand-in decoder never fails");
+
+    assert!(!out.segments.is_empty());
+    for cue in &out.segments {
+        assert!(cue.end <= 32.0 + 1e-3, "cue ends at {:.2} of 32 s", cue.end);
+    }
+}
+
+/// FALSIFY-CHUNKGAP-008, audio of one window: a cue that starts after the end is
+/// dropped and one that crosses it is cut.
+#[test]
+fn no_cue_ends_after_a_short_recording() {
+    let cue = |start, end| Segment {
+        start,
+        end,
+        text: "a".to_string(),
+        tokens: vec![],
+    };
+    let out = WhisperApr::transcribe_windows(&audio(2), &TranscribeOptions::default(), |_, _| {
+        Ok(result(vec![cue(0.0, 30.0), cue(20.0, 30.0)]))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(out.segments.len(), 1, "{:?}", out.segments);
+    assert_eq!(out.text, "a", "the text has the words of the kept cue only");
+    assert!((out.segments[0].end - 2.0).abs() < 1e-3);
+}
+
 /// The caller's options reach every window, and each window fits the encoder.
 #[test]
 fn every_window_gets_the_options_and_fits_the_encoder() {

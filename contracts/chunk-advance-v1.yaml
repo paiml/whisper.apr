@@ -42,6 +42,7 @@ equations:
     domain: "S = one window's segments in window-local seconds, w_secs = window duration, t0 = window offset"
     invariants:
       - "no emitted cue ends after the end of the window it was decoded from"
+      - "no emitted cue ends after the end of the audio, also when the audio fits one window"
   overlap_trim:
     formula: "skip(n, o, w) = if o = 0 then 0 else min(n, floor(n * (o / w) * 0.8))"
     domain: "n = words in this window's text, o = MEASURED overlap samples with the previous decode, w = window samples"
@@ -81,6 +82,10 @@ proof_obligations:
   - type: invariant
     property: "Every second of speech is emitted once without cue boundaries"
     formal: "forall t < len(audio): count(t, text(transcribe_windows(audio, o, d))) = 1, for a decoder d that returns no timestamps or one cue over the whole window"
+    applies_to: all
+  - type: invariant
+    property: "No cue ends after the audio"
+    formal: "forall s in segments(transcribe_windows(audio, o, d)): s.end <= len(audio) / SAMPLE_RATE"
     applies_to: all
   - type: invariant
     property: "A failed window fails the run"
@@ -127,6 +132,11 @@ falsification_tests:
     test: "no_sentence_is_lost_at_a_window_edge"
     prediction: "verified"
     if_fails: "A loop with a constant 30 s stride never decodes the sentence that runs across the window edge; the CUDA pipeline did this until the loops were merged"
+  - id: FALSIFY-CHUNKGAP-008
+    rule: "No cue ends after the audio"
+    test: "no_cue_ends_after_the_audio"
+    prediction: "verified"
+    if_fails: "A 2 s tail window emits a cue that ends 28 s after the recording"
   - id: FALSIFY-CHUNKGAP-009
     rule: "A failed window fails the run"
     test: "a_failed_window_fails_the_run"
@@ -164,6 +174,8 @@ qa_gate:
     - segments_never_escape_their_window
     - coverage_is_measured_from_the_segments
     - no_sentence_is_lost_at_a_window_edge
+    - no_cue_ends_after_the_audio
+    - no_cue_ends_after_a_short_recording
     - an_untimed_decode_says_every_second_once
     - a_cue_kept_to_the_window_edge_is_said_once
     - a_silent_short_tail_ends_the_loop
