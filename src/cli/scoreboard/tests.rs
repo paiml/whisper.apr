@@ -135,19 +135,26 @@ fn summary_line_with_split_is_printed_to_the_user() {
 }
 
 #[test]
-#[rustfmt::skip] // one case per line
 fn longest_lost_run_counts_lost_words_that_are_neighbours() {
     let cases = [
         ("deleted sentence", REF, SECOND, 9),
         ("added sentence", FIRST, REF, 0),
-        ("lost words apart", "one two three four five", "one three five", 1),
+        (
+            "lost words apart",
+            "one two three four five",
+            "one three five",
+            1,
+        ),
         ("a substitution ends a run", "a b c d e", "a x e", 2),
         ("tied alignments give the longest run", "a x a y", "a", 3),
         ("tied alignments, the other way round", "y a x a", "a", 3),
     ];
     for (name, reference, scored, run) in cases {
         let line = summary_line(ReferenceKind::Script, split(reference, scored), 20);
-        assert!(line.ends_with(&format!("; longest lost run {run})")), "{name}: {line}");
+        assert!(
+            line.ends_with(&format!("; longest lost run {run})")),
+            "{name}: {line}"
+        );
     }
 }
 
