@@ -612,3 +612,12 @@ fn at_the_token_limit_the_best_live_hypothesis_is_returned() {
     let (result, _) = pinned(2, never);
     assert_eq!(result, [9, 1, 1, 1, 1, 1, 1, 1]);
 }
+
+/// Fewer hypotheses have ended than the beam wants, and none are left to continue.
+#[test]
+fn when_no_live_hypothesis_is_left_the_ended_one_is_returned() {
+    let only_end: Table = |_| [1.0, 0.0, 0.0, 0.0];
+    let (result, calls) = pinned(2, only_end);
+    assert_eq!(result, [9, 0]);
+    assert_eq!(calls.len(), 1);
+}
