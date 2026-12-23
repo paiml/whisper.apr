@@ -1,5 +1,6 @@
-//! The window loop is shared by every backend (contract
-//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-007..012).
+//! The window loop `transcribe_windows`, which `WhisperApr::transcribe` and
+//! `WhisperCuda::transcribe_gpu` call (contract
+//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009, 010, 011 and 012).
 //!
 //! No model is loaded. The audio carries its own sample index, so the stand-in
 //! decoder below knows which window it was handed and can answer the way
