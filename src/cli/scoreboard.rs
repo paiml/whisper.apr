@@ -164,19 +164,36 @@ fn cheapest_cell(
 /// The one-line report: total word error rate, the reference kind and the error counts
 #[must_use]
 pub fn summary_line(kind: ReferenceKind, errors: WordErrors, reference_words: usize) -> String {
+    summary_with_range("WER", "", kind, errors, reference_words)
+}
+
+/// Word error rate in percent
+fn wer_percent(errors: usize, reference_words: usize) -> f64 {
+    errors as f64 / reference_words as f64 * 100.0
+}
+
+/// The summary line with `label` before the rate and `range` (text such as " (95% ...)")
+/// after it; an empty `range` gives the plain line of `summary_line`.
+fn summary_with_range(
+    label: &str,
+    range: &str,
+    kind: ReferenceKind,
+    errors: WordErrors,
+    reference_words: usize,
+) -> String {
     let kind_name = kind
         .to_possible_value()
         .map_or_else(String::new, |v| v.get_name().to_owned());
     let total = errors.total();
-    let wer = total as f64 / reference_words as f64 * 100.0;
+    let wer = wer_percent(total, reference_words);
     let WordErrors {
         substituted,
         lost,
         invented,
     } = errors;
     format!(
-        "WER {wer:.1}% against {kind_name} text ({total} errors in {reference_words} words: \
-         {substituted} substituted, {lost} lost, {invented} invented)"
+        "{label} {wer:.1}%{range} against {kind_name} text ({total} errors in {reference_words} \
+         words: {substituted} substituted, {lost} lost, {invented} invented)"
     )
 }
 
@@ -201,6 +218,18 @@ fn read_words(path: &Path) -> CliResult<Vec<String>> {
     Ok(normalize_words(&text))
 }
 
+/// Words of a reference file; an error when there are none
+fn reference_file_words(path: &Path) -> CliResult<Vec<String>> {
+    let words = read_words(path)?;
+    if words.is_empty() {
+        return Err(CliError::InvalidArgument(format!(
+            "reference {} has no words after the word rules",
+            path.display()
+        )));
+    }
+    Ok(words)
+}
+
 /// Entry point of `score` when `--reference` is given.
 ///
 /// # Errors
@@ -219,14 +248,12 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
     let kind = args
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--reference needs --reference-kind".into()))?;
-    let reference = read_words(reference_path)?;
-    if reference.is_empty() {
-        return Err(CliError::InvalidArgument(format!(
-            "reference {} has no words after the word rules",
-            reference_path.display()
-        )));
-    }
-    let hypothesis = read_words(&args.input)?;
+    let reference = reference_file_words(reference_path)?;
+    let input = args
+        .input
+        .as_deref()
+        .ok_or_else(|| CliError::InvalidArgument("-f is required with --reference".into()))?;
+    let hypothesis = read_words(input)?;
     let errors = count_word_errors(&reference, &hypothesis);
     let line = summary_line(kind, errors, reference.len());
     println!("{line}");

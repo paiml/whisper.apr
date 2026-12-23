@@ -258,8 +258,8 @@ pub struct TranscribeArgs {
     // Decoding strategy arguments
     // -------------------------------------------------------------------------
     /// Best-of candidates for sampling (whisper.cpp: -bo)
-    #[arg(long = "best-of", default_value = "2")]
-    pub best_of: u32,
+    #[arg(long = "best-of")]
+    pub best_of: Option<u32>,
 
     /// Beam search size (-1 = greedy) (whisper.cpp: -bs)
     #[arg(long = "beam-size", default_value = "-1")]
@@ -270,8 +270,8 @@ pub struct TranscribeArgs {
     pub temperature: f32,
 
     /// Temperature increment on fallback (whisper.cpp: -tpi)
-    #[arg(long = "temperature-inc", default_value = "0.2")]
-    pub temperature_inc: f32,
+    #[arg(long = "temperature-inc")]
+    pub temperature_inc: Option<f32>,
 
     /// Disable temperature fallback (whisper.cpp: -nf)
     #[arg(long = "no-fallback")]
@@ -308,16 +308,16 @@ pub struct TranscribeArgs {
     // Threshold arguments
     // -------------------------------------------------------------------------
     /// Entropy threshold for decoder (whisper.cpp: -et)
-    #[arg(long = "entropy-thold", default_value = "2.40")]
-    pub entropy_thold: f32,
+    #[arg(long = "entropy-thold")]
+    pub entropy_thold: Option<f32>,
 
     /// Log probability threshold (whisper.cpp: -lpt)
-    #[arg(long = "logprob-thold", default_value = "-1.0")]
-    pub logprob_thold: f32,
+    #[arg(long = "logprob-thold")]
+    pub logprob_thold: Option<f32>,
 
     /// No-speech probability threshold (whisper.cpp: -nth)
-    #[arg(long = "no-speech-thold", default_value = "0.6")]
-    pub no_speech_thold: f32,
+    #[arg(long = "no-speech-thold")]
+    pub no_speech_thold: Option<f32>,
 
     // -------------------------------------------------------------------------
     // Prompt/grammar arguments
@@ -1202,8 +1202,8 @@ pub enum ValidateOutputFormat {
 #[derive(Parser, Debug, Clone)]
 pub struct ScoreArgs {
     /// Input SRT file to score (the hypothesis when --reference is given)
-    #[arg(short = 'f', long = "file")]
-    pub input: PathBuf,
+    #[arg(short = 'f', long = "file", required = true)]
+    pub input: Option<PathBuf>,
 
     /// Minimum passing score (0-100)
     #[arg(long, default_value = "60", conflicts_with = "reference")]
@@ -1230,7 +1230,7 @@ pub struct ScoreArgs {
     pub reference: Option<PathBuf>,
 
     /// What the reference is; required with --reference
-    #[arg(long, value_enum, requires = "reference")]
+    #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
 }
 
@@ -2356,7 +2356,7 @@ mod tests {
         let args = args.expect("test parse should succeed");
         match args.command {
             Command::Score(s) => {
-                assert_eq!(s.input, PathBuf::from("transcript.srt"));
+                assert_eq!(s.input, Some(PathBuf::from("transcript.srt")));
                 assert_eq!(s.min_score, 60);
                 assert!(s.duration.is_none());
             }
@@ -2380,7 +2380,7 @@ mod tests {
         let args = args.expect("test parse should succeed");
         match args.command {
             Command::Score(s) => {
-                assert_eq!(s.input, PathBuf::from("video.srt"));
+                assert_eq!(s.input, Some(PathBuf::from("video.srt")));
                 assert_eq!(s.min_score, 75);
                 assert!((s.duration.unwrap() - 120.5).abs() < 0.01);
             }
