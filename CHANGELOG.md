@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collision warning and confusing users about which name to invoke. The canonical name is
   `whisper-apr`, matching the crate name and `default-run`. Users invoking the old alias should
   switch to the canonical name.
+- **`transcribe` uses the graphics card by default** in a build with the GPU feature, for tiny and
+  large-v3-turbo (f32) on a card that shares memory with the host, with greedy decoding, language
+  detection, plain text and no other option. The output may come from another path than before;
+  `--no-gpu` keeps the CPU. One line on stderr says that the card is used (#228).
 
 ### Removed
 - `WhisperCuda::transcribe_cuda`, `encode_cuda` and `decode_cuda`. In spite of their names and
@@ -133,7 +137,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the word rules; a value that is not measured is `null` (#182).
 - `score --reference` and `score --set` print the longest run of lost words; the TOTAL line names the
   file that holds it (#182).
-- With `-v`, a build with the GPU feature says why `transcribe` runs on the CPU (#228).
+- A build with the GPU feature says on stderr why `transcribe` runs on the CPU, not with `--quiet`
+  (#228).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).

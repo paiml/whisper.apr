@@ -399,11 +399,14 @@ pub struct TranscribeArgs {
     #[arg(short = 'p', long, default_value = "1")]
     pub processors: u32,
 
-    /// Use GPU acceleration
+    /// Run on the graphics card, and fail if it cannot be used. Without --gpu or --no-gpu the card
+    /// is used only for tiny and large-v3-turbo (f32) on a card that shares memory with the host,
+    /// greedy, language detected, plain text, no other option.
     #[arg(long)]
     pub gpu: bool,
 
-    /// Disable GPU (whisper.cpp: -ng)
+    /// Run on the CPU also where the card would be used by default: tiny and large-v3-turbo (f32),
+    /// card that shares memory with the host, greedy, language detected, plain text (whisper.cpp: -ng)
     #[arg(long = "no-gpu")]
     pub no_gpu: bool,
 

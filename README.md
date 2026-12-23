@@ -142,6 +142,20 @@ whisper-apr transcribe -f audio.wav --model-path whisper-tiny.gguf
 whisper-apr transcribe -f podcast.mp3
 ```
 
+#### Graphics card
+
+A build with the GPU feature (`--features cli,realizar-gpu,realizar/server`) uses the card without
+`--gpu` when all of this holds; otherwise it runs on the CPU and says why on stderr:
+
+| What | Uses the card by default |
+|---|---|
+| Model | tiny and large-v3-turbo, f32 weights, multilingual |
+| Card | shares memory with the host |
+| Decoding | greedy, language detected, plain text, no other option |
+
+`--no-gpu` keeps the run on the CPU. `--gpu` asks for the card for other models and options too, and
+fails instead of falling back. JSON and timed formats stay on the CPU.
+
 ### Browser (WASM)
 
 ```html
