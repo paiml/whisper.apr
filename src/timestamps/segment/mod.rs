@@ -293,26 +293,37 @@ pub fn split_long_segments(segments: &[Segment], max_duration: f32) -> Vec<Segme
     result
 }
 
+fn is_sentence_closer(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | ')' | ']' | '}' | '\u{2019}' | '\u{201d}' | '\u{00bb}' | '\u{203a}'
+    )
+}
+
 /// Split text at sentence boundaries
 fn split_sentences(text: &str) -> Vec<String> {
     let mut sentences = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
 
-    for ch in text.chars() {
-        current.push(ch);
-        if ch == '.' || ch == '!' || ch == '?' {
-            let trimmed = current.trim().to_string();
+    for (idx, ch) in text.char_indices() {
+        if !matches!(ch, '.' | '!' | '?') {
+            continue;
+        }
+        let after = text[idx + ch.len_utf8()..].trim_start_matches(is_sentence_closer);
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            let end = text.len() - after.len();
+            let trimmed = text[start..end].trim();
             if !trimmed.is_empty() {
-                sentences.push(trimmed);
+                sentences.push(trimmed.to_string());
             }
-            current.clear();
+            start = end;
         }
     }
 
     // Add remaining text
-    let trimmed = current.trim().to_string();
+    let trimmed = text[start..].trim();
     if !trimmed.is_empty() {
-        sentences.push(trimmed);
+        sentences.push(trimmed.to_string());
     }
 
     sentences
