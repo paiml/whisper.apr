@@ -1692,21 +1692,15 @@ impl From<ProcessorState> for ProcessorStateWasm {
 /// const session = new StreamingSessionWasm(whisper, config);
 ///
 /// // Push audio chunks from MediaRecorder or Web Audio API
-/// const partial = session.pushAudio(audioFloat32Array);
-/// if (partial) {
-///     console.log("Partial:", partial.text);
+/// const res = session.pushAudio(audioFloat32Array);
+/// if (res) {
+///     console.log(res.isFinal ? "Final:" : "Partial:", res.text);
 /// }
 ///
 /// // Check for events
 /// while (session.hasEvents()) {
 ///     const event = session.popEvent();
 ///     console.log("Event:", event.eventType);
-/// }
-///
-/// // Get final result when chunk is ready
-/// if (session.hasChunk()) {
-///     const final = session.finalize();
-///     console.log("Final:", final.text);
 /// }
 /// ```
 #[wasm_bindgen]
@@ -1751,7 +1745,7 @@ impl StreamingSessionWasm {
         self.options = options.into();
     }
 
-    /// Push audio samples and get partial result if available
+    /// Push audio samples and get final (completed chunks) or partial result
     #[wasm_bindgen(js_name = pushAudio)]
     pub fn push_audio(&mut self, audio: &[f32]) -> Option<PartialTranscriptionResultWasm> {
         let (whisper, opts) = (&self.whisper, &self.options);
@@ -1760,6 +1754,7 @@ impl StreamingSessionWasm {
         })
         .ok()
         .flatten()
+        .or_else(|| self.push_state.pending_final.take())
         .map(Into::into)
     }
 
@@ -1828,7 +1823,10 @@ impl StreamingSessionWasm {
         let (w, o) = (&self.whisper, &self.options);
         let f = |c: &[f32], fin| w.transcribe_partial(c, o.clone(), fin);
         let r = drain_streaming(&mut self.processor, &mut self.push_state, &[], true, f);
-        r.ok().flatten().map(Into::into)
+        r.ok()
+            .flatten()
+            .or_else(|| self.push_state.pending_final.take())
+            .map(Into::into)
     }
 
     /// Reset the session

@@ -194,8 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Feed audio as it arrives; here, one second at a time.
     for chunk in audio.chunks(16_000) {
-        if let Some(partial) = session.push(chunk)? {
-            println!("Partial: {}", partial.text);
+        if let Some(res) = session.push(chunk)? {
+            let label = if res.is_final { "Final" } else { "Partial" };
+            println!("{label}: {}", res.text);
         }
     }
 

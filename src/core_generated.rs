@@ -3248,13 +3248,9 @@ impl WhisperApr {
     /// // Push audio chunks as they arrive
     /// loop {
     ///     let audio_chunk = get_audio_from_microphone();
-    ///     if let Some(partial) = session.push(&audio_chunk)? {
-    ///         println!("Partial: {}", partial.text);
-    ///     }
-    ///     if session.has_chunk() {
-    ///         let final_result = session.finalize()?;
-    ///         println!("Final: {}", final_result.text);
-    ///         break;
+    ///     if let Some(res) = session.push(&audio_chunk)? {
+    ///         let tag = if res.is_final { "Final" } else { "Partial" };
+    ///         println!("{tag}: {}", res.text);
     ///     }
     /// }
     /// ```
@@ -3394,6 +3390,8 @@ impl PartialTranscriptionResult {
 #[derive(Debug, Default)]
 pub(crate) struct StreamingPushState {
     pub(crate) last_partial_text: String,
+    pub(crate) pending_final: Option<PartialTranscriptionResult>,
+    pub(crate) pending_audio: Vec<f32>,
 }
 
 pub(crate) fn drain_streaming(
@@ -3403,25 +3401,39 @@ pub(crate) fn drain_streaming(
     flush: bool,
     mut transcribe: impl FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
 ) -> WhisperResult<Option<PartialTranscriptionResult>> {
-    let mut out = None;
+    let mut out = state.pending_final.take();
+    let queued = state.pending_audio.split_off(0);
+    let mut q = queued.as_slice();
     loop {
         proc.process();
+        let all_fed = q.is_empty() && audio.is_empty();
         let next = proc
             .get_chunk()
-            .or_else(|| (flush && audio.is_empty()).then(|| proc.flush())?);
+            .or_else(|| (flush && all_fed).then(|| proc.flush())?);
         let Some(chunk) = next else {
-            if audio.is_empty() {
+            if all_fed {
                 return Ok(out);
             }
             let s = proc.stats();
             let free = s.buffer_capacity.saturating_sub(s.buffer_available + 1);
-            let (head, tail) = audio.split_at(audio.len().min(free.max(1)));
-            proc.push_audio(head);
-            audio = tail;
+            let n = free.max(1);
+            if !q.is_empty() {
+                let (head, tail) = q.split_at(q.len().min(n));
+                proc.push_audio(head);
+                q = tail;
+            } else {
+                let (head, tail) = audio.split_at(audio.len().min(n));
+                proc.push_audio(head);
+                audio = tail;
+            }
             continue;
         };
         state.last_partial_text.clear();
-        let mut r = transcribe(&chunk, true)?;
+        let mut r = transcribe(&chunk, true).inspect_err(|_| {
+            state.pending_final = out.take();
+            state.pending_audio.extend_from_slice(q);
+            state.pending_audio.extend_from_slice(audio);
+        })?;
         r.is_final = true;
         if let Some(p) = &mut out {
             if !p.text.is_empty() && !r.text.is_empty() {
@@ -3473,13 +3485,13 @@ pub struct StreamingSession<'a> {
 }
 
 impl StreamingSession<'_> {
-    /// Push audio samples and get partial result if available
+    /// Push audio samples and get final (completed chunks) or partial result
     ///
     /// # Arguments
     /// * `audio` - Audio samples at the configured input sample rate
     ///
     /// # Returns
-    /// Optional partial transcription if enough audio has accumulated
+    /// Completed chunks (`is_final` true) or an interim partial result
     ///
     /// # Errors
     /// Returns error if transcription fails
