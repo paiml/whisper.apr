@@ -50,27 +50,23 @@ fn misspelt_word_is_one_error() {
 fn empty_hypothesis_is_one_hundred_percent() {
     let words = normalize_words(REF).len();
     assert_eq!(errors(REF, ""), words);
-    let all_lost = WordErrors {
-        lost: words,
-        ..WordErrors::default()
-    };
     assert_eq!(
-        summary_line(ReferenceKind::Script, all_lost, words),
+        summary_line(ReferenceKind::Script, errs(0, words, 0), words),
         format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented)")
     );
 }
 
 #[test]
 fn summary_line_states_kind_rate_and_counts() {
-    let errors = WordErrors {
-        substituted: 1,
-        lost: 1,
-        invented: 0,
-    };
     assert_eq!(
-        summary_line(ReferenceKind::AgentCorrected, errors, 30),
+        summary_line(ReferenceKind::AgentCorrected, errs(1, 1, 0), 30),
         "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented)"
     );
+}
+
+#[rustfmt::skip]
+fn errs(substituted: usize, lost: usize, invented: usize) -> WordErrors {
+    WordErrors { substituted, lost, invented }
 }
 
 fn split(reference: &str, scored: &str) -> WordErrors {
@@ -78,76 +74,23 @@ fn split(reference: &str, scored: &str) -> WordErrors {
 }
 
 #[test]
-fn deleted_sentence_is_only_lost_words() {
-    let errors = split(REF, SECOND);
-    assert_eq!(
-        errors,
-        WordErrors {
-            substituted: 0,
-            lost: normalize_words(FIRST).len(),
-            invented: 0,
-        }
-    );
-}
-
-#[test]
-fn added_sentence_is_only_invented_words() {
-    let hyp = format!("{REF} Extra words appear here now.");
-    assert_eq!(
-        split(REF, &hyp),
-        WordErrors {
-            substituted: 0,
-            lost: 0,
-            invented: 5,
-        }
-    );
-}
-
-#[test]
-fn misspelt_word_is_one_substitution() {
-    assert_eq!(
-        split("the quick brown fox", "the quik brown fox"),
-        WordErrors {
-            substituted: 1,
-            lost: 0,
-            invented: 0,
-        }
-    );
-}
-
-#[test]
-fn swapping_the_texts_swaps_lost_and_invented() {
-    let forward = split("alpha beta gamma delta", "alpha beta xray");
-    let backward = split("alpha beta xray", "alpha beta gamma delta");
-    assert_eq!(
-        forward,
-        WordErrors {
-            substituted: 1,
-            lost: 1,
-            invented: 0,
-        }
-    );
-    assert_eq!(
-        backward,
-        WordErrors {
-            substituted: 1,
-            lost: 0,
-            invented: 1,
-        }
-    );
-}
-
-#[test]
-fn empty_scored_text_is_all_lost() {
-    let words = normalize_words(REF).len();
-    assert_eq!(
-        split(REF, ""),
-        WordErrors {
-            substituted: 0,
-            lost: words,
-            invented: 0,
-        }
-    );
+#[rustfmt::skip] // one case per line
+fn errors_are_split_by_kind() {
+    let added = format!("{REF} Extra words appear here now.");
+    let (first, all) = (normalize_words(FIRST).len(), normalize_words(REF).len());
+    let cases = [
+        ("deleted sentence is only lost words", REF, SECOND, errs(0, first, 0)),
+        ("added sentence is only invented words", REF, added.as_str(), errs(0, 0, 5)),
+        ("misspelt word is one substitution", "the quick brown fox", "the quik brown fox", errs(1, 0, 0)),
+        ("swap, forward", "alpha beta gamma delta", "alpha beta xray", errs(1, 1, 0)),
+        ("swap, backward", "alpha beta xray", "alpha beta gamma delta", errs(1, 0, 1)),
+        ("empty scored text is all lost", REF, "", errs(0, all, 0)),
+        // Two substitutions and one lost plus one invented both cost 2; the second has no substitution
+        ("tie prefers fewer substitutions", "a b", "b a", errs(0, 1, 1)),
+    ];
+    for (name, reference, scored, expected) in cases {
+        assert_eq!(split(reference, scored), expected, "{name}");
+    }
 }
 
 #[test]
@@ -176,18 +119,6 @@ fn total_equals_levenshtein_and_split_keeps_word_counts() {
 }
 
 #[test]
-fn tie_prefers_the_alignment_with_fewer_substitutions() {
-    // Two substitutions and one lost plus one invented both cost 2; the second has no substitution
-    assert_eq!(
-        split("a b", "b a"),
-        WordErrors {
-            substituted: 0,
-            lost: 1,
-            invented: 1,
-        }
-    );
-}
-
 #[test]
 fn summary_line_with_split_is_printed_to_the_user() {
     let errors = split("one two three", "one four");
