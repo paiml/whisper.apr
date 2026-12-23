@@ -113,6 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `grammar_penalty`, `vad_threshold`, `vad_min_speech_ms`, `vad_min_silence_ms`, `vad_pad_ms` and
   `vad_overlap`. `ScoreArgs::input` is now `Option<PathBuf>`, and `ScoreArgs` has the new public
   fields `set`, `reference` and `reference_kind`.
+- With `--gpu`, a card whose warm-up fails now ends the run with that error; it was shown only with
+  `-v` and the run went on (#228).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
@@ -131,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the word rules; a value that is not measured is `null` (#182).
 - `score --reference` and `score --set` print the longest run of lost words; the TOTAL line names the
   file that holds it (#182).
+- With `-v`, a build with the GPU feature says why `transcribe` runs on the CPU (#228).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
