@@ -1,5 +1,5 @@
 metadata:
-  version: "1.0.0"
+  version: "2.0.0"
   author: "Sovereign AI Stack"
   description: "Long-audio window advance contract: the window loop follows what the decode covered, so no voiced span is absent from the emitted timeline"
   crate: "whisper-apr"
@@ -7,16 +7,17 @@ metadata:
     - "whisper.apr issue #84 (multi-second spans of speech silently dropped: 17.00->25.00 on a 52.58s recording, 36.00->50.00 plus a 4.96s tail on a 193.40s recording)"
     - "whisper.apr issue #82/#83 (window WIDTH; this contract is about window ADVANCE and is a different failure)"
     - "src/core_generated.rs WhisperApr::window_advance — single source of truth for the advance"
+    - "whisper.apr issues #82 and #105: the 5 s overlap (rule 002 up to 1.x) protected a word cut by the window edge while the step was constant. Since #105 a cue that reaches the edge is dropped and decoded again (rule 007), so the overlap only repeated kept words"
     - "OpenAI whisper transcribe(): seek advances to the last emitted timestamp, never by a constant stride"
 
 equations:
   window_advance:
-    formula: "advance(w, c) = if c = 0 then min(step, w) else max(min(c, step), min(floor, w))"
+    formula: "advance(w, c) = if c = 0 then min(step, w) else max(c, min(floor, w))"
     domain: "w = window samples > 0, c = covered samples in [0, w], step = CHUNK_SAMPLES - OVERLAP_SAMPLES, floor = MIN_ADVANCE_SAMPLES"
     invariants:
       - "c > 0 and c >= floor implies advance(w, c) <= c — the loop never starts a window past the point the previous decode reached"
       - "advance(w, c) >= 1 — the loop always makes progress and terminates"
-      - "c >= step implies advance(w, c) = step — a window that decoded past the step keeps the declared overlap"
+      - "c >= floor implies advance(w, c) = c — the next window starts where the last kept cue ends, so no kept cue is decoded again"
       - "c = 0 implies advance(w, c) = min(step, w) — a window the decode examined and rejected is strided past, not re-examined forever"
   decoded_coverage:
     formula: "covered(S, w) = min(w, round(max{ seg.end : seg in S } * SAMPLE_RATE))"
@@ -54,8 +55,8 @@ proof_obligations:
     formal: "forall w > 0, c: window_advance(w, c) > 0"
     applies_to: all
   - type: invariant
-    property: "Declared overlap survives a full decode"
-    formal: "c >= step implies window_advance(w, c) = step"
+    property: "The advance is the decoded span"
+    formal: "c >= MIN_ADVANCE_SAMPLES implies window_advance(w, c) = c"
     applies_to: all
   - type: invariant
     property: "No hole in the emitted timeline"
@@ -85,10 +86,10 @@ falsification_tests:
     prediction: "verified"
     if_fails: "A window that decoded 17s of its 30s advances 25s, so 8s of speech is never handed to the model again (issue #84 regression)"
   - id: FALSIFY-CHUNKGAP-002
-    rule: "Declared overlap survives a full decode; loop terminates"
-    test: "a_full_decode_still_advances_by_the_step"
+    rule: "The advance is the decoded span; loop terminates"
+    test: "the_advance_is_the_decoded_span_and_never_zero"
     prediction: "verified"
-    if_fails: "Either the 5s overlap was silently deleted, or a degenerate decode makes the loop crawl one sample at a time"
+    if_fails: "Either a window that decoded past 25 s is partly decoded again, or a degenerate decode makes the loop crawl one sample at a time"
   - id: FALSIFY-CHUNKGAP-003
     rule: "No hole in the emitted timeline"
     test: "decoded_spans_leave_no_hole_in_the_audio"
@@ -119,6 +120,11 @@ falsification_tests:
     test: "a_failed_window_fails_the_run"
     prediction: "verified"
     if_fails: "The transcript is returned with the failed window missing and no error"
+  - id: FALSIFY-CHUNKGAP-012
+    rule: "The advance is the decoded span"
+    test: "a_kept_cue_is_not_decoded_again"
+    prediction: "verified"
+    if_fails: "A cue that ends at 28.6 s is kept, the next window starts at 25 s, and up to 5 s of words appear twice"
 
 qa_gate:
   id: QA-CHUNK-ADVANCE
@@ -127,12 +133,16 @@ qa_gate:
   max_complexity: 10
   required_tests:
     - window_advance_never_outruns_the_decode
-    - a_full_decode_still_advances_by_the_step
+    - the_advance_is_the_decoded_span_and_never_zero
+    - fully_decoded_windows_follow_each_other_without_overlap
+    - a_kept_cue_is_not_decoded_again
+    - every_window_moves_the_loop_forward
     - decoded_spans_leave_no_hole_in_the_audio
     - text_merge_trims_only_the_overlap_that_is_really_there
     - segments_never_escape_their_window
     - coverage_is_measured_from_the_segments
     - no_sentence_is_lost_at_a_window_edge
+    - a_cue_kept_to_the_window_edge_is_said_once
     - a_silent_short_tail_ends_the_loop
     - a_failed_window_fails_the_run
 
