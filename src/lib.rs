@@ -158,6 +158,9 @@ mod core_generated;
 pub use core_generated::*;
 
 #[cfg(test)]
+mod prompt_tests;
+
+#[cfg(test)]
 mod time_base_tests;
 
 #[cfg(test)]
