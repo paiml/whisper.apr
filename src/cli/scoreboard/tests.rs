@@ -1,3 +1,4 @@
+use super::set::{self, pooled_range, Scored};
 use super::*;
 use crate::cli::commands::{CliResult, CommandResult};
 use crate::cli::parity::levenshtein_distance;
@@ -53,7 +54,7 @@ fn empty_hypothesis_is_one_hundred_percent() {
     assert_eq!(errors(REF, ""), words);
     assert_eq!(
         summary_line(ReferenceKind::Script, errs(0, words, 0), words),
-        format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented)")
+        format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented; longest lost run {words})")
     );
 }
 
@@ -61,7 +62,7 @@ fn empty_hypothesis_is_one_hundred_percent() {
 fn summary_line_states_kind_rate_and_counts() {
     assert_eq!(
         summary_line(ReferenceKind::AgentCorrected, errs(1, 1, 0), 30),
-        "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented)"
+        "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented; longest lost run 1)"
     );
 }
 
@@ -70,6 +71,8 @@ fn errs(substituted: usize, lost: usize, invented: usize) -> WordErrors {
         substituted,
         lost,
         invented,
+        // In the cases that use this helper the lost words are neighbours
+        longest_lost_run: lost,
     }
 }
 
@@ -127,8 +130,49 @@ fn summary_line_with_split_is_printed_to_the_user() {
     let errors = split("one two three", "one four");
     assert_eq!(
         summary_line(ReferenceKind::HumanChecked, errors, 3),
-        "WER 66.7% against human-checked text (2 errors in 3 words: 1 substituted, 1 lost, 0 invented)"
+        "WER 66.7% against human-checked text (2 errors in 3 words: 1 substituted, 1 lost, 0 invented; longest lost run 1)"
     );
+}
+
+#[test]
+fn longest_lost_run_counts_lost_words_that_are_neighbours() {
+    let cases = [
+        ("deleted sentence", REF, SECOND, 9),
+        ("added sentence", FIRST, REF, 0),
+        (
+            "lost words apart",
+            "one two three four five",
+            "one three five",
+            1,
+        ),
+        ("a substitution ends a run", "a b c d e", "a x e", 2),
+        ("tied alignments give the longest run", "a x a y", "a", 3),
+        ("tied alignments, the other way round", "y a x a", "a", 3),
+    ];
+    for (name, reference, scored, run) in cases {
+        let line = summary_line(ReferenceKind::Script, split(reference, scored), 20);
+        assert!(
+            line.ends_with(&format!("; longest lost run {run})")),
+            "{name}: {line}"
+        );
+    }
+}
+
+#[test]
+fn set_total_names_the_first_file_with_the_longest_lost_run() {
+    let dir = set_dir("lost-run");
+    write_file(&dir, "a.txt", "one two three four");
+    write_file(&dir, "a-hyp.txt", "one four");
+    write_file(&dir, "b.txt", "red blue green gold pink");
+    write_file(&dir, "b-hyp.txt", "red pink");
+    let list = "a-hyp.txt\ta.txt\nb-hyp.txt\tb.txt\n./b-hyp.txt\tb.txt\n";
+    let total = run_set_list(&dir, list).expect("run").message;
+    assert!(
+        total.ends_with("; longest lost run 3 in b-hyp.txt)"),
+        "{total}"
+    );
+    let whole = run_set_list(&dir, "a.txt\ta.txt\n").expect("run").message;
+    assert!(whole.ends_with("; longest lost run 0)"), "{whole}");
 }
 
 #[test]
@@ -170,7 +214,7 @@ fn missing_kind_is_refused_by_clap() {
         "--reference",
         "r.txt"
     ])
-    .is_err());
+    .is_err_and(|e| e.to_string().contains("--reference-kind")));
     assert!(parse(&[
         "whisper-apr",
         "score",
@@ -181,7 +225,7 @@ fn missing_kind_is_refused_by_clap() {
         "--reference-kind",
         "nope"
     ])
-    .is_err());
+    .is_err_and(|e| e.to_string().contains("--reference-kind")));
 }
 
 #[test]
@@ -219,7 +263,7 @@ fn missing_file_is_file_not_found() {
 }
 
 #[test]
-fn json_with_reference_is_refused() {
+fn json_with_reference_gives_every_field() {
     let hyp = temp_file("json-hyp.txt", SECOND);
     let reference = temp_file("json-ref.txt", REF);
     let args = parse(&[
@@ -234,7 +278,56 @@ fn json_with_reference_is_refused() {
         "script",
     ])
     .expect("parse");
-    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+    let mut report = json(&run(args).expect("run").message);
+    let rules = report["word_rules"].take();
+    assert!(rules.as_str().is_some_and(|r| r.starts_with("lowercase")));
+    let rate = report["wer_percent"].take().as_f64().expect("rate");
+    assert!((rate - 900.0 / 17.0).abs() < 1e-9, "{rate}");
+    let expected = serde_json::json!({
+        "reference_kind": "script", "word_rules": null, "wer_percent": null,
+        "words": 17, "substituted": 0, "lost": 9, "invented": 0, "longest_lost_run": 9
+    });
+    assert_eq!(report, expected);
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).expect("json")
+}
+
+#[test]
+fn json_of_a_set_has_rows_total_and_range() {
+    let dir = set_dir("json-rows");
+    write_file(&dir, "a.txt", "one two three four");
+    write_file(&dir, "a \"q\".txt", "one four");
+    write_file(&dir, "b.txt", "red blue green gold");
+    let mut args = list_args(&dir, "a \"q\".txt\ta.txt\nb.txt\tb.txt\n");
+    args.json = true;
+    let Command::Score(score) = &args.command else {
+        panic!("not the score command");
+    };
+    let mut out = Vec::new();
+    set::run_set_to(score, &args, &mut out).expect("run");
+    let report = json(&String::from_utf8(out).expect("utf8"));
+    assert_eq!(
+        report["rows"][0],
+        serde_json::json!({
+            "file": "a \"q\".txt", "words": 4, "substituted": 0, "lost": 2,
+            "invented": 0, "wer_percent": 50.0, "longest_lost_run": 2
+        })
+    );
+    assert_eq!(report["rows"][1]["file"], "b.txt");
+    assert_eq!(
+        report["total"],
+        serde_json::json!({
+            "words": 8, "substituted": 0, "lost": 2, "invented": 0, "wer_percent": 25.0,
+            "longest_lost_run": 2, "longest_lost_run_file": "a \"q\".txt"
+        })
+    );
+    // A quarter of the draws take one file twice, so the range ends are the two file rates
+    assert_eq!(
+        report["range_95"],
+        serde_json::json!({ "low_percent": 0.0, "high_percent": 50.0 })
+    );
 }
 
 #[test]
@@ -256,7 +349,7 @@ fn run_entry_with_reference_measures_and_succeeds() {
     assert!(result.success);
     assert_eq!(
         result.message,
-        "WER 52.9% against human-checked text (9 errors in 17 words: 0 substituted, 9 lost, 0 invented)"
+        "WER 52.9% against human-checked text (9 errors in 17 words: 0 substituted, 9 lost, 0 invented; longest lost run 9)"
     );
 }
 
@@ -296,7 +389,7 @@ fn score(hyp: (&str, &str), reference: (&str, &str)) -> Result<String, CliError>
 fn no_errors(words: usize) -> String {
     format!(
         "WER 0.0% against script text (0 errors in {words} words: \
-         0 substituted, 0 lost, 0 invented)"
+         0 substituted, 0 lost, 0 invented; longest lost run 0)"
     )
 }
 
@@ -400,6 +493,49 @@ fn write_file(dir: &Path, name: &str, content: &str) {
 }
 
 fn run_set_list(dir: &Path, list: &str) -> CliResult<CommandResult> {
+    run(list_args(dir, list))
+}
+
+/// Run `score --set` and keep what it printed
+fn run_set_captured(dir: &Path, list: &str) -> (CliResult<CommandResult>, String) {
+    let args = list_args(dir, list);
+    let Command::Score(score) = &args.command else {
+        panic!("not the score command");
+    };
+    let mut out = Vec::new();
+    let result = set::run_set_to(score, &args, &mut out);
+    (result, String::from_utf8(out).expect("utf8"))
+}
+
+/// A writer whose reader is gone
+struct ClosedPipe;
+
+impl std::io::Write for ClosedPipe {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn set_write_error_is_an_error_of_the_command() {
+    let dir = set_dir("closed-pipe");
+    write_file(&dir, "a.txt", "one two three");
+    let args = list_args(&dir, "a.txt\ta.txt\n");
+    let Command::Score(score) = &args.command else {
+        panic!("not the score command");
+    };
+    let result = set::run_set_to(score, &args, &mut ClosedPipe);
+    assert!(
+        matches!(&result, Err(CliError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "{result:?}"
+    );
+}
+
+fn list_args(dir: &Path, list: &str) -> Args {
     write_file(dir, "list.tsv", list);
     let list_path = dir.join("list.tsv");
     let args = parse(&[
@@ -411,7 +547,7 @@ fn run_set_list(dir: &Path, list: &str) -> CliResult<CommandResult> {
         "script",
     ])
     .expect("parse");
-    run(args)
+    args
 }
 
 #[test]
@@ -421,15 +557,287 @@ fn set_total_is_pooled_not_mean_of_rates() {
     write_file(&dir, "long-hyp.txt", "a b c d e f g h i j");
     write_file(&dir, "short.txt", "red blue");
     write_file(&dir, "short-hyp.txt", "green yellow");
-    let result =
-        run_set_list(&dir, "long-hyp.txt\tlong.txt\nshort-hyp.txt\tshort.txt\n").expect("run");
+    let (result, printed) =
+        run_set_captured(&dir, "long-hyp.txt\tlong.txt\nshort-hyp.txt\tshort.txt\n");
+    let result = result.expect("run");
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines.len(), 3, "{printed}");
+    assert!(lines[0].starts_with("long-hyp.txt: WER 0.0% "), "{printed}");
+    assert!(
+        lines[1].starts_with("short-hyp.txt: WER 100.0% "),
+        "{printed}"
+    );
+    assert_eq!(lines[2], result.message);
     // Pooled 2 errors over 12 words is 16.7%; the mean of the file rates (0% and 100%) is 50%
     assert!(
-        result.message.starts_with("TOTAL WER 16.7%, 2 files, "),
+        result.message.starts_with("TOTAL WER 16.7% (95% range "),
         "{}",
         result.message
     );
     assert!(result.message.contains("2 files"), "{}", result.message);
+}
+
+#[test]
+fn set_row_names_are_the_paths_as_written() {
+    let dir = set_dir("names");
+    fs::create_dir_all(dir.join("a")).expect("mkdir");
+    fs::create_dir_all(dir.join("b")).expect("mkdir");
+    write_file(&dir.join("a"), "hyp.txt", "one two three");
+    write_file(&dir.join("b"), "hyp.txt", "one two");
+    write_file(&dir, "ref.txt", "one two three");
+    write_file(
+        &dir,
+        "list.tsv",
+        "a/hyp.txt\tref.txt\n./b/hyp.txt\tref.txt\n",
+    );
+    let rows = set::score_list(&dir.join("list.tsv")).expect("rows");
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["a/hyp.txt", "./b/hyp.txt"]);
+}
+
+#[test]
+fn set_same_list_prints_the_same_range_twice() {
+    let rows = [row(0, 10), row(5, 10), row(1, 20)];
+    assert_eq!(pooled_range(&rows), pooled_range(&rows));
+    let dir = set_dir("twice");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "b.txt", "four five");
+    let list = "a.txt\ta.txt\nb.txt\tb.txt\n";
+    let first = run_set_list(&dir, list).expect("run").message;
+    let second = run_set_list(&dir, list).expect("run").message;
+    assert_eq!(first, second);
+}
+
+#[test]
+fn set_range_holds_the_pooled_value_for_a_mixed_set() {
+    let rows = [row(0, 10), row(5, 10), row(1, 20)];
+    let pooled = 6.0 / 40.0 * 100.0;
+    let (low, high) = pooled_range(&rows).expect("range");
+    assert!(low <= pooled && pooled <= high, "{low} {high}");
+    assert!(low < high, "{low} {high}");
+}
+
+#[test]
+fn set_identical_files_give_a_range_equal_to_their_rate() {
+    let rows = [row(2, 10), row(2, 10), row(2, 10)];
+    assert_eq!(pooled_range(&rows), Some((20.0, 20.0)));
+}
+
+#[test]
+fn set_one_file_is_not_measured() {
+    assert_eq!(pooled_range(&[row(2, 10)]), None);
+    let dir = set_dir("one");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "a-hyp.txt", "one two three");
+    let result = run_set_list(&dir, "a-hyp.txt\ta.txt\n").expect("run");
+    assert!(
+        result.message.contains("95% range not measured (1 file)"),
+        "{}",
+        result.message
+    );
+}
+
+fn row(errors: usize, words: usize) -> Scored {
+    Scored {
+        name: String::new(),
+        errors: WordErrors {
+            substituted: errors,
+            lost: 0,
+            invented: 0,
+            longest_lost_run: 0,
+        },
+        words,
+    }
+}
+
+#[test]
+fn set_comments_and_blank_lines_are_ignored() {
+    let dir = set_dir("comments");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "b.txt", "four five");
+    let list = "# header\n\na.txt\ta.txt\n   \n# note\nb.txt\tb.txt\n";
+    let result = run_set_list(&dir, list).expect("run");
+    assert!(result.message.contains("2 files"), "{}", result.message);
+}
+
+#[test]
+fn set_list_with_byte_order_mark_gives_the_same_rows() {
+    let dir = set_dir("bom");
+    write_file(&dir, "a.txt", "one two three");
+    for list in ["a.txt\ta.txt\n", "# header\na.txt\ta.txt\n"] {
+        let plain = run_set_list(&dir, list).expect("run").message;
+        let marked = run_set_list(&dir, &format!("\u{feff}{list}")).expect("marked");
+        assert_eq!(marked.message, plain);
+    }
+}
+
+#[test]
+fn set_missing_or_unreadable_file_names_the_row() {
+    let dir = set_dir("row");
+    write_file(&dir, "a.txt", "one two three");
+    // Not UTF-8, so it exists and cannot be read as text
+    fs::write(dir.join("binary.txt"), [0xff, 0x00]).expect("write");
+    for file in ["gone.txt", "binary.txt"] {
+        for row in [format!("{file}\ta.txt"), format!("a.txt\t{file}")] {
+            let list = format!("# header\n{row}\n");
+            let error = run_set_list(&dir, &list).expect_err("error").to_string();
+            assert!(error.contains(file), "{error}");
+            assert!(error.contains("list.tsv line 2"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn set_bad_content_names_the_row() {
+    let dir = set_dir("content");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "blank.txt", "...");
+    write_file(&dir, "broken.srt", "zebra\n");
+    for (row, file) in [
+        ("a.txt\tblank.txt", "blank.txt"),
+        ("broken.srt\ta.txt", "broken.srt"),
+    ] {
+        let list = format!("# header\n{row}\n");
+        let error = run_set_list(&dir, &list).expect_err("error").to_string();
+        assert!(error.contains(file), "{error}");
+        assert!(error.contains("list.tsv line 2"), "{error}");
+    }
+}
+
+#[test]
+fn set_unreadable_list_is_named() {
+    let list = set_dir("binary-list").join("list.tsv");
+    // Not UTF-8, so it exists and cannot be read as text
+    fs::write(&list, [0xff, 0x00]).expect("write");
+    let error = set::score_list(&list).err().expect("error").to_string();
+    assert!(error.contains("list.tsv"), "{error}");
+}
+
+#[test]
+fn set_bad_line_names_its_line_number() {
+    let dir = set_dir("columns");
+    write_file(&dir, "a.txt", "one two three");
+    // The bad row is line 3: the comment and the good row before it are counted
+    for bad in ["a.txt\tb.txt\textra", "a.txt"] {
+        let list = format!("# header\na.txt\ta.txt\n{bad}\n");
+        let (result, printed) = run_set_captured(&dir, &list);
+        assert_eq!(printed, "", "the good row before the bad one was printed");
+        let err = result.expect_err("error");
+        assert!(
+            matches!(&err, CliError::InvalidArgument(m) if m.contains("list.tsv line 3:")),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn set_empty_list_is_an_error() {
+    let dir = set_dir("empty");
+    let err = run_set_list(&dir, "# nothing here\n\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::InvalidArgument(m) if m.contains("has no files")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_missing_file_names_the_file() {
+    let dir = set_dir("missing");
+    write_file(&dir, "a.txt", "one two three");
+    let err = run_set_list(&dir, "gone-hyp.txt\ta.txt\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::FileNotFound(p) if p.contains("gone-hyp.txt")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_empty_reference_names_the_file() {
+    let dir = set_dir("empty-ref");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "blank.txt", "  ...  \n");
+    let err = run_set_list(&dir, "a.txt\tblank.txt\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::InvalidArgument(m) if m.contains("blank.txt")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_empty_scored_file_is_all_lost() {
+    let dir = set_dir("empty-scored");
+    write_file(&dir, "ref.txt", "one two three");
+    write_file(&dir, "silent.txt", "");
+    let result = run_set_list(&dir, "silent.txt\tref.txt\n").expect("run");
+    assert!(
+        result.message.ends_with(
+            "(3 errors in 3 words: 0 substituted, 3 lost, 0 invented; \
+             longest lost run 3 in silent.txt)"
+        ),
+        "{}",
+        result.message
+    );
+}
+
+#[test]
+fn set_flag_conflicts_are_refused_by_clap() {
+    let refused: [&[&str]; 7] = [
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "-f",
+            "a.srt",
+            "--reference-kind",
+            "script",
+        ],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "--reference",
+            "r.txt",
+            "--reference-kind",
+            "script",
+        ],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "--min-score",
+            "70",
+            "--reference-kind",
+            "script",
+        ],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "--duration",
+            "3",
+            "--reference-kind",
+            "script",
+        ],
+        &["whisper-apr", "score", "--set", "l.tsv"],
+        &["whisper-apr", "score"],
+        &[
+            "whisper-apr",
+            "score",
+            "--reference",
+            "r.txt",
+            "--set",
+            "l.tsv",
+            "--reference-kind",
+            "script",
+        ],
+    ];
+    for argv in refused {
+        assert!(parse(argv).is_err(), "{argv:?}");
+    }
 }
 
 #[test]
@@ -446,4 +854,41 @@ fn reference_kind_needs_reference_or_set() {
     let args = parse(&argv).expect("clap accepts the flag; run refuses it");
     let error = crate::cli::run(args).expect_err("refused").to_string();
     assert!(error.starts_with("Invalid argument: --reference-kind"));
+}
+
+#[test]
+fn json_of_one_file_set_has_null_for_what_is_not_measured() {
+    let dir = set_dir("json");
+    write_file(&dir, "a.txt", "one two three");
+    let list_path = dir.join("list.tsv");
+    write_file(&dir, "list.tsv", "a.txt\ta.txt\n");
+    let args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_path.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    let report = json(&run(args).expect("run").message);
+    assert!(report["range_95"].is_null(), "{report}");
+    assert!(
+        report["total"]["longest_lost_run_file"].is_null(),
+        "{report}"
+    );
+    assert_eq!(report["total"]["longest_lost_run"], 0);
+}
+
+#[test]
+fn set_unreadable_srt_cue_refuses_the_whole_set() {
+    let dir = set_dir("unreadable-srt");
+    write_file(&dir, "a.txt", "one two three");
+    let broken = "1\n00:00:00,000 --> 00:00:02,000\nzebra\n\nzebra zebra\n";
+    write_file(&dir, "broken.srt", broken);
+    // The first row is good: a refusal must still give no result and no total
+    let (result, printed) = run_set_captured(&dir, "a.txt\ta.txt\nbroken.srt\ta.txt\n");
+    assert_eq!(printed, "", "the good row before the error was printed");
+    assert_refused(result.map(|r| r.message), "broken.srt", 2);
 }

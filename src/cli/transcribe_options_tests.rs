@@ -97,12 +97,47 @@ fn an_offset_past_the_end_is_refused() {
 fn every_unread_option_is_refused_by_name() {
     let missing = "/nonexistent/options.wav";
     let cases: &[&[&str]] = &[
+        &["--detect-language"],
+        &["--offset-n", "1"],
+        &["--max-context", "16"],
+        &["--audio-ctx", "512"],
         &["--best-of", "2"],
         &["--temperature", "0.2"],
         &["--temperature-inc", "0.2"],
+        &["--timestamps"],
+        &["--no-timestamps", "-o", "srt"],
         &["--entropy-thold", "2.4"],
         &["--logprob-thold=-1.0"],
         &["--no-speech-thold", "0.6"],
+        &["--suppress-regex", "x"],
+        &["--grammar", "x"],
+        &["--grammar-rule", "x"],
+        &["--grammar-penalty", "100"],
+        &["--vad"],
+        &["--vad-model", "x"],
+        &["--vad-threshold", "0.5"],
+        &["--vad-min-speech-ms", "250"],
+        &["--vad-min-silence-ms", "100"],
+        &["--vad-max-speech-s", "30"],
+        &["--vad-pad-ms", "30"],
+        &["--vad-overlap", "0.1"],
+        &["--processors", "2"],
+        &["--no-gpu", "--gpu"],
+        &["--flash-attn"],
+        &["--print-special"],
+        &["--colors"],
+        &["--confidence"],
+        &["--progress"],
+        &["--print-memory"],
+        &["--hallucination-filter"],
+        &["--speed", "1.5"],
+        &["--cache-dir", "x"],
+        &["--zram-optimized"],
+        &["--lfm2-model", "x"],
+        &["--summary-output", "x"],
+        &["--summary-format", "text"],
+        &["--action-items"],
+        &["--key-points"],
     ];
     let accepted: Vec<_> = cases
         .iter()
@@ -134,9 +169,25 @@ fn options_that_have_their_effect_are_not_refused() {
         &["--temperature", "0.2", "--beam-size", "5"],
         &["--prompt", "x", "--hotwords", "x", "--beam-size", "5"],
         &["--language", "en", "--translate", "--profile"],
+        &["--summarize", "--lfm2-model", "x", "--summary-output", "x"],
+        &["--summarize", "--summary-format", "text"],
     ];
     for case in cases {
         let msg = run_error(missing, case);
         assert!(!msg.contains("not supported"), "{case:?} refused: {msg}");
     }
+}
+
+#[test]
+fn no_prints_asks_for_quiet_messages() {
+    let flags = |extra: &[&str], no_prints: bool| {
+        let argv = [&["whisper-apr"][..], extra, &["transcribe", "-f", WAV]].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let messages = message_flags(&given, no_prints);
+        (messages.quiet, messages.verbose)
+    };
+    assert_eq!(flags(&[], true), (true, false));
+    assert_eq!(flags(&["--verbose"], true), (true, false));
+    assert_eq!(flags(&["--verbose"], false), (false, true));
+    assert_eq!(flags(&["--quiet"], false), (true, false));
 }
