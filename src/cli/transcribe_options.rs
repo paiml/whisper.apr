@@ -2,35 +2,96 @@
 //! options that nothing reads.
 //!
 //! An option that is accepted and ignored gives the user a normal exit and a wrong idea of
-//! what was run. The options listed here are refused before any model is loaded; other
-//! groups follow.
+//! what was run. Every option therefore either has its effect or is refused before any
+//! model is loaded.
 
-use super::args::TranscribeArgs;
+use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
 use super::commands::{CliError, CliResult};
 use crate::TranscriptionResult;
 
 /// Samples in one millisecond of 16 kHz audio.
 const SAMPLES_PER_MS: usize = 16;
 
+/// The global flags that the messages of `transcribe` follow: `--no-prints` hides what
+/// `--quiet` hides. It does not hide errors or the transcript.
+pub(crate) fn message_flags(global: &Args, no_prints: bool) -> Args {
+    Args {
+        quiet: global.quiet || no_prints,
+        verbose: global.verbose && !no_prints,
+        ..global.clone()
+    }
+}
+
 /// Options set on the command line that have no effect in this build.
 ///
-/// Not listed, because the requested effect is what already happens: `--no-fallback` and
-/// `--temperature 0`. Greedy decoding never reads the temperature; a beam search does, so
-/// `--temperature` is refused only without one.
+/// Not listed, because the requested effect is what already happens: `--no-gpu` without
+/// `--gpu`, `--no-fallback`, `--no-flash-attn`, and a numeric option set to
+/// the value that means "off" (`--offset-n 0`, `--audio-ctx 0`, `--max-context=-1`,
+/// `--processors 1`, `--speed 1`, `--temperature 0`). Greedy decoding never reads the
+/// temperature; a beam search does, so `--temperature` is refused only without one.
 fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
+    let txt = args.format == OutputFormatArg::Txt;
+    let no_summary = !args.summarize;
     [
+        ("--detect-language", args.detect_language),
+        ("--offset-n", args.offset_n != 0),
+        ("--max-context", args.max_context >= 0),
+        ("--audio-ctx", args.audio_ctx != 0),
         ("--best-of", args.best_of.is_some()),
         (
             "--temperature without --beam-size",
             args.beam_size <= 0 && args.temperature > 0.0,
         ),
         ("--temperature-inc", args.temperature_inc.is_some()),
+        ("--timestamps with txt output", args.timestamps && txt),
+        (
+            "--no-timestamps with timed output",
+            args.no_timestamps && !txt,
+        ),
         ("--entropy-thold", args.entropy_thold.is_some()),
         ("--logprob-thold", args.logprob_thold.is_some()),
         (
             "--no-speech-thold with --beam-size",
             args.beam_size > 0 && args.no_speech_thold.is_some(),
         ),
+        ("--suppress-regex", !args.suppress_regex.is_empty()),
+        ("--grammar", !args.grammar.is_empty()),
+        ("--grammar-rule", !args.grammar_rule.is_empty()),
+        ("--grammar-penalty", args.grammar_penalty.is_some()),
+        ("--vad", args.vad),
+        ("--vad-model", args.vad_model.is_some()),
+        ("--vad-threshold", args.vad_threshold.is_some()),
+        ("--vad-min-speech-ms", args.vad_min_speech_ms.is_some()),
+        ("--vad-min-silence-ms", args.vad_min_silence_ms.is_some()),
+        ("--vad-max-speech-s", args.vad_max_speech_s.is_some()),
+        ("--vad-pad-ms", args.vad_pad_ms.is_some()),
+        ("--vad-overlap", args.vad_overlap.is_some()),
+        ("--processors", args.processors != 1),
+        ("--no-gpu with --gpu", args.no_gpu && args.gpu),
+        ("--flash-attn", args.flash_attn),
+        ("--print-special", args.print_special),
+        ("--colors", args.colors),
+        ("--confidence", args.confidence),
+        ("--progress", args.progress),
+        ("--print-memory", args.print_memory),
+        ("--hallucination-filter", args.hallucination_filter),
+        ("--speed", (args.speed - 1.0).abs() > f32::EPSILON),
+        ("--cache-dir", args.cache_dir.is_some()),
+        ("--zram-optimized", args.zram_optimized),
+        (
+            "--lfm2-model without --summarize",
+            no_summary && args.lfm2_model.is_some(),
+        ),
+        (
+            "--summary-output without --summarize",
+            no_summary && args.summary_output.is_some(),
+        ),
+        (
+            "--summary-format without --summarize",
+            no_summary && args.summary_format != SummarizeFormat::Json,
+        ),
+        ("--action-items", args.action_items),
+        ("--key-points", args.key_points),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
