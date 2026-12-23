@@ -177,3 +177,17 @@ fn options_that_have_their_effect_are_not_refused() {
         assert!(!msg.contains("not supported"), "{case:?} refused: {msg}");
     }
 }
+
+#[test]
+fn no_prints_asks_for_quiet_messages() {
+    let flags = |extra: &[&str], no_prints: bool| {
+        let argv = [&["whisper-apr"][..], extra, &["transcribe", "-f", WAV]].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let messages = message_flags(&given, no_prints);
+        (messages.quiet, messages.verbose)
+    };
+    assert_eq!(flags(&[], true), (true, false));
+    assert_eq!(flags(&["--verbose"], true), (true, false));
+    assert_eq!(flags(&["--verbose"], false), (false, true));
+    assert_eq!(flags(&["--quiet"], false), (true, false));
+}

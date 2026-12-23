@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transcribe` options that nothing reads (for example `--vad`, `--no-speech-thold`, `--best-of`)
   are refused by name before a model is loaded, like the word options in #176. Their clap
   defaults are gone where the default described behaviour that does not exist (#154).
+- `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
+  the transcript is still printed (#154).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts

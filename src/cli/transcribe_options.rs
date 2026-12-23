@@ -5,17 +5,27 @@
 //! what was run. Every option therefore either has its effect or is refused before any
 //! model is loaded.
 
-use super::args::{OutputFormatArg, SummarizeFormat, TranscribeArgs};
+use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
 use super::commands::{CliError, CliResult};
 use crate::TranscriptionResult;
 
 /// Samples in one millisecond of 16 kHz audio.
 const SAMPLES_PER_MS: usize = 16;
 
+/// The global flags that the messages of `transcribe` follow: `--no-prints` hides what
+/// `--quiet` hides. It does not hide errors or the transcript.
+pub(crate) fn message_flags(global: &Args, no_prints: bool) -> Args {
+    Args {
+        quiet: global.quiet || no_prints,
+        verbose: global.verbose && !no_prints,
+        ..global.clone()
+    }
+}
+
 /// Options set on the command line that have no effect in this build.
 ///
 /// Not listed, because the requested effect is what already happens: `--no-gpu` without
-/// `--gpu`, `--no-fallback`, `--no-flash-attn`, `--no-prints`, and a numeric option set to
+/// `--gpu`, `--no-fallback`, `--no-flash-attn`, and a numeric option set to
 /// the value that means "off" (`--offset-n 0`, `--audio-ctx 0`, `--max-context=-1`,
 /// `--processors 1`, `--speed 1`, `--temperature 0`). Greedy decoding never reads the
 /// temperature; a beam search does, so `--temperature` is refused only without one.

@@ -41,7 +41,9 @@ use crate::cli::args::{
 };
 
 use crate::cli::output::{format_output, OutputFormat};
-use crate::cli::transcribe_options::{reject_unread_options, select_range, transcribe_range};
+use crate::cli::transcribe_options::{
+    message_flags, reject_unread_options, select_range, transcribe_range,
+};
 
 /// CLI error type
 #[derive(Debug, thiserror::Error)]
@@ -389,6 +391,7 @@ fn write_transcription_output(
     format: OutputFormat,
     output_path: Option<&std::path::Path>,
     global: &Args,
+    print_transcript: bool,
 ) -> CliResult<()> {
     let output_text = format_output(result, format);
     if let Some(path) = output_path {
@@ -396,7 +399,7 @@ fn write_transcription_output(
         if global.verbose {
             eprintln!("[INFO] Written to: {}", path.display());
         }
-    } else if !global.quiet {
+    } else if print_transcript {
         print!("{output_text}");
         io::stdout().flush()?;
     }
@@ -533,6 +536,7 @@ fn finalize_transcription(
     global: &Args,
     timings: &Timings,
     audio_duration_secs: f64,
+    print_transcript: bool,
 ) -> CliResult<f64> {
     let rtf = (timings.total_ms / 1000.0) / audio_duration_secs;
 
@@ -548,7 +552,8 @@ fn finalize_transcription(
 
     // Format and write output
     let format = convert_format_arg(args.format);
-    write_transcription_output(result, format, args.output.as_deref(), global)?;
+    let path = args.output.as_deref();
+    write_transcription_output(result, format, path, global, print_transcript)?;
 
     // Phase 2: Post-transcription summarization (Section 18.5)
     if args.summarize {
@@ -565,6 +570,9 @@ fn finalize_transcription(
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
     reject_unread_options(&args)?;
+    // Messages follow `message_flags`; the transcript follows the --quiet the user gave.
+    let print_transcript = !global.quiet;
+    let global = &message_flags(global, args.no_prints);
     let start = Instant::now();
     let mut timings = Timings::default();
     let use_gpu = resolve_gpu_backend(args.gpu, global)?;
@@ -602,7 +610,14 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     timings.decode_ms = transcribe_start.elapsed().as_secs_f64() * 1000.0;
     timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let rtf = finalize_transcription(&result, &args, global, &timings, range_secs)?;
+    let rtf = finalize_transcription(
+        &result,
+        &args,
+        global,
+        &timings,
+        range_secs,
+        print_transcript,
+    )?;
 
     Ok(CommandResult::success(result.text)
         .with_timings(timings)
