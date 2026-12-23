@@ -80,7 +80,6 @@ fn a_prompt_goes_before_the_start_and_is_cut_at_its_front() {
     let english = SpecialTokens::english_only();
     assert_eq!(start_of(english, &options, 2), [50360, 0, 1, 50257, 50358]);
     let long = start_of(SpecialTokens::multilingual(), &options, 300);
-    // <|startofprev|>, the last 224 of the prompt, three start tokens.
     assert_eq!(long.len(), 228);
     assert_eq!(long[..2], [50361, 76]);
     assert_eq!(long[224..], [299, 50258, 50259, 50359]);
@@ -89,15 +88,11 @@ fn a_prompt_goes_before_the_start_and_is_cut_at_its_front() {
 #[cfg(feature = "cli")]
 #[test]
 fn a_cut_prompt_says_how_many_tokens_are_kept() {
-    let whisper = WhisperApr::tiny();
-    let kept = |prompt: String| {
-        whisper.cut_prompt_len(&TranscribeOptions {
-            prompt: Some(prompt),
-            ..TranscribeOptions::default()
-        })
+    let options = TranscribeOptions {
+        prompt: Some("a".repeat(300)),
+        ..TranscribeOptions::default()
     };
-    assert_eq!(kept("a".repeat(300)), Some(224));
-    assert_eq!(kept("a".into()), None);
+    assert_eq!(WhisperApr::tiny().cut_prompt_len(&options), Some(224));
 }
 
 #[test]

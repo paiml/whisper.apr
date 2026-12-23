@@ -577,8 +577,7 @@ impl WhisperApr {
         let language = options.language.clone().unwrap_or_else(|| "en".to_string());
 
         // 4. Get initial tokens based on task, with optional prompt conditioning
-        let initial_tokens =
-            self.build_initial_tokens(&language, options.task, options.prompt.as_deref());
+        let initial_tokens = self.start_tokens(&options);
 
         // 5. Decode tokens
         #[cfg(feature = "std")]
@@ -1190,74 +1189,70 @@ impl WhisperApr {
     /// Uses dynamic token lookup based on vocabulary size to support both
     /// English-only models (tiny.en, etc.) and multilingual models.
     fn get_initial_tokens(&self, language: &str, task: Task) -> Vec<u32> {
-        // Moonshine: just BOS token (SentencePiece token 1)
-        if self.config.model_family == format::ModelFamily::Moonshine {
-            return vec![1]; // SentencePiece BOS
-        }
-
-        // Whisper: SOT + language + task tokens
-        use tokenizer::special_tokens::{self, SpecialTokens};
-
-        // Get correct special tokens for this model's vocabulary size
-        let specials = SpecialTokens::for_vocab_size(self.config.n_vocab as usize);
-
-        let mut tokens = vec![specials.sot];
-
-        // Add language token (defaults to English if unknown)
-        // For multilingual models, language tokens start at lang_base
-        // For English-only models, we skip the language token
-        if specials.is_multilingual {
-            let lang_offset = special_tokens::language_offset(language).unwrap_or(0);
-            tokens.push(specials.lang_base + lang_offset);
-        }
-
-        // Add task token
-        match task {
-            Task::Transcribe => tokens.push(specials.transcribe),
-            Task::Translate => tokens.push(specials.translate),
-        }
-
-        // Timestamp mode: do NOT push no_timestamps token
-        // This enables the decoder to produce <|t.tt|> timestamp tokens
-        // which are needed for proper SRT/VTT segment timing
-
-        tokens
+        let options = TranscribeOptions {
+            language: Some(language.to_string()),
+            task,
+            ..TranscribeOptions::default()
+        };
+        self.start_tokens(&options)
     }
 
-    /// Build initial tokens with optional prompt conditioning (WAPR-173).
-    ///
-    /// When a prompt is provided, tokenizes it and prepends via the
-    /// `<|startofprev|>` token to condition the decoder on domain vocabulary.
-    fn build_initial_tokens(&self, language: &str, task: Task, prompt: Option<&str>) -> Vec<u32> {
-        let mut tokens = self.get_initial_tokens(language, task);
+    /// The start tokens this model decodes `options` from.
+    fn start_tokens(&self, options: &TranscribeOptions) -> Vec<u32> {
+        // Moonshine: only the SentencePiece BOS token; it takes no prompt.
+        if self.config.model_family == format::ModelFamily::Moonshine {
+            return vec![1];
+        }
+        let n_vocab = self.config.n_vocab as usize;
+        Self::build_initial_tokens(
+            &tokenizer::special_tokens::SpecialTokens::for_vocab_size(n_vocab),
+            |text| self.tokenizer.encode(text).ok(),
+            options,
+            self.config.n_text_ctx as usize,
+        )
+    }
 
-        let prompt_text = match prompt {
-            Some(p) if !p.is_empty() => p,
-            _ => return tokens,
-        };
+    /// Most prompt tokens that are used in a context of `n_text_ctx`.
+    fn prompt_limit(n_text_ctx: usize) -> usize {
+        (n_text_ctx / 2).min(224)
+    }
 
-        let prompt_tokens = match self.tokenizer.encode(prompt_text) {
-            Ok(t) if !t.is_empty() => t,
-            _ => return tokens,
-        };
+    /// The tokens kept of a prompt that is too long, `None` if all of it is used.
+    #[cfg(feature = "cli")]
+    pub(crate) fn cut_prompt_len(&self, options: &TranscribeOptions) -> Option<usize> {
+        let limit = Self::prompt_limit(self.config.n_text_ctx as usize);
+        let prompt = options.prompt.as_deref()?;
+        let len = self.tokenizer.encode(prompt).ok()?.len();
+        (len > limit && self.config.model_family != format::ModelFamily::Moonshine).then_some(limit)
+    }
 
-        // Limit prompt to avoid filling the context window
-        let max_prompt = (self.config.n_text_ctx as usize / 2).min(224);
-        let truncated = if prompt_tokens.len() > max_prompt {
-            &prompt_tokens[prompt_tokens.len() - max_prompt..]
-        } else {
-            &prompt_tokens
-        };
-
-        // Whisper convention: <|startofprev|> + prompt_tokens + <|startoftranscript|> + ...
-        let mut prefix = Vec::with_capacity(1 + truncated.len() + tokens.len());
-        prefix.push(
-            tokenizer::special_tokens::SpecialTokens::for_vocab_size(self.config.n_vocab as usize)
-                .prev,
-        );
-        prefix.extend_from_slice(truncated);
-        prefix.append(&mut tokens);
-        prefix
+    /// Start tokens for CPU and CUDA: the end of the prompt, if any (WAPR-173),
+    /// then SOT, language and task. No `<|notimestamps|>`: segments need the times.
+    pub(crate) fn build_initial_tokens(
+        specials: &tokenizer::special_tokens::SpecialTokens,
+        encode: impl Fn(&str) -> Option<Vec<u32>>,
+        options: &TranscribeOptions,
+        n_text_ctx: usize,
+    ) -> Vec<u32> {
+        let prompt = options.prompt.as_deref().filter(|p| !p.is_empty());
+        let prompt = prompt.and_then(encode).unwrap_or_default();
+        let kept = &prompt[prompt.len().saturating_sub(Self::prompt_limit(n_text_ctx))..];
+        let mut tokens = Vec::with_capacity(kept.len() + 4);
+        if !kept.is_empty() {
+            tokens.push(specials.prev);
+            tokens.extend_from_slice(kept);
+        }
+        tokens.push(specials.sot);
+        if specials.is_multilingual {
+            let language = options.language.as_deref().unwrap_or("en");
+            let offset = tokenizer::special_tokens::language_offset(language).unwrap_or(0);
+            tokens.push(specials.lang_base + offset);
+        }
+        tokens.push(match options.task {
+            Task::Transcribe => specials.transcribe,
+            Task::Translate => specials.translate,
+        });
+        tokens
     }
 
     /// Detect language from audio

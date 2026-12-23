@@ -591,6 +591,9 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     // Transcribe
     let transcribe_start = Instant::now();
     let options = build_transcribe_options(&args, global.verbose);
+    if let Some(kept) = whisper.cut_prompt_len(&options).filter(|_| !global.quiet) {
+        eprintln!("[WARN] --prompt is too long: only its last {kept} tokens are used");
+    }
 
     let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
         #[cfg(feature = "realizar-gpu")]

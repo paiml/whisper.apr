@@ -46,7 +46,7 @@ use crate::audio::{MelConfig, MelFilterbank};
 use crate::error::{WhisperError, WhisperResult};
 use crate::model::{Decoder, DecoderKVCache, Encoder, ModelConfig};
 use crate::tokenizer::BpeTokenizer;
-use crate::{Task, TranscribeOptions, TranscriptionResult};
+use crate::{TranscribeOptions, TranscriptionResult};
 use realizar::cuda::CudaExecutor;
 use realizar::inference_trace::{InferenceTracer, ModelInfo, TraceConfig, TraceStep};
 
@@ -3242,7 +3242,12 @@ impl WhisperCuda {
         #[allow(clippy::items_after_statements)]
         use crate::tokenizer::special_tokens::SpecialTokens;
         let specials = SpecialTokens::for_vocab_size(self.config.n_vocab as usize);
-        let initial_tokens = Self::build_initial_tokens(&specials, options);
+        let initial_tokens = crate::WhisperApr::build_initial_tokens(
+            &specials,
+            |text| self.tokenizer.encode(text).ok(),
+            options,
+            self.config.n_text_ctx as usize,
+        );
         let n_vocab = self.config.n_vocab as usize;
 
         // The encoder ran on the GPU; token generation is the same loop the CPU
@@ -3297,28 +3302,6 @@ impl WhisperCuda {
         }
         eprintln!("[WAPR-PERF-014] Using GPU total-offload encoder...");
         self.encode_gpu_total_offload(mel)
-    }
-
-    /// Build the initial token sequence for decoder prefill.
-    fn build_initial_tokens(
-        specials: &crate::tokenizer::special_tokens::SpecialTokens,
-        options: &TranscribeOptions,
-    ) -> Vec<u32> {
-        use crate::tokenizer::special_tokens;
-        let mut tokens = vec![specials.sot];
-        if specials.is_multilingual {
-            let language = options.language.as_deref().unwrap_or("en");
-            let lang_offset = special_tokens::language_offset(language).unwrap_or(0);
-            tokens.push(specials.lang_base + lang_offset);
-        }
-        match options.task {
-            Task::Transcribe => tokens.push(specials.transcribe),
-            Task::Translate => tokens.push(specials.translate),
-        }
-        // Timestamp mode: do NOT push no_timestamps token.
-        // This enables the decoder to produce <|t.tt|> timestamp tokens
-        // which are needed for proper SRT/VTT segment timing.
-        tokens
     }
 
     /// Build segments from decoded tokens (shared with the CPU path).
