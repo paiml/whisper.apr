@@ -467,14 +467,14 @@ fn timed_window(end: f32, text: &str, single: bool) -> DecodedWindow {
     w
 }
 
-/// Run `30 s + tail_cs * 0.01 s`: window 1 covers 30 s, window 2 ends at `mark_secs`.
+/// Run `28.40 s + tail_cs * 0.01 s`: window 1 ends at 28.40 s, window 2 at `mark_secs`.
 fn last_window(tail_cs: usize, mark_secs: f32, single: bool) -> (usize, String) {
-    let recording = &audio(60)[..(3000 + tail_cs) * 160];
+    let recording = &audio(60)[..(2840 + tail_cs) * 160];
     let mut windows = 0;
     let out = WhisperApr::transcribe_windows(recording, &TranscribeOptions::default(), |w, _| {
         windows += 1;
         let (end, text) = match windows {
-            1 => (30.0, "a"),
+            1 => (28.40, "a"),
             2 => (mark_secs, "b"),
             _ => (w.len() as f32 / RATE, "c"),
         };
@@ -491,6 +491,7 @@ fn single_timestamp_ending_under_one_second_on_last_window_stops() {
 
 #[test]
 fn a_rest_of_exactly_one_second_is_still_decoded() {
+    assert_eq!(last_window(1196, 10.96, true), (3, String::from("a b c")));
     assert_eq!(last_window(1236, 11.36, true), (3, String::from("a b c")));
 }
 
@@ -527,8 +528,7 @@ fn an_untimed_window_still_decodes_a_short_rest() {
     let out = WhisperApr::transcribe_windows(recording, &TranscribeOptions::default(), |_, _| {
         windows += 1;
         let mut out = result(vec![]);
-        let text = if windows == 1 { "first" } else { "tail" };
-        out.text = text.to_string();
+        out.text = String::from(if windows == 1 { "first" } else { "tail" });
         Ok(out)
     })
     .expect("the stand-in decoder never fails");
@@ -555,4 +555,16 @@ fn both_pipelines_set_single_timestamp_ending() {
         assert!(!code.contains("single_timestamp_ending: false"), "{name}");
         assert!(!code.contains("single_timestamp_ending: true"), "{name}");
     }
+}
+
+#[test]
+fn non_final_advance_truncates_covered_samples_as_before() {
+    let mut starts = Vec::new();
+    WhisperApr::transcribe_windows(&audio(40), &TranscribeOptions::default(), |w, _| {
+        starts.push(w[0] as usize);
+        let end = if starts.len() == 1 { 16.38 } else { 30.0 };
+        Ok(timed_window(end, "a", false))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(starts, [0, 262_079]);
 }
