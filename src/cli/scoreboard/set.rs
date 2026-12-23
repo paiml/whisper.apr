@@ -7,7 +7,7 @@ use crate::cli::args::{Args, ScoreArgs};
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 
 use super::{
-    count_word_errors, read_words, reference_file_words, summary_line, summary_with_range,
+    count_word_errors, read_words, reference_file_words, report, summary_line, summary_with_range,
     wer_percent, WordErrors,
 };
 
@@ -30,8 +30,8 @@ pub(super) struct Scored {
 /// Entry point of `score --set`.
 ///
 /// # Errors
-/// Returns an error for `--json` (not supported yet), a list without files, a row without
-/// exactly two columns, a missing file, an empty reference or a failed write. No row is skipped.
+/// Returns an error for a list without files, a row without exactly two columns, a missing
+/// file, an empty reference or a failed write. No row is skipped.
 pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
     run_set_to(args, global, &mut std::io::stdout().lock())
 }
@@ -42,11 +42,6 @@ pub(super) fn run_set_to(
     global: &Args,
     out: &mut dyn Write,
 ) -> CliResult<CommandResult> {
-    if global.json {
-        return Err(CliError::InvalidArgument(
-            "--json is not supported with --set yet".into(),
-        ));
-    }
     let list = args
         .set
         .as_deref()
@@ -55,10 +50,14 @@ pub(super) fn run_set_to(
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
     let rows = score_list(list)?;
-    let pooled = rows
-        .iter()
-        .fold(WordErrors::default(), |sum, r| sum + r.errors);
-    let words: usize = rows.iter().map(|r| r.words).sum();
+    if global.json {
+        let report = report::set_report(kind, &rows)?;
+        writeln!(out, "{report}")?;
+        return Ok(CommandResult::success(report));
+    }
+    let (errors, words) = pooled(&rows);
+    let run_in = run_file(&rows, errors.longest_lost_run)
+        .map_or_else(String::new, |name| format!(" in {name}"));
     for row in &rows {
         writeln!(
             out,
@@ -67,23 +66,25 @@ pub(super) fn run_set_to(
             summary_line(kind, row.errors, row.words)
         )?;
     }
-    let line = summary_with_range(
-        "TOTAL WER",
-        &range_text(&rows),
-        kind,
-        pooled,
-        words,
-        &run_file(&rows, pooled.longest_lost_run),
-    );
+    let range = range_text(&rows);
+    let line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
     writeln!(out, "{line}")?;
     Ok(CommandResult::success(line))
 }
 
-/// " in NAME" for the first file with the longest lost run; empty when no word was lost
-fn run_file(rows: &[Scored], run: usize) -> String {
+/// The errors and reference words of all rows together
+pub(super) fn pooled(rows: &[Scored]) -> (WordErrors, usize) {
+    let errors = rows
+        .iter()
+        .fold(WordErrors::default(), |sum, r| sum + r.errors);
+    (errors, rows.iter().map(|r| r.words).sum())
+}
+
+/// The first file with the longest lost run; None when no word was lost
+pub(super) fn run_file(rows: &[Scored], run: usize) -> Option<&str> {
     rows.iter()
         .find(|r| run > 0 && r.errors.longest_lost_run == run)
-        .map_or_else(String::new, |r| format!(" in {}", r.name))
+        .map(|r| r.name.as_str())
 }
 
 /// Scores every row of the list, in order. Any error stops the run before a line is printed.
