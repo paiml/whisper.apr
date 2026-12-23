@@ -162,7 +162,7 @@ fn assert_every_second_once(out: &TranscriptionResult, secs: usize) {
     }
 }
 
-/// FALSIFY-CHUNKGAP-011 — a decode without timestamps (English-only models) has no
+/// FALSIFY-CHUNKGAP-011 — a decode without timestamps (Moonshine models) has no
 /// cue boundary to start again from, so its whole window is taken and the next
 /// window starts where it ended (up to the 0.5 s tail guard). A 25 s advance says s25..s29 twice.
 #[test]
@@ -313,8 +313,17 @@ fn a_failed_window_fails_the_run() {
 /// name it a third time, whatever it calls its variables.
 #[test]
 fn the_cuda_pipeline_uses_the_shared_window_loop() {
+    let source = include_str!("cuda/impl_generated.rs");
+    assert!(
+        source.contains("WhisperApr::transcribe_windows("),
+        "the CUDA pipeline does not call the shared window loop"
+    );
+    assert!(
+        !source.contains("offset += "),
+        "the CUDA pipeline advances an audio offset itself"
+    );
     const ONE_WINDOW: &str = "transcribe_gpu_single_chunk";
-    let code: String = include_str!("cuda/impl_generated.rs")
+    let code: String = source
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
@@ -353,4 +362,37 @@ fn a_tail_under_half_a_second_is_skipped() {
         });
         assert!(r.is_ok() && calls == want, "{secs}s: {calls}");
     }
+}
+
+/// One window of audio: the text stays as the model wrote it when every cue is kept.
+#[test]
+fn a_short_recording_keeps_the_text_of_the_model() {
+    let said = "It costs 3.5 dollars.";
+    let options = TranscribeOptions::default();
+    let out = WhisperApr::transcribe_windows(&audio(15), &options, |_, _| {
+        Ok(TranscriptionResult {
+            text: said.to_string(),
+            ..result(vec![])
+        })
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(out.text, said);
+}
+
+/// More than one window without times: the text of each window goes through the cues.
+#[test]
+fn a_long_untimed_recording_keeps_numbers_and_domains_whole() {
+    let said = "It costs 3.5 dollars. See example.com today.";
+    let options = TranscribeOptions::default();
+    let out = WhisperApr::transcribe_windows(&audio(35), &options, |window, _| {
+        let text = if window[0] == 0.0 { said } else { "" };
+        Ok(TranscriptionResult {
+            text: text.to_string(),
+            ..result(vec![])
+        })
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(out.text, said);
+    let cues: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(cues, ["It costs 3.5 dollars.", "See example.com today."]);
 }
