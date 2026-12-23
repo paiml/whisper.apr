@@ -1,5 +1,6 @@
 //! Scoring many files in one run (`score --set`): one row per file, then a pooled total.
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::cli::args::{Args, ScoreArgs};
@@ -30,8 +31,17 @@ pub(super) struct Scored {
 ///
 /// # Errors
 /// Returns an error for `--json` (not supported yet), a list without files, a row without
-/// exactly two columns, a missing file or an empty reference. No row is skipped.
+/// exactly two columns, a missing file, an empty reference or a failed write. No row is skipped.
 pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
+    run_set_to(args, global, &mut std::io::stdout().lock())
+}
+
+/// `run_set` with the writer that gets the printed lines.
+pub(super) fn run_set_to(
+    args: &ScoreArgs,
+    global: &Args,
+    out: &mut dyn Write,
+) -> CliResult<CommandResult> {
     if global.json {
         return Err(CliError::InvalidArgument(
             "--json is not supported with --set yet".into(),
@@ -50,14 +60,15 @@ pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         .fold(WordErrors::default(), |sum, r| sum + r.errors);
     let words: usize = rows.iter().map(|r| r.words).sum();
     for row in &rows {
-        println!(
+        writeln!(
+            out,
             "{}: {}",
             row.name,
             summary_line(kind, row.errors, row.words)
-        );
+        )?;
     }
     let line = summary_with_range("TOTAL WER", &range_text(&rows), kind, pooled, words);
-    println!("{line}");
+    writeln!(out, "{line}")?;
     Ok(CommandResult::success(line))
 }
 

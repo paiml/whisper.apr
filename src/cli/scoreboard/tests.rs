@@ -401,6 +401,49 @@ fn write_file(dir: &Path, name: &str, content: &str) {
 }
 
 fn run_set_list(dir: &Path, list: &str) -> CliResult<CommandResult> {
+    run(list_args(dir, list))
+}
+
+/// Run `score --set` and keep what it printed
+fn run_set_captured(dir: &Path, list: &str) -> (CliResult<CommandResult>, String) {
+    let args = list_args(dir, list);
+    let Command::Score(score) = &args.command else {
+        panic!("not the score command");
+    };
+    let mut out = Vec::new();
+    let result = set::run_set_to(score, &args, &mut out);
+    (result, String::from_utf8(out).expect("utf8"))
+}
+
+/// A writer whose reader is gone
+struct ClosedPipe;
+
+impl std::io::Write for ClosedPipe {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn set_write_error_is_an_error_of_the_command() {
+    let dir = set_dir("closed-pipe");
+    write_file(&dir, "a.txt", "one two three");
+    let args = list_args(&dir, "a.txt\ta.txt\n");
+    let Command::Score(score) = &args.command else {
+        panic!("not the score command");
+    };
+    let result = set::run_set_to(score, &args, &mut ClosedPipe);
+    assert!(
+        matches!(&result, Err(CliError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
+        "{result:?}"
+    );
+}
+
+fn list_args(dir: &Path, list: &str) -> Args {
     write_file(dir, "list.tsv", list);
     let list_path = dir.join("list.tsv");
     let args = parse(&[
@@ -412,7 +455,7 @@ fn run_set_list(dir: &Path, list: &str) -> CliResult<CommandResult> {
         "script",
     ])
     .expect("parse");
-    run(args)
+    args
 }
 
 #[test]
@@ -422,8 +465,17 @@ fn set_total_is_pooled_not_mean_of_rates() {
     write_file(&dir, "long-hyp.txt", "a b c d e f g h i j");
     write_file(&dir, "short.txt", "red blue");
     write_file(&dir, "short-hyp.txt", "green yellow");
-    let result =
-        run_set_list(&dir, "long-hyp.txt\tlong.txt\nshort-hyp.txt\tshort.txt\n").expect("run");
+    let (result, printed) =
+        run_set_captured(&dir, "long-hyp.txt\tlong.txt\nshort-hyp.txt\tshort.txt\n");
+    let result = result.expect("run");
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines.len(), 3, "{printed}");
+    assert!(lines[0].starts_with("long-hyp.txt: WER 0.0% "), "{printed}");
+    assert!(
+        lines[1].starts_with("short-hyp.txt: WER 100.0% "),
+        "{printed}"
+    );
+    assert_eq!(lines[2], result.message);
     // Pooled 2 errors over 12 words is 16.7%; the mean of the file rates (0% and 100%) is 50%
     assert!(
         result.message.starts_with("TOTAL WER 16.7% (95% range "),
@@ -575,7 +627,9 @@ fn set_bad_line_names_its_line_number() {
     // The bad row is line 3: the comment and the good row before it are counted
     for bad in ["a.txt\tb.txt\textra", "a.txt"] {
         let list = format!("# header\na.txt\ta.txt\n{bad}\n");
-        let err = run_set_list(&dir, &list).expect_err("error");
+        let (result, printed) = run_set_captured(&dir, &list);
+        assert_eq!(printed, "", "the good row before the bad one was printed");
+        let err = result.expect_err("error");
         assert!(
             matches!(&err, CliError::InvalidArgument(m) if m.contains("list.tsv line 3:")),
             "{err:?}"
@@ -734,6 +788,7 @@ fn set_unreadable_srt_cue_refuses_the_whole_set() {
     let broken = "1\n00:00:00,000 --> 00:00:02,000\nzebra\n\nzebra zebra\n";
     write_file(&dir, "broken.srt", broken);
     // The first row is good: a refusal must still give no result and no total
-    let result = run_set_list(&dir, "a.txt\ta.txt\nbroken.srt\ta.txt\n").map(|r| r.message);
-    assert_refused(result, "broken.srt", 2);
+    let (result, printed) = run_set_captured(&dir, "a.txt\ta.txt\nbroken.srt\ta.txt\n");
+    assert_eq!(printed, "", "the good row before the error was printed");
+    assert_refused(result.map(|r| r.message), "broken.srt", 2);
 }
