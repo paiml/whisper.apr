@@ -2426,7 +2426,7 @@ mod tests {
             "--audio",
             "test.wav",
             "--expect",
-            "birds",
+            "expected-word",
         ]);
         assert!(args.is_ok(), "Should parse selftest with all args");
         let args = args.expect("test parse should succeed");
@@ -2434,7 +2434,7 @@ mod tests {
             Command::Selftest(s) => {
                 assert_eq!(s.model, Some(PathBuf::from("tiny.apr")));
                 assert_eq!(s.audio, Some(PathBuf::from("test.wav")));
-                assert_eq!(s.expect, Some("birds".to_string()));
+                assert_eq!(s.expect, Some("expected-word".to_string()));
             }
             _ => panic!("Expected Selftest command"),
         }
