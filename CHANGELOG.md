@@ -41,9 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the default lint config (#55).
 - `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
   the audio to transcribe, and cue times stay times in the input file (#154).
-- `transcribe` decoding and threshold options that nothing reads (for example `--no-speech-thold`, `--best-of`)
+- `transcribe` options that nothing reads (for example `--vad`, `--no-speech-thold`, `--best-of`)
   are refused by name before a model is loaded, like the word options in #176. Their clap
   defaults are gone where the default described behaviour that does not exist (#154).
+- `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
+  the transcript is still printed (#154).
 - The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
 
 ### Added
@@ -54,8 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `whisper-apr score --reference <text|srt> --reference-kind <human-checked|agent-corrected|script|other-engine>`
   reports the total word error rate of `-f` against a reference, with the word rules in the help. The
   line also splits the errors into substituted, lost (in the reference only) and invented (in the scored
-  text only). Without `--reference` the output is unchanged; `--json` with `--reference` is refused for
-  now (#182).
+  text only). Without `--reference` the output is unchanged (#182).
+- `whisper-apr score --set <list.tsv> --reference-kind <kind>` scores many files in one run: one line per
+  file, in list order, then one TOTAL line that pools all errors over all reference words, with a 95%
+  range found by resampling whole files (10,000 draws, fixed seed). Each list row is
+  `<scored path><TAB><reference path>` (#182).
+- `--json` with `score --reference` or `--set` prints the report as JSON, with the reference kind and
+  the word rules; a value that is not measured is `null` (#182).
+- `score --reference` and `score --set` print the longest run of lost words; the TOTAL line names the
+  file that holds it (#182).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
