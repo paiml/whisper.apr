@@ -7,8 +7,17 @@ use crate::cli::commands::{CliError, CliResult, CommandResult};
 
 use super::{
     count_word_errors, read_words, reference_file_words, summary_line, summary_with_range,
-    WordErrors,
+    wer_percent, WordErrors,
 };
+
+/// Resamples drawn for the 95% range
+const DRAWS: usize = 10_000;
+/// Seed of the resampling; fixed, so the same list always prints the same range
+const SEED: u64 = 0x5EED_0182;
+/// Position of the 2.5th percentile among the sorted draws
+const LOW_RANK: usize = DRAWS * 25 / 1000 - 1;
+/// Position of the 97.5th percentile among the sorted draws
+const HIGH_RANK: usize = DRAWS * 975 / 1000 - 1;
 
 /// One scored file of a set
 pub(super) struct Scored {
@@ -47,12 +56,7 @@ pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
             summary_line(kind, row.errors, row.words)
         );
     }
-    let files = if rows.len() == 1 {
-        ", 1 file,".to_owned()
-    } else {
-        format!(", {} files,", rows.len())
-    };
-    let line = summary_with_range("TOTAL WER", &files, kind, pooled, words);
+    let line = summary_with_range("TOTAL WER", &range_text(&rows), kind, pooled, words);
     println!("{line}");
     Ok(CommandResult::success(line))
 }
@@ -107,4 +111,50 @@ fn score_pair(dir: &Path, scored: &str, reference: &str) -> CliResult<Scored> {
         errors: count_word_errors(&reference_words, &hypothesis),
         words: reference_words.len(),
     })
+}
+
+/// The 95% range of the pooled rate: `DRAWS` draws of as many whole files as there are,
+/// with replacement. None with fewer than two files, which have no spread to measure.
+pub(super) fn pooled_range(rows: &[Scored]) -> Option<(f64, f64)> {
+    if rows.len() < 2 {
+        return None;
+    }
+    let mut rng = SplitMix64(SEED);
+    let mut rates: Vec<f64> = (0..DRAWS)
+        .map(|_| {
+            let (errors, words) = (0..rows.len()).fold((0, 0), |(e, w), _| {
+                let row = &rows[rng.index(rows.len())];
+                (e + row.errors.total(), w + row.words)
+            });
+            wer_percent(errors, words)
+        })
+        .collect();
+    rates.sort_by(f64::total_cmp);
+    Some((rates[LOW_RANK], rates[HIGH_RANK]))
+}
+
+/// The range part of the TOTAL line, with a leading space
+fn range_text(rows: &[Scored]) -> String {
+    match pooled_range(rows) {
+        Some((low, high)) => format!(" (95% range {low:.1}% to {high:.1}%, {} files)", rows.len()),
+        None => " (95% range not measured (1 file))".to_owned(),
+    }
+}
+
+/// splitmix64: a small generator for picking files, so no dependency is needed
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// An index below `n` (`n` > 0), by multiply-shift
+    fn index(&mut self, n: usize) -> usize {
+        ((u128::from(self.next_u64()) * n as u128) >> 64) as usize
+    }
 }

@@ -1,4 +1,4 @@
-use super::set::{self};
+use super::set::{self, pooled_range, Scored};
 use super::*;
 use crate::cli::commands::{CliResult, CommandResult};
 use crate::cli::parity::levenshtein_distance;
@@ -426,20 +426,11 @@ fn set_total_is_pooled_not_mean_of_rates() {
         run_set_list(&dir, "long-hyp.txt\tlong.txt\nshort-hyp.txt\tshort.txt\n").expect("run");
     // Pooled 2 errors over 12 words is 16.7%; the mean of the file rates (0% and 100%) is 50%
     assert!(
-        result.message.starts_with("TOTAL WER 16.7%, 2 files, "),
+        result.message.starts_with("TOTAL WER 16.7% (95% range "),
         "{}",
         result.message
     );
     assert!(result.message.contains("2 files"), "{}", result.message);
-}
-
-#[test]
-fn set_one_file_total_is_singular() {
-    let dir = set_dir("one");
-    write_file(&dir, "a.txt", "one two three");
-    write_file(&dir, "a-hyp.txt", "one two three");
-    let result = run_set_list(&dir, "a-hyp.txt\ta.txt\n").expect("run");
-    assert!(result.message.contains(", 1 file, "), "{}", result.message);
 }
 
 #[test]
@@ -458,6 +449,60 @@ fn set_row_names_are_the_paths_as_written() {
     let rows = set::score_list(&dir.join("list.tsv")).expect("rows");
     let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["a/hyp.txt", "./b/hyp.txt"]);
+}
+
+#[test]
+fn set_same_list_prints_the_same_range_twice() {
+    let rows = [row(0, 10), row(5, 10), row(1, 20)];
+    assert_eq!(pooled_range(&rows), pooled_range(&rows));
+    let dir = set_dir("twice");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "b.txt", "four five");
+    let list = "a.txt\ta.txt\nb.txt\tb.txt\n";
+    let first = run_set_list(&dir, list).expect("run").message;
+    let second = run_set_list(&dir, list).expect("run").message;
+    assert_eq!(first, second);
+}
+
+#[test]
+fn set_range_holds_the_pooled_value_for_a_mixed_set() {
+    let rows = [row(0, 10), row(5, 10), row(1, 20)];
+    let pooled = 6.0 / 40.0 * 100.0;
+    let (low, high) = pooled_range(&rows).expect("range");
+    assert!(low <= pooled && pooled <= high, "{low} {high}");
+    assert!(low < high, "{low} {high}");
+}
+
+#[test]
+fn set_identical_files_give_a_range_equal_to_their_rate() {
+    let rows = [row(2, 10), row(2, 10), row(2, 10)];
+    assert_eq!(pooled_range(&rows), Some((20.0, 20.0)));
+}
+
+#[test]
+fn set_one_file_is_not_measured() {
+    assert_eq!(pooled_range(&[row(2, 10)]), None);
+    let dir = set_dir("one");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "a-hyp.txt", "one two three");
+    let result = run_set_list(&dir, "a-hyp.txt\ta.txt\n").expect("run");
+    assert!(
+        result.message.contains("95% range not measured (1 file)"),
+        "{}",
+        result.message
+    );
+}
+
+fn row(errors: usize, words: usize) -> Scored {
+    Scored {
+        name: String::new(),
+        errors: WordErrors {
+            substituted: errors,
+            lost: 0,
+            invented: 0,
+        },
+        words,
+    }
 }
 
 #[test]

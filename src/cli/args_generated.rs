@@ -1219,7 +1219,10 @@ pub struct ScoreArgs {
     /// Blank lines and lines starting with '#' are ignored; a relative path is relative to
     /// the folder of the list. The word rules are those of --reference. Each file gets one
     /// line; then a TOTAL line pools all errors over all reference words (not the mean of the
-    /// file rates).
+    /// file rates). The 95% range is found by drawing as many whole files as the list has,
+    /// with replacement, 10,000 times; the pooled rate of each draw is kept and the 2.5th and
+    /// 97.5th percentiles are printed. The seed is fixed, so the same list always prints the
+    /// same range. Few files make the range rough; one file prints no range.
     #[arg(long, requires = "reference_kind", conflicts_with_all = ["input", "reference", "min_score", "duration"])]
     pub set: Option<PathBuf>,
 
