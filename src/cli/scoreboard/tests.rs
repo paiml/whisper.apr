@@ -771,7 +771,8 @@ fn set_empty_scored_file_is_all_lost() {
     let result = run_set_list(&dir, "silent.txt\tref.txt\n").expect("run");
     assert!(
         result.message.ends_with(
-            "(3 errors in 3 words: 0 substituted, 3 lost, 0 invented; longest lost run 3)"
+            "(3 errors in 3 words: 0 substituted, 3 lost, 0 invented; \
+             longest lost run 3 in silent.txt)"
         ),
         "{}",
         result.message
