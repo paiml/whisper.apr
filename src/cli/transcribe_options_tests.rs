@@ -250,3 +250,53 @@ fn a_moonshine_model_takes_the_defaults_and_english() {
         assert_eq!(message, None, "{case:?}");
     }
 }
+
+/// A Whisper vocabulary without language and task tokens (#198).
+fn english_only() -> ModelConfig {
+    ModelConfig {
+        n_vocab: 51864,
+        ..ModelConfig::tiny()
+    }
+}
+
+#[test]
+fn an_english_only_model_refuses_translation_and_other_languages() {
+    for case in [&["--translate"][..], &["--language", "de"]] {
+        let message = model_refusal(english_only(), case)
+            .unwrap_or_else(|| panic!("accepted and ignored: {case:?}"));
+        for part in [case[0], "not supported", "English-only"] {
+            assert!(message.contains(part), "{case:?}: {message}");
+        }
+    }
+}
+
+#[test]
+fn an_english_only_model_takes_what_it_acts_on() {
+    let cases: &[&[&str]] = &[
+        &[],
+        &["--language", "en"],
+        &["--language", "auto"],
+        &["--prompt", "x"],
+        &["--no-speech-thold", "0.6"],
+    ];
+    for case in cases {
+        assert_eq!(model_refusal(english_only(), case), None, "{case:?}");
+    }
+}
+
+#[test]
+fn translate_names_the_kind_of_model_it_refuses() {
+    for (config, kind) in [
+        (english_only(), "English-only"),
+        (ModelConfig::moonshine_tiny(), "Moonshine"),
+    ] {
+        let model = crate::WhisperApr::from_config(ModelConfig {
+            n_audio_layer: 0,
+            n_text_layer: 0,
+            ..config
+        });
+        let message = require_translation(&model).expect_err("cannot translate");
+        let message = message.to_string();
+        assert!(message.contains(kind), "{message}");
+    }
+}
