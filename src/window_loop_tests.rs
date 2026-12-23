@@ -308,17 +308,35 @@ fn a_failed_window_fails_the_run() {
 
 /// FALSIFY-CHUNKGAP-010 — the CUDA pipeline had its own copy of the loop, so the
 /// fix for issue #84 never reached it. It needs a GPU to run, which CI does not
-/// have, so this reads the source: the pipeline calls the shared loop and does
-/// not step through the audio itself.
+/// have, so this reads the source: the one-window decoder is named twice, at its
+/// definition and in the closure given to the shared loop. A second loop has to
+/// name it a third time, whatever it calls its variables.
 #[test]
 fn the_cuda_pipeline_uses_the_shared_window_loop() {
-    let source = include_str!("cuda/impl_generated.rs");
-    assert!(
-        source.contains("WhisperApr::transcribe_windows("),
-        "the CUDA pipeline does not call the shared window loop"
+    const ONE_WINDOW: &str = "transcribe_gpu_single_chunk";
+    let code: String = include_str!("cuda/impl_generated.rs")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        code.matches(ONE_WINDOW).count(),
+        2,
+        "{ONE_WINDOW}: expected its definition and one call"
     );
+
+    let (_, arguments) = code
+        .split_once("WhisperApr::transcribe_windows(")
+        .expect("the CUDA pipeline does not call the shared window loop");
+    let mut depth = 1;
+    let end = arguments
+        .find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+        })
+        .expect("the call to the shared window loop is not closed");
     assert!(
-        !source.contains("offset += "),
-        "the CUDA pipeline advances an audio offset itself"
+        arguments[..end].contains(ONE_WINDOW),
+        "the one call of {ONE_WINDOW} is not in the shared loop's closure"
     );
 }
