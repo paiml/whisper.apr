@@ -6834,3 +6834,7 @@ mod kv_share_tests;
 #[cfg(test)]
 #[path = "detect_language_tests.rs"]
 mod detect_language_tests;
+
+#[cfg(all(test, feature = "realizar-inference"))]
+#[path = "speculative_end_token_tests.rs"]
+mod speculative_end_token_tests;
