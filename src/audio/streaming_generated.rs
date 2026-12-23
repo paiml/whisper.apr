@@ -33,7 +33,9 @@ use crate::audio::{RingBuffer, SincResampler, SAMPLE_RATE};
 use crate::vad::{VadConfig, VoiceActivityDetector};
 
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
+#[cfg(feature = "std")]
+use std::collections::VecDeque;
 
 /// Default chunk duration in seconds (Whisper processes 30s segments)
 pub const DEFAULT_CHUNK_DURATION: f32 = 30.0;
@@ -368,6 +370,8 @@ pub struct StreamingProcessor {
     chunk_buffer: Vec<f32>,
     /// Overlap buffer (last N samples of previous chunk)
     overlap_buffer: Vec<f32>,
+    /// Pre-trigger ring buffer for audio before VAD fires
+    pre_roll: VecDeque<f32>,
     /// Current processor state
     state: ProcessorState,
     /// Previous state (for detecting transitions)
@@ -423,6 +427,7 @@ impl StreamingProcessor {
             vad,
             chunk_buffer: Vec::with_capacity(chunk_capacity),
             overlap_buffer: Vec::new(),
+            pre_roll: VecDeque::new(),
             state: ProcessorState::WaitingForSpeech,
             prev_state: ProcessorState::WaitingForSpeech,
             speech_frames: 0,
@@ -641,6 +646,7 @@ impl StreamingProcessor {
     pub fn mark_processing_completed(&mut self) {
         if self.state == ProcessorState::Processing {
             self.state = ProcessorState::WaitingForSpeech;
+            self.pre_roll.clear();
             self.events.push(StreamingEvent::ProcessingCompleted);
         }
     }
@@ -657,6 +663,7 @@ impl StreamingProcessor {
         if self.state == ProcessorState::Error {
             self.state = ProcessorState::WaitingForSpeech;
             self.chunk_buffer.clear();
+            self.pre_roll.clear();
             self.last_partial_position = 0;
         }
     }
@@ -728,9 +735,6 @@ impl StreamingProcessor {
 
     /// Update internal state based on VAD result
     fn update_state(&mut self, is_speech: bool, samples: &[f32]) {
-        let prev_speech_frames = self.speech_frames;
-        let prev_silence_frames = self.silence_frames;
-
         if is_speech {
             self.speech_frames += 1;
             self.silence_frames = 0;
@@ -744,19 +748,7 @@ impl StreamingProcessor {
 
         // State machine
         match self.state {
-            ProcessorState::WaitingForSpeech => {
-                if is_speech && self.speech_frames >= self.min_speech_frames() {
-                    self.state = ProcessorState::AccumulatingSpeech;
-                    // Start with overlap from previous chunk
-                    self.chunk_buffer.clear();
-                    self.chunk_buffer.extend(&self.overlap_buffer);
-                    self.chunk_buffer.extend_from_slice(samples);
-                    self.last_partial_position = 0;
-
-                    // Emit speech start event (WAPR-100)
-                    self.emit_event(StreamingEvent::SpeechStart);
-                }
-            }
+            ProcessorState::WaitingForSpeech => self.update_waiting(is_speech, samples),
             ProcessorState::AccumulatingSpeech => {
                 self.chunk_buffer.extend_from_slice(samples);
 
@@ -818,10 +810,23 @@ impl StreamingProcessor {
                 // Waiting for chunk to be consumed / processing to complete / error recovery
             }
         }
+    }
 
-        // Suppress unused variable warnings
-        let _ = prev_speech_frames;
-        let _ = prev_silence_frames;
+    fn update_waiting(&mut self, is_speech: bool, samples: &[f32]) {
+        if !is_speech || (self.config.enable_vad && self.speech_frames < self.min_speech_frames()) {
+            return self.push_pre_roll(samples);
+        }
+        (self.state, self.last_partial_position) = (ProcessorState::AccumulatingSpeech, 0);
+        self.chunk_buffer.clone_from(&self.overlap_buffer);
+        self.chunk_buffer
+            .extend(self.pre_roll.drain(..).chain(samples.iter().copied()));
+        self.emit_event(StreamingEvent::SpeechStart);
+        if self.chunk_buffer.len() >= self.config.chunk_samples() {
+            self.state = ProcessorState::ChunkReady;
+            self.emit_event(StreamingEvent::ChunkReady {
+                duration_secs: self.partial_duration(),
+            });
+        }
     }
 
     /// Get minimum speech frames to trigger accumulation
@@ -836,6 +841,32 @@ impl StreamingProcessor {
                       // 1 second of silence
         let frame_duration_ms = 30;
         1000 / frame_duration_ms
+    }
+
+    fn pre_roll_capacity(&self) -> usize {
+        let ms = u64::from(self.config.min_speech_duration_ms) + 200;
+        (ms * u64::from(self.config.output_sample_rate) / 1000) as usize
+    }
+
+    fn push_pre_roll(&mut self, samples: &[f32]) {
+        let cap = self.pre_roll_capacity();
+        if cap == 0 {
+            return;
+        }
+        if samples.len() >= cap {
+            self.pre_roll.clear();
+            self.pre_roll.extend(&samples[samples.len() - cap..]);
+            return;
+        }
+        let excess = self
+            .pre_roll
+            .len()
+            .saturating_add(samples.len())
+            .saturating_sub(cap);
+        if excess > 0 {
+            self.pre_roll.drain(..excess);
+        }
+        self.pre_roll.extend(samples);
     }
 
     /// Get the accumulated chunk for inference
@@ -862,6 +893,7 @@ impl StreamingProcessor {
 
         // Take the chunk
         let chunk = core::mem::take(&mut self.chunk_buffer);
+        self.pre_roll.clear();
         self.prev_state = self.state;
         self.state = ProcessorState::WaitingForSpeech;
         self.speech_frames = 0;
@@ -911,7 +943,9 @@ impl StreamingProcessor {
             self.input_buffer.clear();
         }
 
+        self.pre_roll.clear();
         self.overlap_buffer.clear();
+        self.vad.reset();
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.last_partial_position = 0;
@@ -937,6 +971,8 @@ impl StreamingProcessor {
         self.input_buffer.clear();
         self.chunk_buffer.clear();
         self.overlap_buffer.clear();
+        self.pre_roll.clear();
+        self.vad.reset();
         self.prev_state = self.state;
         self.state = ProcessorState::WaitingForSpeech;
         self.speech_frames = 0;

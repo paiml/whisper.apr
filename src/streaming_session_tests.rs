@@ -279,3 +279,38 @@ fn no_vad_keeps_first_24000_samples() {
         audio.len()
     );
 }
+
+#[test]
+fn pre_roll_never_emits_silence_or_repeats_after_reset_flush_or_chunk() {
+    let check = |p: &mut StreamingProcessor| {
+        p.push_audio(&[0.0_f32; 5 * FRAME]);
+        p.push_audio(&tone(30 * FRAME, 0.3, 0.3));
+        p.process();
+        assert_eq!(p.state(), ProcessorState::AccumulatingSpeech, "VAD");
+        let c = p.flush().expect("speech");
+        assert!(c.iter().any(|&s| s.abs() > 0.25) && c.iter().all(|&s| s.abs() <= 0.35));
+    };
+    let mut proc = StreamingProcessor::with_sample_rate(RATE as u32);
+    proc.push_audio(&[0.0_f32; 50 * FRAME]);
+    assert!(proc.flush().is_none(), "silence alone must flush None");
+    proc.push_audio(&[0.0_f32; 5 * FRAME]);
+    proc.push_audio(&tone(10 * FRAME, 0.9, 0.9));
+    proc.process();
+    assert_eq!(proc.state(), ProcessorState::WaitingForSpeech);
+    proc.reset();
+    check(&mut proc);
+    proc.push_audio(&[0.0_f32; 5 * FRAME]);
+    proc.push_audio(&tone(10 * FRAME, 0.9, 0.9));
+    assert!(proc.flush().is_none(), "sub-trigger must flush None");
+    check(&mut proc);
+    let mut proc = vad_speech(0.0);
+    proc.push_audio(&tone(30 * FRAME, 0.8, 0.8));
+    proc.push_audio(&[0.0_f32; 50 * FRAME]);
+    proc.process();
+    assert!(proc
+        .get_chunk()
+        .expect("chunk 1")
+        .iter()
+        .any(|&s| s.abs() > 0.7));
+    check(&mut proc);
+}
