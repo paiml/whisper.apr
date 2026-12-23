@@ -281,13 +281,14 @@ impl StreamingTranscriber {
     /// Flush any remaining audio and finalize transcription
     pub fn finalize(&mut self) -> WhisperResult<TranscriptionResult> {
         // Process any remaining audio in buffer
-        if let Some(chunk) = self.processor.flush() {
+        while let Some(chunk) = self.processor.flush() {
             if !chunk.is_empty() {
                 let mel_spec = self
                     .mel
                     .compute(&chunk)
                     .map_err(|e| WhisperError::Audio(e.to_string()))?;
                 let chunk_result = self.transcribe_chunk(&mel_spec)?;
+                self.chunk_index += 1;
                 if !chunk_result.text.is_empty() {
                     if !self.accumulated_text.is_empty() {
                         self.accumulated_text.push(' ');

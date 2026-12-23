@@ -787,7 +787,7 @@ impl StreamingProcessor {
                     self.emit_event(StreamingEvent::SpeechEnd);
 
                     // Partial chunk is ready
-                    if self.chunk_buffer.len() >= self.config.overlap_samples() * 2 {
+                    if !self.chunk_buffer.is_empty() {
                         self.state = ProcessorState::ChunkReady;
                         let duration =
                             self.chunk_buffer.len() as f32 / self.config.output_sample_rate as f32;
@@ -795,9 +795,7 @@ impl StreamingProcessor {
                             duration_secs: duration,
                         });
                     } else {
-                        // Too short, discard and wait for more speech
                         self.state = ProcessorState::WaitingForSpeech;
-                        self.chunk_buffer.clear();
                         self.last_partial_position = 0;
                     }
                 }
@@ -877,28 +875,59 @@ impl StreamingProcessor {
     ///
     /// Useful for end-of-stream processing
     pub fn flush(&mut self) -> Option<Vec<f32>> {
-        if self.chunk_buffer.is_empty() {
-            return None;
-        }
-
         // Process any remaining buffered audio
         self.process();
 
-        // Pad to minimum size (overlap * 2)
-        let min_size = self.config.overlap_samples() * 2;
-        if self.chunk_buffer.len() < min_size {
+        if self.has_chunk() {
+            let chunk = self.get_chunk();
+            if self.input_buffer.is_empty() {
+                self.overlap_buffer.clear();
+            }
+            return chunk;
+        }
+
+        let keep_rest = !self.config.enable_vad
+            || matches!(
+                self.state,
+                ProcessorState::AccumulatingSpeech | ProcessorState::PartialResultReady
+            );
+        let rest_len = self.input_buffer.available_read();
+        if rest_len > 0 && keep_rest {
+            let mut rest = vec![0.0; rest_len];
+            let read = self.input_buffer.read(&mut rest);
+            rest.truncate(read);
+            let resampled = if let Some(ref r) = self.resampler {
+                r.resample(&rest).ok()
+            } else {
+                Some(rest)
+            };
+            if let Some(samples) = resampled.filter(|s| !s.is_empty()) {
+                if self.chunk_buffer.is_empty() {
+                    self.chunk_buffer.extend(&self.overlap_buffer);
+                }
+                self.chunk_buffer.extend_from_slice(&samples);
+            }
+        } else {
+            self.input_buffer.clear();
+        }
+
+        self.overlap_buffer.clear();
+        self.speech_frames = 0;
+        self.silence_frames = 0;
+        self.last_partial_position = 0;
+        if self.chunk_buffer.is_empty() {
             return None;
         }
 
         // Pad to full chunk size
         let target_size = self.config.chunk_samples();
-        self.chunk_buffer.resize(target_size, 0.0);
+        if self.chunk_buffer.len() < target_size {
+            self.chunk_buffer.resize(target_size, 0.0);
+        }
 
         let chunk = core::mem::take(&mut self.chunk_buffer);
         self.prev_state = self.state;
         self.state = ProcessorState::WaitingForSpeech;
-        self.overlap_buffer.clear();
-        self.last_partial_position = 0;
 
         Some(chunk)
     }
@@ -1316,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_state_short_segment_discarded() {
+    fn test_update_state_short_segment_becomes_ready() {
         let config = StreamingConfig {
             input_sample_rate: 16000,
             output_sample_rate: 16000,
@@ -1334,9 +1363,9 @@ mod tests {
         let samples = vec![0.0; 320];
         processor.update_state(false, &samples);
 
-        // Should go back to waiting (too short to be a valid chunk)
-        assert_eq!(processor.state(), ProcessorState::WaitingForSpeech);
-        assert!(processor.chunk_buffer.is_empty());
+        // Short utterances must become ready instead of being discarded
+        assert_eq!(processor.state(), ProcessorState::ChunkReady);
+        assert_eq!(processor.chunk_buffer.len(), 420);
     }
 
     #[test]
@@ -1454,21 +1483,22 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_too_short() {
+    fn test_flush_short_segment() {
         let config = StreamingConfig {
             input_sample_rate: 16000,
             output_sample_rate: 16000,
             chunk_duration: 0.1,
-            chunk_overlap: 0.05, // 800 samples, so need > 1600
+            chunk_overlap: 0.05, // 800 samples
             ..Default::default()
         };
         let mut processor = StreamingProcessor::new(config);
 
-        // Too little data
+        // Short speech under 2x overlap must still be flushed
         processor.chunk_buffer = vec![0.1; 100];
 
-        let flushed = processor.flush();
-        assert!(flushed.is_none());
+        let flushed = processor.flush().expect("short segment should flush");
+        assert_eq!(flushed.len(), 1600);
+        assert_eq!(flushed.iter().filter(|&&s| s == 0.1).count(), 100);
     }
 
     // =========================================================================

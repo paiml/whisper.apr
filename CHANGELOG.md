@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documentation they ran on the CPU. Use `WhisperCuda::transcribe_gpu`. (#202)
 
 ### Fixed
+- `StreamingProcessor` keeps utterances shorter than 2 s after a pause, `flush()` drains the input buffer and sub-frame rests without cutting oversized chunks, and `StreamingTranscriber::finalize` drains all buffered chunks (Refs #223).
 - `StreamingSession::push` and `StreamingSessionWasm::push_audio` now feed audio in buffer-sized slices and transcribe full chunks as final, returning their joined text instead of dropping audio while a chunk waits (Refs #223).
 - `LinearWeights::forward` returns an error for quantized weights; it panicked. (#202)
 - `warmup()` uploads and runs the encoder only. It also put the decoder weights and caches on the
