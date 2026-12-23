@@ -461,7 +461,8 @@ impl WhisperApr {
     /// Internal method for processing audio that fits in a single chunk.
     /// Segments of one decoded window, from its timestamp tokens.
     fn segments_from_decode(&self, tokens: &[u32]) -> Vec<Segment> {
-        Self::segments_from_tokens(tokens, |ts| self.tokenizer.decode(ts).ok())
+        let n_vocab = self.config.n_vocab as usize;
+        Self::segments_from_tokens(tokens, n_vocab, |ts| self.tokenizer.decode(ts).ok())
     }
 
     fn transcribe_single_chunk(
@@ -1297,12 +1298,15 @@ impl WhisperApr {
     /// timestamps: `transcribe_windows` then makes the cues from the text.
     pub(crate) fn segments_from_tokens(
         tokens: &[u32],
+        n_vocab: usize,
         decode: impl Fn(&[u32]) -> Option<String>,
     ) -> Vec<Segment> {
-        if timestamps::has_timestamps(tokens) {
-            timestamps::extract_segments(tokens, decode)
-        } else {
-            Vec::new()
+        // `None`: not a Whisper vocabulary (Moonshine), so no time tokens.
+        match tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab) {
+            Some(specials) if tokens.iter().any(|&t| specials.is_timestamp(t)) => {
+                timestamps::extract_segments(tokens, &specials, decode)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1349,8 +1353,8 @@ impl WhisperApr {
 
         // Create Whisper token suppressor using realizar's LogitProcessor architecture
         // This provides composable, reusable pre-sampling transforms
-        let whisper_timestamps = eot == tokenizer::special_tokens::EOT;
-        let eot_id_ts = tokenizer::special_tokens::EOT;
+        // The model's own ids (#188); `None` for Moonshine, which has no timestamps.
+        let specials = tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab);
         let suppressor = inference::WhisperTokenSuppressor::new()
             .with_timestamp_suppression(false)
             .with_vocab_size(n_vocab);
@@ -1399,9 +1403,9 @@ impl WhisperApr {
             // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
             suppressor.apply(&mut logits);
 
-            // Whisper timestamp grammar (#106); Moonshine has no timestamps.
-            if whisper_timestamps {
-                Self::apply_timestamp_rules(&mut logits, tokens, initial_tokens.len(), eot_id_ts);
+            // Whisper timestamp grammar (#106).
+            if let Some(ref specials) = specials {
+                Self::apply_timestamp_rules(&mut logits, tokens, initial_tokens.len(), specials);
             }
 
             // Apply hotword biasing (WAPR-170) — boost domain vocabulary
@@ -1462,13 +1466,13 @@ impl WhisperApr {
         logits: &mut [f32],
         tokens: &[u32],
         sample_begin: usize,
-        eot: u32,
+        specials: &tokenizer::special_tokens::SpecialTokens,
     ) {
         const MAX_INITIAL_TIMESTAMP_IDX: usize = 50; // 1.00 s at 0.02 s per index
         const SPACE_TOKEN: usize = 220;
 
-        let ts_base = tokenizer::special_tokens::TIMESTAMP_BASE as usize;
-        let eot = eot as usize;
+        let ts_base = specials.timestamp_base as usize;
+        let eot = specials.eot as usize;
         let n = logits.len();
         if ts_base >= n || eot >= ts_base {
             return;
@@ -2771,11 +2775,7 @@ impl WhisperApr {
             let tokens = self.decode(&audio_features, &initial_tokens, &options)?;
 
             // Extract segments
-            let segments = if timestamps::has_timestamps(&tokens) {
-                timestamps::extract_segments(&tokens, |ts| self.tokenizer.decode(ts).ok())
-            } else {
-                Vec::new()
-            };
+            let segments = self.segments_from_decode(&tokens);
 
             // Convert to text
             let text = self.tokenizer.decode(&tokens)?;
@@ -2849,11 +2849,7 @@ impl WhisperApr {
             let initial_tokens = self.get_initial_tokens(&language, options.task);
             let tokens = self.decode(features, &initial_tokens, &options)?;
 
-            let segments = if timestamps::has_timestamps(&tokens) {
-                timestamps::extract_segments(&tokens, |ts| self.tokenizer.decode(ts).ok())
-            } else {
-                Vec::new()
-            };
+            let segments = self.segments_from_decode(&tokens);
 
             let text = self.tokenizer.decode(&tokens)?;
 
@@ -6315,7 +6311,8 @@ mod tests {
         logits[eot as usize] = 9.0;
         logits[(ts + 20) as usize] = 1.0;
         let sot = [tokenizer::special_tokens::SOT, 50259, 50359, 50363];
-        WhisperApr::apply_timestamp_rules(&mut logits, &sot, sot.len(), eot);
+        let v2 = tokenizer::special_tokens::SpecialTokens::multilingual();
+        WhisperApr::apply_timestamp_rules(&mut logits, &sot, sot.len(), &v2);
         let pick = argmax(&logits);
         assert!(
             (ts as usize..=ts as usize + 50).contains(&pick),
@@ -6337,7 +6334,8 @@ mod tests {
         logits[(ts + 150) as usize] = 9.0; // earlier than the last timestamp
         logits[(ts + 201) as usize] = 1.0;
         logits[eot as usize] = 0.5;
-        WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), eot);
+        let v2 = tokenizer::special_tokens::SpecialTokens::multilingual();
+        WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), &v2);
         let pick = argmax(&logits);
         assert!(
             pick == eot as usize || pick == (ts + 201) as usize,

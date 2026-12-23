@@ -3431,7 +3431,7 @@ impl WhisperCuda {
             );
         }
 
-        let segments = Self::build_segments(&tokens, &self.tokenizer);
+        let segments = Self::build_segments(&tokens, n_vocab, &self.tokenizer);
 
         Ok(TranscriptionResult {
             text,
@@ -3476,8 +3476,8 @@ impl WhisperCuda {
     }
 
     /// Build segments from decoded tokens (shared with the CPU path).
-    fn build_segments(tokens: &[u32], tokenizer: &BpeTokenizer) -> Vec<crate::Segment> {
-        crate::WhisperApr::segments_from_tokens(tokens, |ts| tokenizer.decode(ts).ok())
+    fn build_segments(tokens: &[u32], n_vocab: usize, bpe: &BpeTokenizer) -> Vec<crate::Segment> {
+        crate::WhisperApr::segments_from_tokens(tokens, n_vocab, |ts| bpe.decode(ts).ok())
     }
 
     /// Print trace summary to stderr.

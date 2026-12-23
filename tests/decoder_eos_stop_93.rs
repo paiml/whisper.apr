@@ -20,6 +20,7 @@ use whisper_apr::WhisperApr;
 const N_MELS: usize = 80;
 const FRAMES: usize = 3000;
 const N_VOCAB: usize = 51865;
+const V2: special_tokens::SpecialTokens = special_tokens::SpecialTokens::multilingual();
 
 fn argmax(logits: &[f32]) -> usize {
     logits
@@ -96,7 +97,7 @@ fn apply_timestamp_rules_allows_eot_after_closing_timestamp() {
     let mut logits = vec![0.0_f32; N_VOCAB];
     logits[eot as usize] = 12.0;
 
-    WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), eot);
+    WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), &V2);
 
     assert!(
         logits[eot as usize].is_finite(),
@@ -124,7 +125,7 @@ fn apply_timestamp_rules_masks_past_timestamps_before_mass_comparison() {
     logits[ts as usize..(ts + 1450) as usize].fill(10.0);
     logits[eot as usize] = 5.0;
 
-    WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), eot);
+    WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), &V2);
 
     assert_eq!(
         argmax(&logits),
@@ -146,7 +147,7 @@ fn apply_timestamp_rules_picks_timestamp_when_valid_ts_mass_beats_eot() {
     logits[eot as usize] = 1.0;
     logits[(ts + 75) as usize] = 15.0;
 
-    WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), eot);
+    WhisperApr::apply_timestamp_rules(&mut logits, &tokens, sot.len(), &V2);
 
     assert_eq!(
         argmax(&logits),
@@ -176,7 +177,7 @@ fn greedy_decode_stops_at_eot_after_closing_timestamp() {
                 let target = scripted.get(step).copied().unwrap_or(eot);
                 logits[target as usize] = 12.0;
                 suppressor.apply(&mut logits);
-                WhisperApr::apply_timestamp_rules(&mut logits, tokens, sot.len(), eot);
+                WhisperApr::apply_timestamp_rules(&mut logits, tokens, sot.len(), &V2);
                 Ok(logits)
             },
             &sot,

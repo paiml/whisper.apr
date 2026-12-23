@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   last kept cue ends. The advance used to be capped at 25 s, also when a kept cue ended later.
 - No cue ends after the end of the audio, also for recordings shorter than 30 s. The text is the
   words of the kept cues.
+- Time tokens use the model's own `<|0.00|>` (#188). The v2 id gave cue times 0.02 s late on
+  large-v3 and turbo, where it also took `<|notimestamps|>` for a time, and 0.02 s early on
+  English-only models. With `--gpu`, English-only models now get the timestamp rules too.
+  **Breaking:** `timestamps::extract_segments` and `WhisperApr::apply_timestamp_rules` take the
+  model's `SpecialTokens`.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
   through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
   `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but

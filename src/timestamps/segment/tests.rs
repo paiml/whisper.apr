@@ -5,6 +5,11 @@ use super::*;
 use crate::tokenizer::special_tokens;
 use crate::Segment;
 
+/// These tests are written in the v2 (51865) ids.
+fn extract_segments(t: &[u32], d: impl FnMut(&[u32]) -> Option<String>) -> Vec<Segment> {
+    super::extract_segments(t, &special_tokens::SpecialTokens::multilingual(), d)
+}
+
 // =========================================================================
 // Timestamp Token Tests
 // =========================================================================

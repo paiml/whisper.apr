@@ -15,7 +15,7 @@
 //! use whisper_apr::timestamps::{WordTimestampExtractor, extract_segments};
 //!
 //! // Basic segment extraction (existing)
-//! let segments = extract_segments(&tokens, |t| tokenizer.decode(t));
+//! let segments = extract_segments(&tokens, &specials, |t| tokenizer.decode(t));
 //!
 //! // Word-level timestamps (new)
 //! let extractor = WordTimestampExtractor::new(config);

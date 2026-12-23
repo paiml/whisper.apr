@@ -5,7 +5,8 @@
 //! # Whisper Timestamp Format
 //!
 //! Whisper encodes timestamps as special tokens:
-//! - Tokens >= TIMESTAMP_BASE are timestamp tokens
+//! - Tokens from the model's `<|0.00|>` (`SpecialTokens::timestamp_base`) up are
+//!   timestamp tokens
 //! - Each timestamp represents 20ms (50 timestamps per second)
 //! - Maximum timestamp: 30 seconds (1500 tokens)
 //!
@@ -17,7 +18,7 @@
 //! Or with timestamps:
 //! `<|startoftranscript|> <|lang|> <|task|> <|0.00|> text... <|2.50|> <|2.50|> more... <|5.00|> <|endoftext|>`
 
-use crate::tokenizer::special_tokens;
+use crate::tokenizer::special_tokens::{self, SpecialTokens};
 use crate::Segment;
 
 #[cfg(test)]
@@ -116,25 +117,26 @@ impl SegmentExtractor {
 ///
 /// # Arguments
 /// * `tokens` - Token sequence from decoder
+/// * `specials` - Special ids of the model that made `tokens`: `<|0.00|>`
+///   differs between vocabularies
 /// * `tokenizer_decode` - Function to decode tokens to text
 ///
 /// # Returns
 /// Vector of segments with timestamps and text
-pub fn extract_segments<F>(tokens: &[u32], mut tokenizer_decode: F) -> Vec<Segment>
+pub fn extract_segments<F>(
+    tokens: &[u32],
+    specials: &SpecialTokens,
+    mut tokenizer_decode: F,
+) -> Vec<Segment>
 where
     F: FnMut(&[u32]) -> Option<String>,
 {
     let mut extractor = SegmentExtractor::new();
 
     for &token in tokens {
-        if is_control_token(token) {
-            continue;
-        }
-
-        if special_tokens::is_timestamp(token) {
-            let time = special_tokens::timestamp_to_seconds(token).unwrap_or(0.0);
+        if let Some(time) = specials.timestamp_to_seconds(token) {
             extractor.handle_timestamp(time, &mut tokenizer_decode);
-        } else {
+        } else if !specials.is_control_token(token) {
             extractor.current_tokens.push(token);
         }
     }
