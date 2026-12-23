@@ -172,44 +172,7 @@ impl BeamSearchDecoder {
                 break;
             }
 
-            let mut all_candidates: Vec<Hypothesis> = Vec::new();
-
-            // Expand each hypothesis
-            for hyp in &hypotheses {
-                if hyp.is_complete || hyp.tokens.len() >= self.max_tokens {
-                    // Don't expand hypotheses at max length
-                    continue;
-                }
-
-                // Get logits for this hypothesis
-                let logits = logits_fn(&hyp.tokens)?;
-                let log_probs = self.log_softmax(&logits);
-
-                // Get top-K candidates for this hypothesis
-                let top_k = Self::top_k_indices(&log_probs, self.beam_size);
-
-                for (token, log_prob) in top_k {
-                    let mut new_tokens = hyp.tokens.clone();
-                    new_tokens.push(token);
-
-                    let mut new_hyp = Hypothesis::new(new_tokens, hyp.score + log_prob);
-
-                    if token == eot {
-                        new_hyp.is_complete = true;
-                        completed.push(new_hyp);
-                    } else {
-                        all_candidates.push(new_hyp);
-                    }
-                }
-            }
-
-            // Keep top beam_size hypotheses
-            all_candidates.sort_by(|a, b| {
-                b.normalized_score(self.length_penalty)
-                    .partial_cmp(&a.normalized_score(self.length_penalty))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            hypotheses = all_candidates.into_iter().take(self.beam_size).collect();
+            hypotheses = self.advance(&mut logits_fn, &hypotheses, eot, &mut completed)?;
 
             // Early stopping with patience
             if self.should_stop_early(&completed, &hypotheses) {
@@ -230,17 +193,62 @@ impl BeamSearchDecoder {
         }
 
         // Return best hypothesis
-        completed.sort_by(|a, b| {
-            b.normalized_score(self.length_penalty)
-                .partial_cmp(&a.normalized_score(self.length_penalty))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        completed.sort_by(|a, b| self.by_score(a, b));
 
         completed
             .into_iter()
             .next()
             .map(|h| h.tokens)
             .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))
+    }
+
+    /// One step: expand every live hypothesis, move the ones that ended to
+    /// `completed`, and return the best `beam_size` of the others.
+    fn advance<F>(
+        &self,
+        logits_fn: &mut F,
+        live: &[Hypothesis],
+        eot: u32,
+        completed: &mut Vec<Hypothesis>,
+    ) -> WhisperResult<Vec<Hypothesis>>
+    where
+        F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
+    {
+        let mut candidates = Vec::new();
+        for hyp in live {
+            let logits = logits_fn(&hyp.tokens)?;
+            for child in self.expand(hyp, &logits, eot) {
+                if child.is_complete {
+                    completed.push(child);
+                } else {
+                    candidates.push(child);
+                }
+            }
+        }
+        candidates.sort_by(|a, b| self.by_score(a, b));
+        candidates.truncate(self.beam_size);
+        Ok(candidates)
+    }
+
+    /// The `beam_size` likeliest continuations of `hyp`.
+    fn expand(&self, hyp: &Hypothesis, logits: &[f32], eot: u32) -> Vec<Hypothesis> {
+        let log_probs = self.log_softmax(logits);
+        let child = |(token, log_prob): (u32, f32)| {
+            let mut tokens = hyp.tokens.clone();
+            tokens.push(token);
+            let mut child = Hypothesis::new(tokens, hyp.score + log_prob);
+            child.is_complete = token == eot;
+            child
+        };
+        let best = Self::top_k_indices(&log_probs, self.beam_size);
+        best.into_iter().map(child).collect()
+    }
+
+    /// Orders hypotheses best first, by length-normalised score.
+    fn by_score(&self, a: &Hypothesis, b: &Hypothesis) -> std::cmp::Ordering {
+        b.normalized_score(self.length_penalty)
+            .partial_cmp(&a.normalized_score(self.length_penalty))
+            .unwrap_or(std::cmp::Ordering::Equal)
     }
 
     /// Compute log softmax of logits
@@ -358,38 +366,7 @@ impl BeamSearchDecoder {
                 break;
             }
 
-            let mut all_candidates: Vec<Hypothesis> = Vec::new();
-
-            for hyp in &hypotheses {
-                if hyp.is_complete || hyp.tokens.len() >= self.max_tokens {
-                    continue;
-                }
-
-                let logits = logits_fn(&hyp.tokens)?;
-                let log_probs = self.log_softmax(&logits);
-                let top_k = Self::top_k_indices(&log_probs, self.beam_size);
-
-                for (token, log_prob) in top_k {
-                    let mut new_tokens = hyp.tokens.clone();
-                    new_tokens.push(token);
-
-                    let mut new_hyp = Hypothesis::new(new_tokens, hyp.score + log_prob);
-
-                    if token == eot {
-                        new_hyp.is_complete = true;
-                        completed.push(new_hyp);
-                    } else {
-                        all_candidates.push(new_hyp);
-                    }
-                }
-            }
-
-            all_candidates.sort_by(|a, b| {
-                b.normalized_score(self.length_penalty)
-                    .partial_cmp(&a.normalized_score(self.length_penalty))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            hypotheses = all_candidates.into_iter().take(self.beam_size).collect();
+            hypotheses = self.advance(&mut logits_fn, &hypotheses, eot, &mut completed)?;
 
             if hypotheses.is_empty() {
                 break;
@@ -404,11 +381,7 @@ impl BeamSearchDecoder {
         }
 
         // Sort and return top n
-        completed.sort_by(|a, b| {
-            b.normalized_score(self.length_penalty)
-                .partial_cmp(&a.normalized_score(self.length_penalty))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        completed.sort_by(|a, b| self.by_score(a, b));
 
         Ok(completed.into_iter().take(n).map(|h| h.tokens).collect())
     }
