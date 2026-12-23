@@ -3431,7 +3431,7 @@ impl WhisperCuda {
             );
         }
 
-        let segments = Self::build_segments(&tokens, &text, audio.len(), &self.tokenizer);
+        let segments = Self::build_segments(&tokens, &self.tokenizer);
 
         Ok(TranscriptionResult {
             text,
@@ -3476,15 +3476,8 @@ impl WhisperCuda {
     }
 
     /// Build segments from decoded tokens (shared with the CPU path).
-    fn build_segments(
-        tokens: &[u32],
-        text: &str,
-        audio_len: usize,
-        tokenizer: &BpeTokenizer,
-    ) -> Vec<crate::Segment> {
-        crate::WhisperApr::segments_from_tokens(tokens, text, audio_len, |ts| {
-            tokenizer.decode(ts).ok()
-        })
+    fn build_segments(tokens: &[u32], tokenizer: &BpeTokenizer) -> Vec<crate::Segment> {
+        crate::WhisperApr::segments_from_tokens(tokens, |ts| tokenizer.decode(ts).ok())
     }
 
     /// Print trace summary to stderr.

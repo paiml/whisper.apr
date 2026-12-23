@@ -33,6 +33,8 @@ equations:
       - "offset_{i+1} <= offset_i + covered_i — the emitted timeline has no hole"
       - "the last window's decoded span reaches audio_len (up to the 0.5s tail guard)"
       - "a segment cut by a window edge is decoded again by the next window and emitted once"
+      - "when something was kept, offset_{i+1} = offset_i + covered_i (at least the floor), so none of it is emitted twice"
+      - "the text is the words of the kept cues"
       - "no backend steps through the audio itself"
       - "an error in one window is the result of the run — a transcript never has a silent hole"
   segment_placement:
@@ -75,6 +77,10 @@ proof_obligations:
   - type: invariant
     property: "Every sentence is emitted once"
     formal: "forall s in speech: count(s, segments(transcribe_windows(audio, o, d))) = 1, for a decoder d that closes the sentences ending inside its window"
+    applies_to: all
+  - type: invariant
+    property: "Every second of speech is emitted once without cue boundaries"
+    formal: "forall t < len(audio): count(t, text(transcribe_windows(audio, o, d))) = 1, for a decoder d that returns no timestamps or one cue over the whole window"
     applies_to: all
   - type: invariant
     property: "A failed window fails the run"
@@ -131,6 +137,11 @@ falsification_tests:
     test: "the_cuda_pipeline_uses_the_shared_window_loop"
     prediction: "verified"
     if_fails: "A backend has its own copy of the loop again, and a fix to one does not reach the other"
+  - id: FALSIFY-CHUNKGAP-011
+    rule: "Every second of speech is emitted once without cue boundaries"
+    test: "an_untimed_decode_says_every_second_once"
+    prediction: "verified"
+    if_fails: "The next window starts 25 s after a window whose 30 s were all emitted, and 5 s of speech appear twice"
   - id: FALSIFY-CHUNKGAP-012
     rule: "The advance is the decoded span"
     test: "a_kept_cue_is_not_decoded_again"
@@ -153,8 +164,10 @@ qa_gate:
     - segments_never_escape_their_window
     - coverage_is_measured_from_the_segments
     - no_sentence_is_lost_at_a_window_edge
+    - an_untimed_decode_says_every_second_once
     - a_cue_kept_to_the_window_edge_is_said_once
     - a_silent_short_tail_ends_the_loop
+    - a_decode_without_timestamps_has_no_segments
     - a_failed_window_fails_the_run
     - the_cuda_pipeline_uses_the_shared_window_loop
 
