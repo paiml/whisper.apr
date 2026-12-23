@@ -95,13 +95,15 @@ impl LanguageProbs {
         self.top_probability().unwrap_or(0.0)
     }
 
-    /// Check if detection is confident (above threshold)
+    /// Check if detection is confident (above threshold).
+    /// Returns `false` for any threshold above 0 when nothing was measured.
     #[must_use]
     pub fn is_confident(&self, threshold: f32) -> bool {
         self.confidence() >= threshold
     }
 
-    /// Get top N languages with their probabilities
+    /// Get top N languages with their probabilities.
+    /// Empty when nothing was measured.
     #[must_use]
     pub fn top_n(&self, n: usize) -> Vec<(&str, f32)> {
         self.languages

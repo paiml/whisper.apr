@@ -90,10 +90,11 @@ pub enum Task {
 #[derive(Debug, Clone, Default)]
 pub struct TranscribeOptions {
     /// Language code (e.g., "en", "es") or "auto" for detection.
-    /// On a Moonshine model this is not refused; it has no effect and only labels the result.
+    /// On a Moonshine or English-only model this is not refused by the library;
+    /// it is ignored during decoding and only labels the result.
     pub language: Option<String>,
     /// Task type (transcribe or translate).
-    /// On a Moonshine model this is not refused and has no effect.
+    /// On a Moonshine or English-only model this is not refused by the library and is ignored.
     pub task: Task,
     /// Decoding strategy
     pub strategy: DecodingStrategy,

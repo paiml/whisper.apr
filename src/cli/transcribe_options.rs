@@ -120,40 +120,75 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
     )))
 }
 
-/// Options set on the command line that a Moonshine model cannot act on.
-///
-/// Moonshine decodes from a single start token and has no `<|nospeech|>` token. `--language en`
-/// and the default `auto` ask for what the English model already does.
-fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
-    let other_language = !matches!(args.language.as_str(), "auto" | "en");
-    [
-        ("--no-speech-thold", args.no_speech_thold.is_some()),
-        ("--prompt", !args.prompt.is_empty()),
-        ("--translate", args.translate),
-        ("--language", other_language),
-    ]
-    .into_iter()
-    .filter_map(|(name, set)| set.then_some(name))
-    .collect()
+/// Kind of model for checking which options it can act on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelKind {
+    MultilingualWhisper,
+    EnglishOnly,
+    Moonshine,
+    Other,
+}
+
+impl ModelKind {
+    fn of(model: &WhisperApr) -> Self {
+        let cfg = model.config();
+        let specials = SpecialTokens::from_vocab_size(cfg.n_vocab as usize);
+        match (cfg.model_family, specials) {
+            (ModelFamily::Moonshine, _) => Self::Moonshine,
+            (ModelFamily::Whisper, Some(s)) if s.is_multilingual => Self::MultilingualWhisper,
+            (ModelFamily::Whisper, Some(_)) => Self::EnglishOnly,
+            _ => Self::Other,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Moonshine => "a Moonshine model",
+            Self::EnglishOnly => "an English-only Whisper model",
+            Self::MultilingualWhisper | Self::Other => "this model",
+        }
+    }
 }
 
 /// Refuse options that the loaded model cannot act on.
 ///
+/// `--language en` and the default `auto` ask for what an English model already does.
+///
 /// # Errors
 /// `InvalidArgument` naming every such option.
 pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) -> CliResult<()> {
-    if model.config().model_family != ModelFamily::Moonshine {
-        return Ok(());
-    }
-    let refused = moonshine_unread_options(args);
+    let kind = ModelKind::of(model);
+    let other_language = !matches!(args.language.as_str(), "auto" | "en");
+    let moonshine = [
+        ("--no-speech-thold", args.no_speech_thold.is_some()),
+        ("--prompt", !args.prompt.is_empty()),
+        ("--translate", args.translate),
+        ("--language", other_language),
+    ];
+    let english = [
+        ("--translate", args.translate),
+        ("--language", other_language),
+    ];
+    let (reason, table): (&'static str, &[(&'static str, bool)]) = match kind {
+        ModelKind::Moonshine => (
+            "it decodes from a single start token and has no Whisper special tokens",
+            &moonshine,
+        ),
+        ModelKind::EnglishOnly => ("it has no language or task tokens", &english),
+        ModelKind::MultilingualWhisper | ModelKind::Other => return Ok(()),
+    };
+    let refused: Vec<_> = table
+        .iter()
+        .filter_map(|&(name, set)| set.then_some(name))
+        .collect();
     if refused.is_empty() {
         return Ok(());
     }
     Err(CliError::InvalidArgument(format!(
-        "{} not supported on a Moonshine model: it decodes from a single start token and \
-         has no Whisper special tokens. Remove the option(s); the transcript is the same \
+        "{} not supported on {}: {reason}. Remove the option(s); the transcript is the same \
          without them.",
-        refused.join(", ")
+        refused.join(", "),
+        kind.name()
     )))
 }
 
@@ -177,18 +212,14 @@ pub(crate) fn reject_translate_options(args: &TranslateArgs) -> CliResult<()> {
 /// # Errors
 /// `InvalidArgument` when the model has no translation task.
 pub(crate) fn require_translation(model: &WhisperApr) -> CliResult<()> {
-    let config = model.config();
-    let can_translate = config.model_family == ModelFamily::Whisper
-        && SpecialTokens::from_vocab_size(config.n_vocab as usize)
-            .is_some_and(|specials| specials.is_multilingual);
-    if can_translate {
+    let kind = ModelKind::of(model);
+    if kind == ModelKind::MultilingualWhisper {
         return Ok(());
     }
-    Err(CliError::InvalidArgument(
-        "this model cannot translate: it has no translation task. \
-         Use a multilingual Whisper model."
-            .to_string(),
-    ))
+    Err(CliError::InvalidArgument(format!(
+        "{} cannot translate: it has no translation task. Use a multilingual Whisper model.",
+        kind.name()
+    )))
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one
