@@ -30,9 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the default lint config (#55).
 - `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
   the audio to transcribe, and cue times stay times in the input file (#154).
-- `transcribe` decoding, threshold, grammar and VAD options that nothing reads (for example `--vad`, `--no-speech-thold`, `--best-of`)
+- `transcribe` options that nothing reads (for example `--vad`, `--no-speech-thold`, `--best-of`)
   are refused by name before a model is loaded, like the word options in #176. Their clap
   defaults are gone where the default described behaviour that does not exist (#154).
+- `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
+  the transcript is still printed (#154).
 - The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
 
 ### Added
