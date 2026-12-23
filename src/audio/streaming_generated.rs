@@ -40,8 +40,8 @@ use std::collections::VecDeque;
 /// Default chunk duration in seconds (Whisper processes 30s segments)
 pub const DEFAULT_CHUNK_DURATION: f32 = 30.0;
 
-/// Default overlap between chunks (for smooth transcription)
-pub const DEFAULT_CHUNK_OVERLAP: f32 = 1.0;
+/// Default quiet-cut search window at the end of a full chunk (in seconds)
+pub const DEFAULT_CHUNK_OVERLAP: f32 = 3.0;
 
 /// Minimum speech duration to trigger chunk (prevents spurious triggers)
 pub const MIN_SPEECH_DURATION_MS: u32 = 500;
@@ -91,7 +91,7 @@ pub struct StreamingConfig {
     pub output_sample_rate: u32,
     /// Chunk duration in seconds
     pub chunk_duration: f32,
-    /// Overlap between chunks in seconds
+    /// Quiet-cut search window at the end of a full chunk in seconds (0.0 = exact cut)
     pub chunk_overlap: f32,
     /// Enable VAD filtering
     pub enable_vad: bool,
@@ -817,7 +817,8 @@ impl StreamingProcessor {
             return self.push_pre_roll(samples);
         }
         (self.state, self.last_partial_position) = (ProcessorState::AccumulatingSpeech, 0);
-        self.chunk_buffer.clone_from(&self.overlap_buffer);
+        self.chunk_buffer.clear();
+        self.chunk_buffer.append(&mut self.overlap_buffer);
         self.chunk_buffer
             .extend(self.pre_roll.drain(..).chain(samples.iter().copied()));
         self.emit_event(StreamingEvent::SpeechStart);
@@ -869,6 +870,37 @@ impl StreamingProcessor {
         self.pre_roll.extend(samples);
     }
 
+    fn find_quiet_cut(&self, end: usize, search: usize) -> usize {
+        let win = (self.config.output_sample_rate as usize / 50).clamp(1, search);
+        let step = (win / 2).max(1);
+        let energy = |p| {
+            self.chunk_buffer[p..p + win]
+                .iter()
+                .map(|&s| s * s)
+                .sum::<f32>()
+        };
+        let (mut best_e, mut cut, mut pos) = (energy(end - win), end, end - search);
+        while pos + win < end {
+            let e = energy(pos);
+            if e < best_e {
+                (best_e, cut) = (e, pos + win / 2);
+            }
+            pos += step;
+        }
+        cut
+    }
+
+    fn split_full_chunk(&mut self, target_size: usize) -> Vec<f32> {
+        let end = self.chunk_buffer.len().min(target_size);
+        let search = self.config.overlap_samples().min(end / 2);
+        if search == 0 {
+            return core::mem::take(&mut self.chunk_buffer);
+        }
+        let cut = self.find_quiet_cut(end, search);
+        let tail = self.chunk_buffer.split_off(cut);
+        core::mem::replace(&mut self.chunk_buffer, tail)
+    }
+
     /// Get the accumulated chunk for inference
     ///
     /// Returns None if no chunk is ready. After calling this, the processor
@@ -878,24 +910,27 @@ impl StreamingProcessor {
             return None;
         }
 
-        // Save overlap for next chunk
-        let overlap_size = self.config.overlap_samples();
-        if self.chunk_buffer.len() > overlap_size {
-            let start = self.chunk_buffer.len() - overlap_size;
-            self.overlap_buffer = self.chunk_buffer[start..].to_vec();
-        }
-
-        // Pad to full chunk size if needed
         let target_size = self.config.chunk_samples();
-        if self.chunk_buffer.len() < target_size {
-            self.chunk_buffer.resize(target_size, 0.0);
+        let is_full = self.chunk_buffer.len() >= target_size;
+        let mut chunk = if is_full {
+            self.split_full_chunk(target_size)
+        } else {
+            core::mem::take(&mut self.chunk_buffer)
+        };
+        if chunk.len() < target_size {
+            chunk.resize(target_size, 0.0);
         }
 
-        // Take the chunk
-        let chunk = core::mem::take(&mut self.chunk_buffer);
+        self.overlap_buffer.clear();
         self.pre_roll.clear();
         self.prev_state = self.state;
-        self.state = ProcessorState::WaitingForSpeech;
+        self.state = if !is_full {
+            ProcessorState::WaitingForSpeech
+        } else if self.chunk_buffer.len() >= target_size {
+            ProcessorState::ChunkReady
+        } else {
+            ProcessorState::AccumulatingSpeech
+        };
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.last_partial_position = 0;
@@ -1070,8 +1105,8 @@ mod tests {
     #[test]
     fn test_config_overlap_samples() {
         let config = StreamingConfig::default();
-        // 1s * 16000 = 16000 samples
-        assert_eq!(config.overlap_samples(), 16000);
+        // 3s * 16000 = 48000 samples (quiet-cut search window)
+        assert_eq!(config.overlap_samples(), 48000);
     }
 
     // =========================================================================
@@ -1439,11 +1474,10 @@ mod tests {
         assert!(chunk.is_some());
 
         let chunk = chunk.expect("chunk should exist");
-        // get_chunk takes the whole buffer (doesn't trim)
-        assert_eq!(chunk.len(), 400);
-
-        // Should reset state
-        assert_eq!(processor.state(), ProcessorState::WaitingForSpeech);
+        // Full chunk cuts at target size and keeps the remaining tail accumulating
+        assert_eq!(chunk.len(), 320);
+        assert_eq!(processor.chunk_len(), 80);
+        assert_eq!(processor.state(), ProcessorState::AccumulatingSpeech);
     }
 
     #[test]
@@ -1463,8 +1497,9 @@ mod tests {
 
         let _ = processor.get_chunk();
 
-        // Should have saved overlap
-        assert_eq!(processor.overlap_buffer.len(), 160);
+        // No audio repeated into overlap_buffer; un-emitted tail stays in chunk_buffer
+        assert!(processor.overlap_buffer.is_empty());
+        assert_eq!(processor.chunk_buffer.len(), 80);
     }
 
     #[test]
@@ -2134,16 +2169,14 @@ mod tests {
         processor.chunk_buffer = (0..400).map(|i| i as f32 * 0.001).collect();
         processor.state = ProcessorState::ChunkReady;
 
-        let _ = processor.get_chunk();
+        let chunk = processor.get_chunk().expect("chunk should exist");
 
-        // Overlap buffer should have last 160 samples
-        assert!(processor.has_overlap());
-        assert_eq!(processor.overlap_len(), 160);
-
-        // Verify the overlap is from the end of the chunk
-        let overlap = processor.get_overlap_buffer();
-        // First sample of overlap should be sample 240 from original (400 - 160)
-        assert!((overlap[0] - 0.240).abs() < 0.001);
+        // No audio repeated into overlap_buffer; un-emitted tail stays in chunk_buffer
+        assert!(!processor.has_overlap());
+        assert_eq!(chunk.len(), 320);
+        assert!((chunk[319] - 0.319).abs() < 0.001);
+        assert_eq!(processor.chunk_len(), 80);
+        assert!((processor.chunk_buffer[0] - 0.320).abs() < 0.001);
     }
 
     #[test]
@@ -2228,20 +2261,15 @@ mod tests {
         processor.state = ProcessorState::ChunkReady;
         let _ = processor.get_chunk();
 
-        // Verify overlap preserved
-        let first_overlap = processor.get_overlap_buffer();
-        assert_eq!(first_overlap.len(), 80);
+        assert!(!processor.has_overlap());
+        assert_eq!(processor.state(), ProcessorState::AccumulatingSpeech);
+        assert_eq!(processor.chunk_len(), 80);
 
-        // Second chunk - simulate accumulation that uses overlap
-        // Set speech_frames high enough to trigger transition
-        processor.speech_frames = 1;
-        processor.state = ProcessorState::WaitingForSpeech;
         processor.update_state(true, &vec![0.2; 320]);
 
-        // After transition, chunk buffer should include overlap + new samples
-        assert!(processor.chunk_buffer.len() >= 320);
-        // Verify overlap was prepended (first 80 samples should be 0.1)
+        assert_eq!(processor.chunk_buffer.len(), 400);
         assert!((processor.chunk_buffer[0] - 0.1).abs() < 0.01);
+        assert!((processor.chunk_buffer[80] - 0.2).abs() < 0.01);
     }
 
     // =========================================================================

@@ -1042,7 +1042,7 @@ impl StreamingConfigWasm {
         Self {
             input_sample_rate: 44100, // Common browser default
             chunk_duration: 30.0,
-            chunk_overlap: 1.0,
+            chunk_overlap: crate::audio::DEFAULT_CHUNK_OVERLAP,
             partial_threshold: 3.0,
             enable_vad: true,
             vad_threshold: 0.3,
