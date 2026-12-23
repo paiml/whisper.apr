@@ -498,6 +498,32 @@ fn set_missing_or_unreadable_file_names_the_row() {
 }
 
 #[test]
+fn set_bad_content_names_the_row() {
+    let dir = set_dir("content");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "blank.txt", "...");
+    write_file(&dir, "broken.srt", "zebra\n");
+    for (row, file) in [
+        ("a.txt\tblank.txt", "blank.txt"),
+        ("broken.srt\ta.txt", "broken.srt"),
+    ] {
+        let list = format!("# header\n{row}\n");
+        let error = run_set_list(&dir, &list).expect_err("error").to_string();
+        assert!(error.contains(file), "{error}");
+        assert!(error.contains("list.tsv line 2"), "{error}");
+    }
+}
+
+#[test]
+fn set_unreadable_list_is_named() {
+    let list = set_dir("binary-list").join("list.tsv");
+    // Not UTF-8, so it exists and cannot be read as text
+    fs::write(&list, [0xff, 0x00]).expect("write");
+    let error = set::score_list(&list).err().expect("error").to_string();
+    assert!(error.contains("list.tsv"), "{error}");
+}
+
+#[test]
 fn set_bad_line_names_its_line_number() {
     let dir = set_dir("columns");
     let err = run_set_list(&dir, "a.txt\tb.txt\textra\n").expect_err("error");
