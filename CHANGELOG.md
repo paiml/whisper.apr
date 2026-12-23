@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- A model file that cannot be opened is now named in the error, with the reason the system gives.
 - `apr profile` prints `not counted` (text) or `null` (JSON and Chrome trace) instead of 0 or a partial token count when cues lack tokens.
 - `--gpu` no longer loses the sentence that runs across a 30 s window edge. The CUDA pipeline had
   its own window loop with a fixed 30 s step; it now runs the same loop as the CPU pipeline
