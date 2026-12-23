@@ -912,17 +912,13 @@ impl WhisperApr {
 
     /// Advance after a timed window: finish the last window on one closing mark with
     /// under 1.0 s left (#224), otherwise follow `window_advance`.
-    fn next_window_advance(window: usize, covered: usize, last: bool, single: bool) -> usize {
-        if last && single && window.saturating_sub(covered) < Self::SINGLE_TIMESTAMP_TAIL_SAMPLES {
+    fn next_window_advance(window: usize, covered: f32, last: bool, single: bool) -> usize {
+        let rounded = (covered.round() as usize).min(window);
+        if last && single && window - rounded < Self::SINGLE_TIMESTAMP_TAIL_SAMPLES {
             window
         } else {
-            Self::window_advance(window, covered)
+            Self::window_advance(window, (covered as usize).min(window))
         }
-    }
-
-    /// `true` when a window has no timestamps or no speech and is taken whole.
-    fn is_whole_window(decoded: &TranscriptionResult, silent: bool) -> bool {
-        decoded.segments.is_empty() && (silent || !decoded.text.trim().is_empty())
     }
 
     /// Transcribe audio of any length, one encoder window at a time, for
@@ -1007,7 +1003,7 @@ impl WhisperApr {
             // windows already emitted (the overlap), and hand a segment cut at
             // the window edge to the next window.
             let window_secs = window.len() as f32 / sample_rate;
-            if Self::is_whole_window(&decoded, silent) {
+            if decoded.segments.is_empty() && (silent || !decoded.text.trim().is_empty()) {
                 // No timestamps or no speech, so no cue boundary to start again from:
                 // the whole window is taken, and the next one starts where it ended.
                 all_segments.extend(Self::untimed_cues(&decoded.text, window_secs, time_offset));
@@ -1028,8 +1024,7 @@ impl WhisperApr {
             // Advance to where the timeline now ends, never past what the
             // decode covered. A constant stride here is what dropped 8s and
             // 14s of speech in issue #84.
-            let covered =
-                (((seek - time_offset).max(0.0) * sample_rate).round() as usize).min(window.len());
+            let covered = (seek - time_offset).max(0.0) * sample_rate;
             decoded_until = seek;
             offset += Self::next_window_advance(window.len(), covered, last, single);
         }

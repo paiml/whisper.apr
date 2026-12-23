@@ -51,18 +51,13 @@ impl From<TranscriptionResult> for DecodedWindow {
     }
 }
 
-/// `true` when `tokens` end with one closing time mark (#224): ignoring any
-/// trailing `<|endoftext|>`, the last token is a time mark and the one before
-/// it is text.
+/// `true` when `tokens` end with one closing time mark after text, ignoring
+/// one trailing `<|endoftext|>` (#224).
 pub(crate) fn single_timestamp_ending(tokens: &[u32], n_vocab: usize) -> bool {
-    let Some(sp) = SpecialTokens::from_vocab_size(n_vocab) else {
-        return false;
-    };
-    let tokens = tokens.strip_suffix(&[sp.eot]).unwrap_or(tokens);
-    let &[.., prev, last] = tokens else {
-        return false;
-    };
-    prev < sp.eot && sp.is_timestamp(last)
+    SpecialTokens::from_vocab_size(n_vocab).is_some_and(|sp| {
+        let body = tokens.strip_suffix(&[sp.eot]).unwrap_or(tokens);
+        matches!(body, [.., prev, last] if *prev < sp.eot && sp.is_timestamp(*last))
+    })
 }
 
 impl DecodedWindow {
