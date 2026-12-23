@@ -165,3 +165,6 @@ mod time_base_tests;
 
 #[cfg(test)]
 mod window_loop_tests;
+
+#[cfg(test)]
+mod warmup_tests;
