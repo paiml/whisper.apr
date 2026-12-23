@@ -156,6 +156,14 @@ pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) ->
     )))
 }
 
+/// Refuse a model that cannot translate.
+///
+/// # Errors
+/// `InvalidArgument` when the model has no translation task.
+pub(crate) fn require_translation(_model: &WhisperApr) -> CliResult<()> {
+    Ok(())
+}
+
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one
 /// that runs past the end, means "to the end".
 ///

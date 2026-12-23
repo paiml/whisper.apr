@@ -520,6 +520,10 @@ pub struct TranslateArgs {
     #[arg(short, long, default_value = "base")]
     pub model: ModelSize,
 
+    /// Path to a model file, instead of the model of `--model`
+    #[arg(long = "model-path")]
+    pub model_path: Option<PathBuf>,
+
     /// Output file path (default: stdout)
     #[arg(long = "output-file")]
     pub output: Option<PathBuf>,

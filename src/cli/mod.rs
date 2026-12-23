@@ -39,3 +39,6 @@ pub use output::OutputFormat;
 pub use parity::{
     calculate_wer, ParityBenchmark, ParityConfig, ParityError, ParityResult, ParityTest,
 };
+
+#[cfg(test)]
+mod translate_tests;

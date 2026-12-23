@@ -42,7 +42,8 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_model_options, reject_unread_options, select_range, transcribe_range,
+    message_flags, reject_model_options, reject_unread_options, require_translation, select_range,
+    transcribe_range,
 };
 
 /// CLI error type
@@ -757,6 +758,7 @@ pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandRes
 
     // Create model and transcribe with translation task
     let whisper = WhisperApr::tiny();
+    require_translation(&whisper)?;
     let options = TranscribeOptions {
         language: None, // Auto-detect source language
         task: Task::Translate,
@@ -4960,6 +4962,7 @@ mod tests {
         let args = TranslateArgs {
             input: "nonexistent.wav".into(),
             model: ModelSize::Base,
+            model_path: None,
             output: None,
             format: OutputFormatArg::Txt,
             gpu: false,
