@@ -10,17 +10,17 @@ metadata:
 
 equations:
   range_on_file_timeline:
-    formula: "cues(audio, offset, duration) = shift(cues(audio[offset .. min(offset + duration, len)]), offset)"
-    domain: "16 kHz mono audio; offset and duration in milliseconds; duration 0 means to the end"
+    formula: "cues(audio, offset, duration) = shift(cues(audio[offset .. end]), offset), where end = len if duration = 0, else min(offset + duration, len)"
+    domain: "16 kHz mono audio; offset, duration and len in milliseconds (len = samples / 16, not rounded); duration 0 means to the end"
     invariants:
       - "only samples inside the range are decoded"
       - "cue times are times in the input file, not in the range"
-      - "an offset at or after the end of the audio is an error, before the model is loaded"
+      - "an offset above 0 that is at or after the end of the audio is an error, before the model is loaded"
 
 proof_obligations:
   - type: invariant
     property: "The range is decoded and cue times are file times"
-    formal: "forall c in cues(audio, offset, duration): offset <= c.start and c.end <= offset + duration"
+    formal: "decoded = audio[offset .. end] and forall c in cues(audio, offset, duration): file_time(c) = range_time(c) + offset, where end = len if duration = 0, else min(offset + duration, len)"
     applies_to: all
   - type: invariant
     property: "An offset past the end is an error"
