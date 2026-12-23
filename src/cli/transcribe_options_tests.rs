@@ -103,6 +103,18 @@ fn every_unread_option_is_refused_by_name() {
         &["--entropy-thold", "2.4"],
         &["--logprob-thold=-1.0"],
         &["--no-speech-thold", "0.6"],
+        &["--suppress-regex", "x"],
+        &["--grammar", "x"],
+        &["--grammar-rule", "x"],
+        &["--grammar-penalty", "100"],
+        &["--vad"],
+        &["--vad-model", "x"],
+        &["--vad-threshold", "0.5"],
+        &["--vad-min-speech-ms", "250"],
+        &["--vad-min-silence-ms", "100"],
+        &["--vad-max-speech-s", "30"],
+        &["--vad-pad-ms", "30"],
+        &["--vad-overlap", "0.1"],
     ];
     let accepted: Vec<_> = cases
         .iter()
