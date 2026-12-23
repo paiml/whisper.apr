@@ -1017,7 +1017,7 @@ impl WhisperApr {
         }
 
         // Merge overlapping segments if any
-        let merged_segments = self.merge_overlapping_segments(all_segments);
+        let merged_segments = Self::stitch_segments(all_segments);
 
         // Split long segments at sentence boundaries for proper subtitles
         let final_segments =
@@ -1031,15 +1031,9 @@ impl WhisperApr {
         })
     }
 
-    /// Merge overlapping segments from chunked transcription
+    /// Stitch per-window segments onto one timeline.
     ///
-    /// Combines segments that overlap in time, preferring the segment
-    /// with more text content.
-    fn merge_overlapping_segments(&self, segments: Vec<Segment>) -> Vec<Segment> {
-        Self::stitch_segments(segments)
-    }
-
-    /// Stitch per-window segments onto one timeline (see `merge_overlapping_segments`).
+    /// Combines segments that overlap in time.
     #[must_use]
     pub fn stitch_segments(segments: Vec<Segment>) -> Vec<Segment> {
         if segments.is_empty() {
@@ -6172,33 +6166,27 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_empty() {
-        let whisper = WhisperApr::tiny();
         let segments: Vec<Segment> = vec![];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert!(merged.is_empty());
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_single() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![Segment {
             start: 0.0,
             end: 5.0,
             text: "Hello".to_string(),
             tokens: vec![1, 2, 3],
         }];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "Hello");
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_no_overlap() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![
             Segment {
                 start: 0.0,
@@ -6213,16 +6201,14 @@ mod tests {
                 tokens: vec![2],
             },
         ];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "Hello");
         assert_eq!(merged[1].text, "World");
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_with_overlap() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![
             Segment {
                 start: 0.0,
@@ -6237,7 +6223,7 @@ mod tests {
                 tokens: vec![2],
             },
         ];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "Hello World");
         assert_eq!(merged[0].start, 0.0);
@@ -6246,9 +6232,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Allocates large model - run with --ignored"]
     fn test_merge_overlapping_segments_multiple_overlaps() {
-        let whisper = WhisperApr::tiny();
         let segments = vec![
             Segment {
                 start: 0.0,
@@ -6275,7 +6259,7 @@ mod tests {
                 tokens: vec![4],
             },
         ];
-        let merged = whisper.merge_overlapping_segments(segments);
+        let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].text, "A B C");
         assert_eq!(merged[0].end, 15.0);
