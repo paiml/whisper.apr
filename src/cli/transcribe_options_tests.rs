@@ -102,7 +102,7 @@ fn every_unread_option_is_refused_by_name() {
         &["--temperature-inc", "0.2"],
         &["--entropy-thold", "2.4"],
         &["--logprob-thold=-1.0"],
-        &["--no-speech-thold", "0.6"],
+        &["--no-speech-thold", "0.6", "--beam-size", "5"],
     ];
     let accepted: Vec<_> = cases
         .iter()
@@ -131,6 +131,7 @@ fn options_that_have_their_effect_are_not_refused() {
         &["--offset-n", "0", "--audio-ctx", "0", "--max-context=-1"],
         &["--offset-t", "1000", "--duration", "1000"],
         &["--temperature", "0"],
+        &["--no-speech-thold", "0.6"],
         &["--temperature", "0.2", "--beam-size", "5"],
         &["--prompt", "x", "--hotwords", "x", "--beam-size", "5"],
         &["--language", "en", "--translate", "--profile"],

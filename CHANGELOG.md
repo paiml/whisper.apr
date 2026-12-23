@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `--profile`, each window prints its no-speech probability and the average log
   probability of its tokens (#187), so that they can be measured on real audio.
 - A window is dropped when its no-speech probability is above `--no-speech-thold` (0.6, read
-  now) and its average log probability is below -1.0 (#187); not under beam search.
+  now) and its average log probability is below -1.0 (#187). Under beam search the option is refused.
   **Breaking:** `TranscribeOptions` has a new field `no_speech_thold`.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
   through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the default lint config (#55).
 - `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
   the audio to transcribe, and cue times stay times in the input file (#154).
-- `transcribe` decoding and threshold options that nothing reads (for example `--no-speech-thold`, `--best-of`)
+- `transcribe` decoding and threshold options that nothing reads (for example `--logprob-thold`, `--best-of`)
   are refused by name before a model is loaded, like the word options in #176. Their clap
   defaults are gone where the default described behaviour that does not exist (#154).
 - The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
