@@ -32,8 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   English-only models. With `--gpu`, English-only models now get the timestamp rules too.
   **Breaking:** `timestamps::extract_segments` and `WhisperApr::apply_timestamp_rules` take the
   model's `SpecialTokens`.
-- With `--profile`, each window prints its no-speech probability (#187), so that it can be
-  measured on real audio.
+- With `--profile`, each window prints its no-speech probability and the average log
+  probability of its tokens (#187), so that they can be measured on real audio.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
   through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
   `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but

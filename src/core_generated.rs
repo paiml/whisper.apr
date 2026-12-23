@@ -1385,12 +1385,15 @@ impl WhisperApr {
         // Pre-allocate decoder scratch buffers (PMAT-014 O1)
         let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
 
-        // No-speech probability (#187).
+        // No-speech probability and average log probability (#187).
         let recorder = RefCell::new(StatsRecorder::new(n_vocab));
 
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
             let seq_len = tokens.len();
             let already_processed = *processed_count.borrow();
+            recorder
+                .borrow_mut()
+                .chose_last(tokens, initial_tokens.len());
 
             // Process only the tokens we haven't seen yet
             let mut logits = vec![f32::NEG_INFINITY; n_vocab];
@@ -1429,6 +1432,7 @@ impl WhisperApr {
                 n_vocab,
                 options.repetition_penalty,
             );
+            recorder.borrow_mut().offered(&logits);
 
             Ok(logits)
         };
@@ -1457,7 +1461,10 @@ impl WhisperApr {
             }
         }?;
 
-        let stats = recorder.into_inner().stats();
+        let mut recorder = recorder.into_inner();
+        recorder.chose_last(&tokens, initial_tokens.len());
+        let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
+        let stats = recorder.stats(beam);
         Ok((tokens, stats))
     }
 

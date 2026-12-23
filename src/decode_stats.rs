@@ -4,17 +4,20 @@
 //! OpenAI's `decoding.py` does, and not at the end of the prompt, as
 //! whisper.cpp does: `<|nospeech|>` is the model's answer to
 //! `<|startoftranscript|>`, before a language, a task or a previous-text prompt
-//! can change what is expected next. It is read before any token is suppressed.
+//! can change what is expected next. Both are read before any token is
+//! suppressed.
 
 use crate::core_generated::log_sum_exp;
 use crate::tokenizer::special_tokens::SpecialTokens;
 use crate::{TranscribeOptions, TranscriptionResult};
 
-/// The numbers of one window.
+/// The two numbers of one window.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct WindowStats {
     /// Probability of `<|nospeech|>`; `None` when the model has no such token.
     pub(crate) no_speech_prob: Option<f32>,
+    /// Mean log probability of the chosen tokens; `None` under beam search.
+    pub(crate) avg_logprob: Option<f32>,
 }
 
 /// One decoded window and what was measured on it.
@@ -43,9 +46,13 @@ impl DecodedWindow {
         let window = window.into();
         #[cfg(feature = "std")]
         if options.profile {
-            let p = window.stats.no_speech_prob;
-            let p = p.map_or("n/a".to_string(), |p| format!("{p:.4}"));
-            eprintln!("[PROFILE] window at {at_secs:.2}s: no_speech_prob={p}");
+            let show = |v: Option<f32>| v.map_or("n/a".to_string(), |v| format!("{v:.4}"));
+            let WindowStats {
+                no_speech_prob: p,
+                avg_logprob: avg,
+            } = window.stats;
+            let (p, avg) = (show(p), show(avg));
+            eprintln!("[PROFILE] window at {at_secs:.2}s: no_speech_prob={p} avg_logprob={avg}");
         }
         window
     }
@@ -62,6 +69,10 @@ fn logprob(logits: &[f32], token: u32) -> Option<f32> {
 pub(crate) struct StatsRecorder {
     specials: Option<SpecialTokens>,
     no_speech_prob: Option<f32>,
+    /// The filtered logits the next token is chosen from.
+    open: Option<Vec<f32>>,
+    sum: f32,
+    count: usize,
 }
 
 impl StatsRecorder {
@@ -79,10 +90,30 @@ impl StatsRecorder {
         }
     }
 
-    /// The numbers of the window.
-    pub(crate) fn stats(&self) -> WindowStats {
+    /// The next token will be chosen from these logits.
+    pub(crate) fn offered(&mut self, filtered: &[f32]) {
+        self.open = Some(filtered.to_vec());
+    }
+
+    /// The last of `tokens` was chosen from the logits last offered, if it is
+    /// not part of the prompt.
+    pub(crate) fn chose_last(&mut self, tokens: &[u32], prompt_len: usize) {
+        let Some(&token) = tokens.get(prompt_len..).and_then(<[u32]>::last) else {
+            return;
+        };
+        if let Some(lp) = self.open.take().and_then(|l| logprob(&l, token)) {
+            self.sum += lp;
+            self.count += 1;
+        }
+    }
+
+    /// The numbers of the window. Beam search (`beam`) goes back and forth
+    /// between hypotheses, so its steps have no average.
+    pub(crate) fn stats(&self, beam: bool) -> WindowStats {
+        let average = (!beam && self.count > 0).then(|| self.sum / self.count as f32);
         WindowStats {
             no_speech_prob: self.no_speech_prob,
+            avg_logprob: average,
         }
     }
 }
@@ -103,9 +134,22 @@ mod tests {
         let sp = SpecialTokens::multilingual();
         let mut rec = StatsRecorder::new(51865);
         rec.fed(sp.prev, &peak(sp.no_speech, 30.0));
-        assert_eq!(rec.stats().no_speech_prob, None);
+        assert_eq!(rec.stats(false).no_speech_prob, None);
         rec.fed(sp.sot, &peak(sp.no_speech, 30.0));
         rec.fed(sp.transcribe, &peak(sp.no_speech, -30.0));
-        assert!(rec.stats().no_speech_prob.is_some_and(|p| p > 0.99));
+        assert!(rec.stats(false).no_speech_prob.is_some_and(|p| p > 0.99));
+    }
+
+    #[test]
+    fn the_average_is_over_the_chosen_tokens() {
+        let mut rec = StatsRecorder::new(51865);
+        rec.offered(&peak(7, 40.0));
+        rec.chose_last(&[9], 1); // the prompt: not chosen
+        rec.chose_last(&[9, 7], 1); // log probability 0
+        rec.offered(&[0.0, 0.0]);
+        rec.chose_last(&[9, 7, 1], 1); // ln(1/2)
+        let avg = rec.stats(false).avg_logprob.expect("two tokens");
+        assert!((avg - 0.5_f32.ln() / 2.0).abs() < 1e-4, "{avg}");
+        assert_eq!(rec.stats(true).avg_logprob, None);
     }
 }
