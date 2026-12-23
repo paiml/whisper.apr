@@ -560,7 +560,9 @@ fn finalize_transcription(
 #[cfg(feature = "realizar-gpu")]
 fn decide_gpu(args: &TranscribeArgs, whisper: &WhisperApr, global: &Args) -> CliResult<bool> {
     use crate::cli::gpu_choice::{choose, Choice};
-    match choose(&crate::cli::gpu_facts::collect(args, whisper)) {
+    use crate::cli::gpu_facts::{collect, probe_card};
+    let facts = collect(args, whisper);
+    match choose(&facts, || probe_card(args.gpu)) {
         Choice::Card => Ok(args.gpu),
         Choice::Cpu(Some(line)) if global.verbose => {
             eprintln!("{line}");

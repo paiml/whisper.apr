@@ -32,26 +32,15 @@ fn other_options(args: &TranscribeArgs) -> bool {
         || args.duration != 0
 }
 
-/// Probe hardware and assemble `Facts` for `transcribe`.
+/// Assemble non-hardware `Facts` for `transcribe` without touching the card.
 #[cfg(feature = "realizar-gpu")]
 pub(crate) fn collect(args: &TranscribeArgs, model: &crate::WhisperApr) -> Facts {
-    use trueno_gpu::driver::{classify_device_memory, CudaContext, DeviceMemoryClass};
     let cfg = model.config();
-    let device = !args.no_gpu && realizar::cuda::CudaExecutor::is_available();
     Facts {
         gpu: args.gpu,
         no_gpu: args.no_gpu,
         built: true,
-        device,
-        unified: !args.gpu
-            && device
-            && CudaContext::new(0)
-                .and_then(|ctx| classify_device_memory(&ctx))
-                .is_ok_and(|c| c == DeviceMemoryClass::UnifiedMemory),
         need_bytes: gpu_fit::gpu_upload_bytes_needed(cfg.parameter_count() as u64),
-        free_bytes: gpu_fit::is_shared_memory_device()
-            .then(gpu_fit::available_memory_bytes)
-            .flatten(),
         model: model_kind(cfg, model.weight_dtype()),
         greedy: args.beam_size <= 0,
         translate: args.translate,
@@ -61,6 +50,24 @@ pub(crate) fn collect(args: &TranscribeArgs, model: &crate::WhisperApr) -> Facts
         hotwords: args.hotwords.iter().any(|h| !h.is_empty()),
         timed_output: args.format != OutputFormatArg::Txt,
         other_options: other_options(args),
+    }
+}
+
+/// Probe CUDA and host memory; creates `CudaContext` only without `--gpu` and with a device.
+#[cfg(feature = "realizar-gpu")]
+pub(crate) fn probe_card(gpu: bool) -> super::gpu_choice::CardFacts {
+    use trueno_gpu::driver::{classify_device_memory, CudaContext, DeviceMemoryClass};
+    let device = realizar::cuda::CudaExecutor::is_available();
+    let unified = !gpu
+        && device
+        && CudaContext::new(0)
+            .and_then(|ctx| classify_device_memory(&ctx))
+            .is_ok_and(|c| c == DeviceMemoryClass::UnifiedMemory);
+    let read_free = unified || (gpu && gpu_fit::is_shared_memory_device());
+    super::gpu_choice::CardFacts {
+        device,
+        unified,
+        free_bytes: read_free.then(gpu_fit::available_memory_bytes).flatten(),
     }
 }
 
