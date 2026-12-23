@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **BREAKING:** `WhisperCuda::transcribe` is removed; it cut its input to 30 s. Use `transcribe_gpu`.
 - **BREAKING (build-only): `cli` is now in default features.** `cargo install whisper-apr` (and
   `cargo install --path .` from a checkout) lands the `whisper-apr` binary on PATH without
   requiring `--features cli`. Library-only consumers (e.g. WASM targets) should opt out with

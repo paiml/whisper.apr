@@ -896,8 +896,9 @@ impl WhisperApr {
         (kept, seek)
     }
 
-    /// Transcribe audio of any length, one encoder window at a time, for every
-    /// backend. `decode_window` transcribes one window and returns its segments
+    /// Transcribe audio of any length, one encoder window at a time, for
+    /// `WhisperApr::transcribe` and `WhisperCuda::transcribe_gpu`. `decode_window`
+    /// transcribes one window and returns its segments
     /// in window-local seconds.
     ///
     /// The CPU and the CUDA pipeline each used to have their own loop. The CPU copy
