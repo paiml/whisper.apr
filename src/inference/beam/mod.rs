@@ -43,10 +43,10 @@ impl Hypothesis {
         }
     }
 
-    /// Length-normalized score for comparison
-    fn normalized_score(&self, length_penalty: f32) -> f32 {
-        // Score normalized by sequence length to avoid bias toward shorter sequences
-        let len = self.tokens.len() as f32;
+    /// Score per token after the first `start`, the ones the search added, to
+    /// the power `length_penalty`. 1.0 gives the average log probability.
+    fn normalized_score(&self, length_penalty: f32, start: usize) -> f32 {
+        let len = self.tokens.len().saturating_sub(start).max(1) as f32;
         self.score / len.powf(length_penalty)
     }
 }
@@ -156,7 +156,7 @@ impl BeamSearchDecoder {
     {
         let mut logits_fn = logits_fn;
         let stateless = |(): &mut (), tokens: &[u32]| logits_fn(tokens);
-        self.search((), stateless, initial_tokens, eot_token, true)?
+        self.search((), stateless, initial_tokens, eot_token, 1)?
             .into_iter()
             .next()
             .map(|h| h.tokens)
@@ -179,7 +179,7 @@ impl BeamSearchDecoder {
     where
         F: FnMut(&mut S, &[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let ranked = self.search(root, logits_fn, initial_tokens, eot_token, true)?;
+        let ranked = self.search(root, logits_fn, initial_tokens, eot_token, 1)?;
         let best = ranked
             .into_iter()
             .next()
@@ -189,16 +189,16 @@ impl BeamSearchDecoder {
         Ok((best.tokens, average.is_finite().then_some(average)))
     }
 
-    /// Search to the token limit or, with `early_stop`, until
-    /// [`Self::should_stop_early`]. Returns the ended and the live
-    /// hypotheses, best first.
+    /// Search until `beam_size * patience` hypotheses have ended (at least
+    /// `wanted`), or to the token limit. Returns the ended ones, best first;
+    /// if too few ended, the live ones compete with them.
     fn search<S: Clone, F>(
         &self,
         root: S,
         mut logits_fn: F,
         initial_tokens: &[u32],
         eot: u32,
-        early_stop: bool,
+        wanted: usize,
     ) -> WhisperResult<Vec<Hypothesis>>
     where
         F: FnMut(&mut S, &[u32]) -> WhisperResult<Vec<f32>>,
@@ -206,22 +206,26 @@ impl BeamSearchDecoder {
         let mut live = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
         let mut states = vec![root];
         let mut completed = Vec::new();
+        let enough = ((self.beam_size as f32 * self.patience).round() as usize)
+            .max(wanted)
+            .max(1);
 
         // `max_tokens` counts the whole sequence, not only the new tokens.
-        while live.iter().any(|h| h.tokens.len() < self.max_tokens) {
+        while completed.len() < enough && live.iter().any(|h| h.tokens.len() < self.max_tokens) {
             (live, states) = self.advance(&mut logits_fn, &live, states, eot, &mut completed)?;
-            if early_stop && self.should_stop_early(&completed, &live) {
-                break;
-            }
         }
 
-        completed.append(&mut live);
-        completed.sort_by(|a, b| self.by_score(a, b));
+        if completed.len() < enough {
+            completed.append(&mut live);
+        }
+        let start = initial_tokens.len();
+        completed.sort_by(|a, b| self.by_score(a, b, start));
         Ok(completed)
     }
 
-    /// One step: expand every live hypothesis, move the ones that ended to
-    /// `completed`, and return the best `beam_size` of the others with their
+    /// One step: rank the continuations of all live hypotheses together. Go
+    /// down that list until `beam_size` of them go on; those that end above
+    /// that point move to `completed`. Returns the ones going on with their
     /// states.
     fn advance<S: Clone, F>(
         &self,
@@ -237,17 +241,24 @@ impl BeamSearchDecoder {
         let mut candidates = Vec::new();
         for (parent, (hyp, state)) in live.iter().zip(&mut states).enumerate() {
             let logits = logits_fn(state, &hyp.tokens)?;
-            for child in self.expand(hyp, &logits, eot) {
-                if child.is_complete {
-                    completed.push(child);
-                } else {
-                    candidates.push((child, parent));
-                }
+            let children = self.expand(hyp, &logits, eot);
+            candidates.extend(children.into_iter().map(|child| (child, parent)));
+        }
+        // All have the same length here, so the plain sums rank them.
+        candidates.sort_by(|a, b| self.by_score(&a.0, &b.0, 0));
+
+        let (mut kept, mut parents) = (Vec::new(), Vec::new());
+        for (child, parent) in candidates {
+            if kept.len() == self.beam_size {
+                break;
+            }
+            if child.is_complete {
+                completed.push(child);
+            } else {
+                kept.push(child);
+                parents.push(parent);
             }
         }
-        candidates.sort_by(|a, b| self.by_score(&a.0, &b.0));
-        candidates.truncate(self.beam_size);
-        let (kept, parents): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
         Ok((kept, Self::hand_down(states, &parents)))
     }
 
@@ -285,14 +296,18 @@ impl BeamSearchDecoder {
         };
         // Ranked by the logits: rounding can make two log probabilities equal
         // that are not, and beam size 1 has to choose as greedy does.
-        let best = Self::top_k_indices(logits, self.beam_size);
-        best.into_iter().map(child).collect()
+        // One more than the beam, in case one of them ends. Tokens of
+        // probability zero are no continuation.
+        let best = Self::top_k_indices(logits, self.beam_size + 1);
+        let possible =
+            |&(token, _): &(u32, f32)| log_probs.get(token as usize).is_some_and(|p| p.is_finite());
+        best.into_iter().filter(possible).map(child).collect()
     }
 
     /// Orders hypotheses best first, by length-normalised score.
-    fn by_score(&self, a: &Hypothesis, b: &Hypothesis) -> std::cmp::Ordering {
-        b.normalized_score(self.length_penalty)
-            .partial_cmp(&a.normalized_score(self.length_penalty))
+    fn by_score(&self, a: &Hypothesis, b: &Hypothesis, start: usize) -> std::cmp::Ordering {
+        b.normalized_score(self.length_penalty, start)
+            .partial_cmp(&a.normalized_score(self.length_penalty, start))
             .unwrap_or(std::cmp::Ordering::Equal)
     }
 
@@ -358,32 +373,6 @@ impl BeamSearchDecoder {
             .collect()
     }
 
-    /// Check if we should stop early based on patience
-    pub(crate) fn should_stop_early(
-        &self,
-        completed: &[Hypothesis],
-        candidates: &[Hypothesis],
-    ) -> bool {
-        if completed.is_empty() || candidates.is_empty() {
-            return false;
-        }
-
-        // Get best completed score
-        let best_completed = completed
-            .iter()
-            .map(|h| h.normalized_score(self.length_penalty))
-            .fold(f32::NEG_INFINITY, f32::max);
-
-        // Get worst candidate score (upper bound on what we could achieve)
-        let worst_candidate = candidates
-            .iter()
-            .map(|h| h.normalized_score(self.length_penalty))
-            .fold(f32::INFINITY, f32::min);
-
-        // Stop if best completed is better than worst candidate by patience factor
-        best_completed > worst_candidate * self.patience
-    }
-
     /// Get N-best hypotheses from beam search
     pub fn decode_nbest<F>(
         &self,
@@ -397,7 +386,7 @@ impl BeamSearchDecoder {
     {
         let mut logits_fn = logits_fn;
         let stateless = |(): &mut (), tokens: &[u32]| logits_fn(tokens);
-        let ranked = self.search((), stateless, initial_tokens, eot_token, false)?;
+        let ranked = self.search((), stateless, initial_tokens, eot_token, n)?;
         Ok(ranked.into_iter().take(n).map(|h| h.tokens).collect())
     }
 }

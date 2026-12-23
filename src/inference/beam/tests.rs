@@ -52,11 +52,11 @@ fn test_hypothesis_normalized_score() {
     let hyp = Hypothesis::new(vec![1, 2, 3, 4], -4.0);
 
     // With length_penalty = 1.0, normalized = score / len = -4.0 / 4 = -1.0
-    let norm = hyp.normalized_score(1.0);
+    let norm = hyp.normalized_score(1.0, 0);
     assert!((norm - (-1.0)).abs() < 1e-5);
 
     // With length_penalty = 0.5, normalized = score / len^0.5 = -4.0 / 2 = -2.0
-    let norm = hyp.normalized_score(0.5);
+    let norm = hyp.normalized_score(0.5, 0);
     assert!((norm - (-2.0)).abs() < 1e-5);
 }
 
@@ -165,28 +165,6 @@ fn test_top_k_indices_single() {
 
     assert_eq!(top_k.len(), 1);
     assert_eq!(top_k[0].0, 1); // index of 0.5
-}
-
-// =========================================================================
-// Early Stopping Tests
-// =========================================================================
-
-#[test]
-fn test_should_stop_early_no_completed() {
-    let decoder = BeamSearchDecoder::new(3, 10);
-    let completed: Vec<Hypothesis> = vec![];
-    let candidates = vec![Hypothesis::new(vec![1], -1.0)];
-
-    assert!(!decoder.should_stop_early(&completed, &candidates));
-}
-
-#[test]
-fn test_should_stop_early_no_candidates() {
-    let decoder = BeamSearchDecoder::new(3, 10);
-    let completed = vec![Hypothesis::new(vec![1], -1.0)];
-    let candidates: Vec<Hypothesis> = vec![];
-
-    assert!(!decoder.should_stop_early(&completed, &candidates));
 }
 
 // =========================================================================
@@ -531,10 +509,18 @@ fn decode_on_a_garden_path() {
 #[test]
 fn decode_with_an_early_end() {
     let (result, calls) = pinned(2, early_end);
-    // Wrong (#197): the search stops because the early end beats the worst
-    // live hypothesis, and returns a text cut off before its end.
-    assert_eq!(result, [9, 1, 1]);
-    assert_eq!(calls, [vec![9], vec![9, 1]]);
+    // Was [9, 1, 1], cut off, until the stop rule was repaired (#197).
+    assert_eq!(result, [9, 1, 1, 1, 0]);
+    let order: [&[u32]; 7] = [
+        &[9],
+        &[9, 1],
+        &[9, 2],
+        &[9, 1, 1],
+        &[9, 2, 1],
+        &[9, 1, 1, 1],
+        &[9, 2, 1, 1],
+    ];
+    assert_eq!(calls, order);
 }
 
 #[test]
@@ -544,7 +530,8 @@ fn decode_nbest_in_its_order() {
         [[9, 2, 3, 0], [9, 1, 1, 0], [9, 1, 2, 0]]
     );
     let early = pinned_nbest(2, early_end, 2);
-    assert_eq!(early, [vec![9, 1, 1, 1, 0], vec![9, 0]]);
+    // Was [9, 0] second: the average is over the added tokens now.
+    assert_eq!(early, [vec![9, 1, 1, 1, 0], vec![9, 2, 1, 1, 0]]);
 }
 
 // =========================================================================
