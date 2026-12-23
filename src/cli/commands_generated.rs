@@ -297,6 +297,7 @@ fn build_transcribe_options(args: &TranscribeArgs, _verbose: bool) -> Transcribe
             .cloned()
             .collect(),
         repetition_penalty: args.repetition_penalty,
+        no_speech_thold: Some(args.no_speech_thold),
         ..Default::default()
     }
 }
@@ -2160,6 +2161,7 @@ fn run_transcribe_internal(
             DecodingStrategy::Greedy
         },
         word_timestamps: args.word_timestamps,
+        no_speech_thold: Some(args.no_speech_thold),
         profile: global.verbose,
         ..Default::default()
     };
@@ -5790,6 +5792,14 @@ mod tests {
         );
         assert!(args.action_items);
         assert!(args.key_points);
+    }
+
+    #[test]
+    fn no_speech_thold_reaches_the_options() {
+        let mut args = default_transcribe_args("test.wav".into());
+        args.no_speech_thold = 0.3;
+        let options = build_transcribe_options(&args, false);
+        assert_eq!(options.no_speech_thold, Some(0.3));
     }
 
     // -------------------------------------------------------------------------

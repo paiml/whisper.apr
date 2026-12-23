@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model's `SpecialTokens`.
 - With `--profile`, each window prints its no-speech probability and the average log
   probability of its tokens (#187), so that they can be measured on real audio.
+- A window is dropped when its no-speech probability is above `--no-speech-thold` (0.6, read
+  now) and its average log probability is below -1.0 (#187); not under beam search.
+  **Breaking:** `TranscribeOptions` has a new field `no_speech_thold`.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
   through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
   `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but

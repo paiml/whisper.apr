@@ -11,6 +11,16 @@ use crate::core_generated::log_sum_exp;
 use crate::tokenizer::special_tokens::SpecialTokens;
 use crate::{TranscribeOptions, TranscriptionResult};
 
+/// Threshold of the no-speech probability when the options name none.
+const NO_SPEECH_THOLD: f32 = 0.6;
+
+/// The one rule for a window without speech (#187): the model says so and was
+/// unsure of its own words. A first version, to be revised after measuring. A
+/// window with a number missing is kept.
+fn is_no_speech(no_speech_prob: Option<f32>, avg_logprob: Option<f32>, thold: f32) -> bool {
+    no_speech_prob.is_some_and(|p| p > thold) && avg_logprob.is_some_and(|a| a < -1.0)
+}
+
 /// The two numbers of one window.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct WindowStats {
@@ -55,6 +65,22 @@ impl DecodedWindow {
             eprintln!("[PROFILE] window at {at_secs:.2}s: no_speech_prob={p} avg_logprob={avg}");
         }
         window
+    }
+
+    /// The words of the window, and `true` if it has no speech: it keeps none.
+    pub(crate) fn heard(self, options: &TranscribeOptions) -> (TranscriptionResult, bool) {
+        let thold = options.no_speech_thold.unwrap_or(NO_SPEECH_THOLD);
+        let WindowStats {
+            no_speech_prob,
+            avg_logprob,
+        } = self.stats;
+        let silent = is_no_speech(no_speech_prob, avg_logprob, thold);
+        let mut result = self.result;
+        if silent {
+            result.text.clear();
+            result.segments.clear();
+        }
+        (result, silent)
     }
 }
 

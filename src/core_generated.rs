@@ -109,6 +109,9 @@ pub struct TranscribeOptions {
     /// occurrence) and the trigram block (-10 on a completed trigram).
     /// Off by default (#107): the reference decoder applies neither.
     pub repetition_penalty: bool,
+    /// No-speech probability above which a window of low average log
+    /// probability is dropped (#187); `None` means 0.6. Greedy and sampling only.
+    pub no_speech_thold: Option<f32>,
 }
 
 /// A timestamped segment of transcription
@@ -928,7 +931,7 @@ impl WhisperApr {
         // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
         if audio.len() <= Self::CHUNK_SAMPLES {
             let window = DecodedWindow::reported(decode_window(audio, options)?, 0.0, options);
-            let mut decoded = window.result;
+            let (mut decoded, _) = window.heard(options);
             let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
             decoded.segments = if decoded.segments.is_empty() {
                 Self::untimed_cues(&decoded.text, audio_secs, 0.0)
@@ -964,15 +967,16 @@ impl WhisperApr {
 
             let time_offset = offset as f32 / sample_rate;
             let decoded = decode_window(window, &window_options)?;
-            let decoded = DecodedWindow::reported(decoded, time_offset, &window_options).result;
+            let measured = DecodedWindow::reported(decoded, time_offset, &window_options);
+            let (decoded, silent) = measured.heard(&window_options);
 
             // Settle this window onto the timeline: drop the audio the earlier
             // windows already emitted (the overlap), and hand a segment cut at
             // the window edge to the next window.
             let window_secs = window.len() as f32 / sample_rate;
-            if decoded.segments.is_empty() && !decoded.text.trim().is_empty() {
-                // No timestamps, so no cue boundary to start again from: the whole
-                // window is taken, and the next one starts where it ended.
+            if decoded.segments.is_empty() && (silent || !decoded.text.trim().is_empty()) {
+                // No timestamps or no speech, so no cue boundary to start again from:
+                // the whole window is taken, and the next one starts where it ended.
                 all_segments.extend(Self::untimed_cues(&decoded.text, window_secs, time_offset));
                 offset = window_end;
                 decoded_until = offset as f32 / sample_rate;
@@ -5308,6 +5312,7 @@ mod tests {
             prompt: Some("domain-specific prompt".into()),
             hotwords: vec!["hotword1".into(), "hotword2".into()],
             repetition_penalty: true,
+            no_speech_thold: None,
         };
 
         assert_eq!(options.language, Some("fr".to_string()));
