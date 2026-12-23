@@ -1144,6 +1144,10 @@ pub struct BenchmarkArgs {
     #[arg(default_value = "tiny")]
     pub model: ModelSize,
 
+    /// Path to a model file, instead of the named model
+    #[arg(long = "model-path")]
+    pub model_path: Option<PathBuf>,
+
     /// Backend to use
     #[arg(short, long, default_value = "simd")]
     pub backend: BackendArg,

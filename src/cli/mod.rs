@@ -42,3 +42,6 @@ pub use parity::{
 
 #[cfg(test)]
 mod translate_tests;
+
+#[cfg(test)]
+mod benchmark_tests;

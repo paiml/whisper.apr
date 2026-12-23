@@ -5064,10 +5064,11 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    #[ignore = "Slow: runs full inference benchmark"]
+    #[ignore = "Slow: needs the tiny model"]
     fn test_run_benchmark() {
         let args = BenchmarkArgs {
             model: ModelSize::Tiny,
+            model_path: None,
             backend: BackendArg::Simd,
             iterations: 1,
             lfm2: false,
@@ -5092,10 +5093,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Slow: runs full inference benchmark"]
+    #[ignore = "Slow: needs the tiny model"]
     fn test_run_benchmark_verbose() {
         let args = BenchmarkArgs {
             model: ModelSize::Tiny,
+            model_path: None,
             backend: BackendArg::Simd,
             iterations: 2,
             lfm2: false,
