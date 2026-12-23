@@ -26,7 +26,7 @@ equations:
       - "covered(S, w) <= w — a hallucinated over-long segment cannot inflate the advance past its own window"
   timeline_coverage:
     formula: "union over windows i of [offset_i, offset_i + covered_i] = [0, audio_len]"
-    domain: "the window loop of transcribe_chunked over any audio longer than CHUNK_SAMPLES"
+    domain: "transcribe_windows, for every backend, over any audio longer than CHUNK_SAMPLES"
     invariants:
       - "offset_{i+1} <= offset_i + covered_i — the emitted timeline has no hole"
       - "the last window's decoded span reaches audio_len (up to the 0.5s tail guard)"
