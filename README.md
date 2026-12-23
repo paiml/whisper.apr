@@ -207,6 +207,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The session runs voice activity detection with fixed settings. On the short test clips in this
+repository it detected no speech, and this program printed nothing.
+
 ---
 
 ## Installation
