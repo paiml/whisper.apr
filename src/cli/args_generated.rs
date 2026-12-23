@@ -1242,6 +1242,8 @@ pub struct ScoreArgs {
     /// The longest lost run is the most lost words that are neighbours in the reference; a
     /// matched or substituted word ends a run. It depends on the alignment: where several
     /// alignments have the same counts, the longest run among them is reported.
+    ///
+    /// With --json the report is one JSON object that also states these word rules.
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 

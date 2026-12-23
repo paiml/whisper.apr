@@ -213,6 +213,12 @@ fn wer_percent(errors: usize, reference_words: usize) -> f64 {
     errors as f64 / reference_words as f64 * 100.0
 }
 
+/// The reference kind as it is written on the command line
+fn kind_name(kind: ReferenceKind) -> String {
+    kind.to_possible_value()
+        .map_or_else(String::new, |v| v.get_name().to_owned())
+}
+
 /// The summary line with `label` before the rate and `range` (text such as " (95% ...)")
 /// after it, and `run_in` after the longest lost run; both empty give the line of
 /// `summary_line`.
@@ -224,9 +230,7 @@ fn summary_with_range(
     reference_words: usize,
     run_in: &str,
 ) -> String {
-    let kind_name = kind
-        .to_possible_value()
-        .map_or_else(String::new, |v| v.get_name().to_owned());
+    let kind_name = kind_name(kind);
     let total = errors.total();
     let wer = wer_percent(total, reference_words);
     let WordErrors {
@@ -278,14 +282,8 @@ fn reference_file_words(path: &Path) -> CliResult<Vec<String>> {
 /// Entry point of `score` when `--reference` is given.
 ///
 /// # Errors
-/// Returns an error for `--json` (not supported yet), a missing file, an unreadable SRT cue
-/// or an empty reference.
+/// Returns an error for a missing file, an unreadable SRT cue or an empty reference.
 pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
-    if global.json {
-        return Err(CliError::InvalidArgument(
-            "--json is not supported with --reference yet".into(),
-        ));
-    }
     let reference_path = args
         .reference
         .as_deref()
@@ -300,11 +298,16 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
         .ok_or_else(|| CliError::InvalidArgument("-f is required with --reference".into()))?;
     let hypothesis = read_words(input)?;
     let errors = count_word_errors(&reference, &hypothesis);
-    let line = summary_line(kind, errors, reference.len());
+    let line = if global.json {
+        report::file_report(kind, errors, reference.len())?
+    } else {
+        summary_line(kind, errors, reference.len())
+    };
     println!("{line}");
     Ok(CommandResult::success(line))
 }
 
+mod report;
 mod set;
 pub use set::run_set;
 

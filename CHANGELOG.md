@@ -45,12 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `whisper-apr score --reference <text|srt> --reference-kind <human-checked|agent-corrected|script|other-engine>`
   reports the total word error rate of `-f` against a reference, with the word rules in the help. The
   line also splits the errors into substituted, lost (in the reference only) and invented (in the scored
-  text only). Without `--reference` the output is unchanged; `--json` with `--reference` is refused for
-  now (#182).
+  text only). Without `--reference` the output is unchanged (#182).
 - `whisper-apr score --set <list.tsv> --reference-kind <kind>` scores many files in one run: one line per
   file, in list order, then one TOTAL line that pools all errors over all reference words, with a 95%
   range found by resampling whole files (10,000 draws, fixed seed). Each list row is
   `<scored path><TAB><reference path>`; `--json` with `--set` is refused for now (#182).
+- `--json` with `score --reference` prints the report as JSON, with the reference kind and the word
+  rules (#182).
 - `score --reference` and `score --set` print the longest run of lost words; the TOTAL line names the
   file that holds it (#182).
 
