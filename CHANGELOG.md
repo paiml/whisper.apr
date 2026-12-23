@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- `--beam-size` above 1 decodes each hypothesis with its own cache. All shared one, so the search
+  did not search. (#197)
 - English-only models (`*.en`) stop at their own end token on the CPU, and `<|endoftext|>` no longer
   shows up in their text. (#198)
 - The text of `--prompt` no longer stands at the start of the transcript and of its segments

@@ -154,7 +154,9 @@ impl BeamSearchDecoder {
     where
         F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
     {
-        self.search(logits_fn, initial_tokens, eot_token, true)?
+        let mut logits_fn = logits_fn;
+        let stateless = |(): &mut (), tokens: &[u32]| logits_fn(tokens);
+        self.search((), stateless, initial_tokens, eot_token, true)?
             .into_iter()
             .next()
             .map(|h| h.tokens)
@@ -162,42 +164,52 @@ impl BeamSearchDecoder {
     }
 
     /// [`Self::decode`] for a decoder that keeps state, such as a KV cache.
-    /// Also returns the winner's average log probability.
+    /// Every hypothesis has its own state, so `logits_fn` sees in it what it
+    /// was given for that hypothesis and nothing else (#197).
+    ///
+    /// Also returns the winner's average log probability over the tokens the
+    /// search added.
     pub(crate) fn decode_with_state<S: Clone, F>(
         &self,
         root: S,
-        mut logits_fn: F,
+        logits_fn: F,
         initial_tokens: &[u32],
         eot_token: u32,
     ) -> WhisperResult<(Vec<u32>, Option<f32>)>
     where
         F: FnMut(&mut S, &[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let mut shared = root;
-        let shared_fn = |tokens: &[u32]| logits_fn(&mut shared, tokens);
-        let tokens = self.decode(shared_fn, initial_tokens, eot_token)?;
-        Ok((tokens, None))
+        let ranked = self.search(root, logits_fn, initial_tokens, eot_token, true)?;
+        let best = ranked
+            .into_iter()
+            .next()
+            .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))?;
+        let added = best.tokens.len().saturating_sub(initial_tokens.len());
+        let average = best.score / added as f32;
+        Ok((best.tokens, average.is_finite().then_some(average)))
     }
 
     /// Search to the token limit or, with `early_stop`, until
     /// [`Self::should_stop_early`]. Returns the ended and the live
     /// hypotheses, best first.
-    fn search<F>(
+    fn search<S: Clone, F>(
         &self,
+        root: S,
         mut logits_fn: F,
         initial_tokens: &[u32],
         eot: u32,
         early_stop: bool,
     ) -> WhisperResult<Vec<Hypothesis>>
     where
-        F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
+        F: FnMut(&mut S, &[u32]) -> WhisperResult<Vec<f32>>,
     {
         let mut live = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
+        let mut states = vec![root];
         let mut completed = Vec::new();
 
         // `max_tokens` counts the whole sequence, not only the new tokens.
         while live.iter().any(|h| h.tokens.len() < self.max_tokens) {
-            live = self.advance(&mut logits_fn, &live, eot, &mut completed)?;
+            (live, states) = self.advance(&mut logits_fn, &live, states, eot, &mut completed)?;
             if early_stop && self.should_stop_early(&completed, &live) {
                 break;
             }
@@ -209,31 +221,55 @@ impl BeamSearchDecoder {
     }
 
     /// One step: expand every live hypothesis, move the ones that ended to
-    /// `completed`, and return the best `beam_size` of the others.
-    fn advance<F>(
+    /// `completed`, and return the best `beam_size` of the others with their
+    /// states.
+    fn advance<S: Clone, F>(
         &self,
         logits_fn: &mut F,
         live: &[Hypothesis],
+        mut states: Vec<S>,
         eot: u32,
         completed: &mut Vec<Hypothesis>,
-    ) -> WhisperResult<Vec<Hypothesis>>
+    ) -> WhisperResult<(Vec<Hypothesis>, Vec<S>)>
     where
-        F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
+        F: FnMut(&mut S, &[u32]) -> WhisperResult<Vec<f32>>,
     {
         let mut candidates = Vec::new();
-        for hyp in live {
-            let logits = logits_fn(&hyp.tokens)?;
+        for (parent, (hyp, state)) in live.iter().zip(&mut states).enumerate() {
+            let logits = logits_fn(state, &hyp.tokens)?;
             for child in self.expand(hyp, &logits, eot) {
                 if child.is_complete {
                     completed.push(child);
                 } else {
-                    candidates.push(child);
+                    candidates.push((child, parent));
                 }
             }
         }
-        candidates.sort_by(|a, b| self.by_score(a, b));
+        candidates.sort_by(|a, b| self.by_score(&a.0, &b.0));
         candidates.truncate(self.beam_size);
-        Ok(candidates)
+        let (kept, parents): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
+        Ok((kept, Self::hand_down(states, &parents)))
+    }
+
+    /// The states of the children of `states`, one for each of `parents`. A
+    /// state is copied only for a parent with several children; its last child
+    /// takes it, and the state of a parent without children is dropped first.
+    fn hand_down<S: Clone>(states: Vec<S>, parents: &[usize]) -> Vec<S> {
+        let mut left = vec![0_usize; states.len()];
+        for &parent in parents {
+            left[parent] += 1;
+        }
+        let used = states.into_iter().zip(&left);
+        let mut states: Vec<Option<S>> = used.map(|(s, &n)| (n > 0).then_some(s)).collect();
+        let take = |&parent: &usize| {
+            left[parent] -= 1;
+            if left[parent] == 0 {
+                states[parent].take()
+            } else {
+                states[parent].clone()
+            }
+        };
+        parents.iter().filter_map(take).collect()
     }
 
     /// The `beam_size` likeliest continuations of `hyp`.
@@ -359,7 +395,9 @@ impl BeamSearchDecoder {
     where
         F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let ranked = self.search(logits_fn, initial_tokens, eot_token, false)?;
+        let mut logits_fn = logits_fn;
+        let stateless = |(): &mut (), tokens: &[u32]| logits_fn(tokens);
+        let ranked = self.search((), stateless, initial_tokens, eot_token, false)?;
         Ok(ranked.into_iter().take(n).map(|h| h.tokens).collect())
     }
 }

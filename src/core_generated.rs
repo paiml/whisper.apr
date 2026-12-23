@@ -1357,10 +1357,11 @@ impl WhisperApr {
         let n_vocab = config.n_vocab as usize;
         let max_tokens = config.n_text_ctx as usize;
 
-        // Create KV cache for incremental decoding (O(n) instead of O(n²))
-        // Uses decoder's create_kv_cache() which dispatches GQA vs MHA automatically
-        let cache = RefCell::new(model_decoder.create_kv_cache());
-        let processed_count = RefCell::new(0usize);
+        // KV cache and count of the tokens it holds (O(n) instead of O(n²)).
+        // Beam search copies them when a hypothesis branches (#197).
+        // `create_kv_cache` dispatches GQA vs MHA.
+        // A closure, not a value to clone: a clone drops the reserved capacity.
+        let fresh = || (model_decoder.create_kv_cache(), 0_usize);
 
         // Create Whisper token suppressor using realizar's LogitProcessor architecture
         // This provides composable, reusable pre-sampling transforms
@@ -1395,9 +1396,11 @@ impl WhisperApr {
         // No-speech probability and average log probability (#187).
         let recorder = RefCell::new(StatsRecorder::new(n_vocab));
 
-        let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
+        let logits_fn = |state: &mut (model::DecoderKVCache, usize),
+                         tokens: &[u32]|
+         -> WhisperResult<Vec<f32>> {
+            let (cache, processed) = state;
             let seq_len = tokens.len();
-            let already_processed = *processed_count.borrow();
             recorder
                 .borrow_mut()
                 .chose_last(tokens, initial_tokens.len());
@@ -1405,17 +1408,17 @@ impl WhisperApr {
             // Process only the tokens we haven't seen yet
             let mut logits = vec![f32::NEG_INFINITY; n_vocab];
 
-            for &token in tokens.iter().take(seq_len).skip(already_processed) {
+            for &token in tokens.iter().take(seq_len).skip(*processed) {
                 logits = model_decoder.forward_one_with_scratch(
                     token,
                     audio_features,
-                    &mut cache.borrow_mut(),
+                    cache,
                     &mut scratch.borrow_mut(),
                 )?;
                 recorder.borrow_mut().fed(token, &logits);
             }
 
-            *processed_count.borrow_mut() = seq_len;
+            *processed = seq_len;
 
             // Apply Whisper-specific token suppression via LogitProcessor
             // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
@@ -1443,10 +1446,13 @@ impl WhisperApr {
         };
 
         // Choose decoding strategy
+        let mut beam_average = None;
+        let mut own = fresh();
+        let mut one_state = |tokens: &[u32]| logits_fn(&mut own, tokens);
         let mut tokens = match options.strategy {
             DecodingStrategy::Greedy => {
                 let decoder = inference::GreedyDecoder::new(max_tokens);
-                decoder.decode(logits_fn, initial_tokens, eot)
+                decoder.decode(&mut one_state, initial_tokens, eot)
             }
             DecodingStrategy::BeamSearch {
                 beam_size,
@@ -1456,20 +1462,28 @@ impl WhisperApr {
                 let decoder = inference::BeamSearchDecoder::new(beam_size, max_tokens)
                     .with_temperature(temperature)
                     .with_patience(patience);
-                decoder.decode(logits_fn, initial_tokens, eot)
+                decoder
+                    .decode_with_state(fresh(), logits_fn, initial_tokens, eot)
+                    .map(|(tokens, average)| {
+                        beam_average = average;
+                        tokens
+                    })
             }
             DecodingStrategy::Sampling { temperature, .. } => {
                 // Use greedy with temperature for sampling
                 let decoder =
                     inference::GreedyDecoder::new(max_tokens).with_temperature(temperature);
-                decoder.decode(logits_fn, initial_tokens, eot)
+                decoder.decode(&mut one_state, initial_tokens, eot)
             }
         }?;
 
         let mut recorder = recorder.into_inner();
         recorder.chose_last(&tokens, initial_tokens.len());
         let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
-        let stats = recorder.stats(beam);
+        let mut stats = recorder.stats(beam);
+        if beam {
+            stats.avg_logprob = beam_average;
+        }
         let said = tokens.split_off(initial_tokens.len().min(tokens.len()));
         Ok((said, stats))
     }

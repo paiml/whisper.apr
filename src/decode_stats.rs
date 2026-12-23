@@ -26,7 +26,7 @@ fn is_no_speech(no_speech_prob: Option<f32>, avg_logprob: Option<f32>, thold: f3
 pub(crate) struct WindowStats {
     /// Probability of `<|nospeech|>`; `None` when the model has no such token.
     pub(crate) no_speech_prob: Option<f32>,
-    /// Mean log probability of the chosen tokens; `None` under beam search.
+    /// Mean log probability of the chosen tokens.
     pub(crate) avg_logprob: Option<f32>,
 }
 
@@ -134,7 +134,8 @@ impl StatsRecorder {
     }
 
     /// The numbers of the window. Beam search (`beam`) goes back and forth
-    /// between hypotheses, so its steps have no average.
+    /// between hypotheses, so its steps have no average here: the caller puts
+    /// in the one of the winner.
     pub(crate) fn stats(&self, beam: bool) -> WindowStats {
         let average = (!beam && self.count > 0).then(|| self.sum / self.count as f32);
         WindowStats {
