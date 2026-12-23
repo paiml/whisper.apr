@@ -522,6 +522,17 @@ install: ## Install whisper-apr binary via cargo install
 		exit 1; \
 	fi
 
+# The features of the release binaries: those the two programs require.
+PROBE_FEATURES ?= cli,converter
+
+.PHONY: clean-room-p1 clean-room-p1-gpu
+clean-room-p1: ## Locked release build, then the release probe (WHISPER_PROBE_MODEL=tiny.apr)
+	cargo build --locked --release --features $(PROBE_FEATURES)
+	cargo test --locked --release --features $(PROBE_FEATURES) --test release_probe -- --include-ignored --nocapture --test-threads=1
+
+clean-room-p1-gpu: ## The same with the card build
+	$(MAKE) clean-room-p1 PROBE_FEATURES=cli,converter,realizar-gpu
+
 smoke-test: ## Quick smoke test via cargo run (no install required)
 	@echo "🔥 Smoke test (cargo run)..."
 	@echo ""
