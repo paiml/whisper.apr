@@ -30,7 +30,7 @@ metadata:
       to resolve, because nightly.yml triggers on schedule only, not push/pull_request (the resolver is
       correctly merge-path-aware; it is just blind past a `uses:` boundary). This repo's `ci.yml` has no
       local run: line matching any product command, and adding one would mean either (a) a new job on the
-      pull_request trigger, banned on the PR path as a third state by C324 s6, or (b) editing the shared
+      pull_request trigger (the project allows a check there only to block or not to exist), or (b) editing the shared
       `gate`/`ci` job itself, a one-way-door gate-content change outside this ticket's authority. So
       `readme:verifiedCommand` is relaxed to minCount 0 for this repo only, and this README makes no CI
       command claim. The fix that would restore minCount 1 honestly is a pv-readme change that resolves
