@@ -710,25 +710,6 @@ impl WhisperApr {
         })
     }
 
-    /// Transcribe long audio using chunked streaming with overlap
-    ///
-    /// Splits audio into 30-second chunks with 2-second overlap, transcribes
-    /// each chunk independently, then merges results to avoid duplication
-    /// at chunk boundaries.
-    ///
-    /// # Algorithm (per spec §3.4)
-    ///
-    /// 1. Split audio into chunks: `windows(CHUNK + OVERLAP).step_by(CHUNK)`
-    /// 2. Transcribe each chunk independently
-    /// 3. Merge overlapping text by finding common subsequences
-    /// 4. Adjust segment timestamps based on chunk offset
-    ///
-    /// # Arguments
-    /// * `audio` - Audio samples (mono, 16kHz, any length)
-    /// * `options` - Transcription options
-    ///
-    /// # Returns
-    /// Merged transcription result
     /// The audio windows `transcribe_windows` will hand to the encoder.
     ///
     /// Pure and model-free ON PURPOSE. The bug this replaces produced 35s
@@ -940,12 +921,20 @@ impl WhisperApr {
         options: &TranscribeOptions,
         mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<TranscriptionResult>,
     ) -> WhisperResult<TranscriptionResult> {
-        // Audio that fits one window is decoded as it is.
+        // Audio that fits one window is decoded as it is. The decoder can still
+        // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
+        // The text stays as the model wrote it unless bounding drops a cue.
         if audio.len() <= Self::CHUNK_SAMPLES {
             let mut decoded = decode_window(audio, options)?;
-            if decoded.segments.is_empty() {
-                let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
-                decoded.segments = Self::untimed_cues(&decoded.text, audio_secs, 0.0);
+            let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
+            let timed_cues = decoded.segments.len();
+            decoded.segments = if decoded.segments.is_empty() {
+                Self::untimed_cues(&decoded.text, audio_secs, 0.0)
+            } else {
+                Self::place_window_segments(decoded.segments, audio_secs, 0.0)
+            };
+            if decoded.segments.len() < timed_cues {
+                decoded.text = Self::text_of(&decoded.segments);
             }
             return Ok(decoded);
         }

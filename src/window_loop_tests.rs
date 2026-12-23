@@ -1,6 +1,6 @@
 //! The window loop `transcribe_windows`, which `WhisperApr::transcribe` and
 //! `WhisperCuda::transcribe_gpu` call (contract
-//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009, 010, 011 and 012).
+//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 008, 009, 010, 011 and 012).
 //!
 //! No model is loaded. The audio carries its own sample index, so the stand-in
 //! decoder below knows which window it was handed and can answer the way
@@ -82,6 +82,46 @@ fn no_sentence_is_lost_at_a_window_edge() {
     }
 }
 
+/// FALSIFY-CHUNKGAP-008 — the model can claim 30 s of speech inside a 2 s tail.
+/// No cue may end after the audio does.
+#[test]
+fn no_cue_ends_after_the_audio() {
+    let out =
+        WhisperApr::transcribe_windows(&audio(32), &TranscribeOptions::default(), |window, _| {
+            Ok(result(vec![Segment {
+                start: 0.0,
+                end: 30.0,
+                text: format!("from {:.0}", window[0] / RATE),
+                tokens: vec![],
+            }]))
+        })
+        .expect("the stand-in decoder never fails");
+
+    assert!(!out.segments.is_empty());
+    for cue in &out.segments {
+        assert!(cue.end <= 32.0 + 1e-3, "cue ends at {:.2} of 32 s", cue.end);
+    }
+}
+
+/// FALSIFY-CHUNKGAP-008, audio of one window: a cue that starts after the end is
+/// dropped and one that crosses it is cut.
+#[test]
+fn no_cue_ends_after_a_short_recording() {
+    let cue = |start, end| Segment {
+        start,
+        end,
+        text: "a".to_string(),
+        tokens: vec![],
+    };
+    let out = WhisperApr::transcribe_windows(&audio(2), &TranscribeOptions::default(), |_, _| {
+        Ok(result(vec![cue(0.0, 30.0), cue(20.0, 30.0)]))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(out.segments.len(), 1, "{:?}", out.segments);
+    assert_eq!(out.text, "a", "the text has the words of the kept cue only");
+    assert!((out.segments[0].end - 2.0).abs() < 1e-3);
+}
+
 /// The caller's options reach every window, and each window fits the encoder.
 #[test]
 fn every_window_gets_the_options_and_fits_the_encoder() {
@@ -124,7 +164,7 @@ fn assert_every_second_once(out: &TranscriptionResult, secs: usize) {
 
 /// FALSIFY-CHUNKGAP-011 — a decode without timestamps (English-only models) has no
 /// cue boundary to start again from, so its whole window is taken and the next
-/// window starts where it ended. A 25 s advance says s25..s29 twice.
+/// window starts where it ended (up to the 0.5 s tail guard). A 25 s advance says s25..s29 twice.
 #[test]
 fn an_untimed_decode_says_every_second_once() {
     for secs in [20, 31, 70] {
@@ -268,8 +308,9 @@ fn a_failed_window_fails_the_run() {
 
 /// FALSIFY-CHUNKGAP-010 — the CUDA pipeline had its own copy of the loop, so the
 /// fix for issue #84 never reached it. It needs a GPU to run, which CI does not
-/// have, so this reads the source: the pipeline calls the shared loop and does
-/// not step through the audio itself.
+/// have, so this reads the source: the one-window decoder is named twice, at its
+/// definition and in the closure given to the shared loop. A second loop has to
+/// name it a third time, whatever it calls its variables.
 #[test]
 fn the_cuda_pipeline_uses_the_shared_window_loop() {
     let source = include_str!("cuda/impl_generated.rs");
@@ -281,4 +322,59 @@ fn the_cuda_pipeline_uses_the_shared_window_loop() {
         !source.contains("offset += "),
         "the CUDA pipeline advances an audio offset itself"
     );
+    const ONE_WINDOW: &str = "transcribe_gpu_single_chunk";
+    let code: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        code.matches(ONE_WINDOW).count(),
+        2,
+        "{ONE_WINDOW}: expected its definition and one call"
+    );
+
+    let (_, arguments) = code
+        .split_once("WhisperApr::transcribe_windows(")
+        .expect("the CUDA pipeline does not call the shared window loop");
+    let mut depth = 1;
+    let end = arguments
+        .find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+        })
+        .expect("the call to the shared window loop is not closed");
+    assert!(
+        arguments[..end].contains(ONE_WINDOW),
+        "the one call of {ONE_WINDOW} is not in the shared loop's closure"
+    );
+}
+
+#[test]
+fn a_tail_under_half_a_second_is_skipped() {
+    let (buf, opts, mut base) = (audio(31), TranscribeOptions::default(), result(vec![]));
+    base.text = "speech".into();
+    for (secs, want) in [(30.4, 1), (30.6, 2)] {
+        let mut calls = 0;
+        let r = WhisperApr::transcribe_windows(&buf[..(secs * RATE) as usize], &opts, |_, _| {
+            calls += 1;
+            Ok(base.clone())
+        });
+        assert!(r.is_ok() && calls == want, "{secs}s: {calls}");
+    }
+}
+
+/// One window of audio: the text stays as the model wrote it when every cue is kept.
+#[test]
+fn a_short_recording_keeps_the_text_of_the_model() {
+    let said = "It costs 3.5 dollars.";
+    let options = TranscribeOptions::default();
+    let out = WhisperApr::transcribe_windows(&audio(15), &options, |_, _| {
+        Ok(TranscriptionResult {
+            text: said.to_string(),
+            ..result(vec![])
+        })
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(out.text, said);
 }
