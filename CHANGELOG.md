@@ -109,8 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With these models, `--prompt` feeds forced decoder tokens via `<|startofprev|>`, causing a degenerate
   loop during silence segments where the model regurgitates the prompt as literal subtitle text. Prefer
   `--hotwords` for domain vocabulary biasing.
-- `make install` prevents duplicate binary installs: removes stale copies outside `~/.cargo/bin/` before
-  install, verifies single binary post-install (exits non-zero if duplicates detected).
+- `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
+  longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
+  remove it (#201).
 
 ## [0.3.2] - 2026-07-05
 
