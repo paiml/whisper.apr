@@ -68,7 +68,8 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
     }
     let dir = list.parent().unwrap_or_else(|| Path::new(""));
     let mut rows = Vec::new();
-    let text = std::fs::read_to_string(list)?;
+    let text = std::fs::read_to_string(list)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", list.display())))?;
     // Some editors start a UTF-8 file with a byte order mark; it is not part of row 1
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     for (number, line) in text.lines().enumerate() {
@@ -105,7 +106,7 @@ fn two_columns(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Adds the file and the list row to a missing or unreadable file error; the kind stays
+/// Adds the list row to a file error, and the file where the error lacks it; the kind stays
 fn in_row<T>(result: CliResult<T>, path: &Path, row: &str) -> CliResult<T> {
     result.map_err(|error| match error {
         CliError::FileNotFound(_) => CliError::FileNotFound(format!("{} ({row})", path.display())),
@@ -113,6 +114,8 @@ fn in_row<T>(result: CliResult<T>, path: &Path, row: &str) -> CliResult<T> {
             e.kind(),
             format!("{} ({row}): {e}", path.display()),
         )),
+        // An empty reference or a broken SRT cue: the message already names the file
+        CliError::InvalidArgument(m) => CliError::InvalidArgument(format!("{row}: {m}")),
         other => other,
     })
 }
