@@ -1,6 +1,6 @@
 //! The window loop `transcribe_windows`, which `WhisperApr::transcribe` and
 //! `WhisperCuda::transcribe_gpu` call (contract
-//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009, 010 and 012).
+//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009, 010, 011 and 012).
 //!
 //! No model is loaded. The audio carries its own sample index, so the stand-in
 //! decoder below knows which window it was handed and can answer the way
@@ -122,7 +122,28 @@ fn assert_every_second_once(out: &TranscriptionResult, secs: usize) {
     }
 }
 
-/// With timestamps: one cue that runs to the window edge is
+/// FALSIFY-CHUNKGAP-011 — a decode without timestamps (English-only models) has no
+/// cue boundary to start again from, so its whole window is taken and the next
+/// window starts where it ended. A 25 s advance says s25..s29 twice.
+#[test]
+fn an_untimed_decode_says_every_second_once() {
+    for secs in [20, 31, 70] {
+        let out = WhisperApr::transcribe_windows(
+            &audio(secs),
+            &TranscribeOptions::default(),
+            |window, _| {
+                Ok(TranscriptionResult {
+                    text: words_in(window).join(" "),
+                    ..result(vec![])
+                })
+            },
+        )
+        .expect("the stand-in decoder never fails");
+        assert_every_second_once(&out, secs);
+    }
+}
+
+/// FALSIFY-CHUNKGAP-011, with timestamps: one cue that runs to the window edge is
 /// kept, so none of it may be decoded again.
 #[test]
 fn a_cue_kept_to_the_window_edge_is_said_once() {
@@ -213,6 +234,19 @@ fn a_silent_short_tail_ends_the_loop() {
     })
     .expect("the stand-in decoder never fails");
     assert_every_second_once(&out, 30);
+}
+
+/// Both pipelines get their segments here: a decode without timestamps has none,
+/// and the window loop makes the cues.
+#[test]
+fn a_decode_without_timestamps_has_no_segments() {
+    let decode = |_: &[u32]| Some("words".to_string());
+    assert!(WhisperApr::segments_from_tokens(&[100, 101], decode).is_empty());
+    let ts = crate::tokenizer::special_tokens::TIMESTAMP_BASE;
+    assert_eq!(
+        WhisperApr::segments_from_tokens(&[ts, 100, ts + 50], decode).len(),
+        1
+    );
 }
 
 /// FALSIFY-CHUNKGAP-009 — a failed window fails the run. Returning what the

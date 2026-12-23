@@ -459,10 +459,9 @@ impl WhisperApr {
     /// Transcribe a single chunk of audio (≤30 seconds)
     ///
     /// Internal method for processing audio that fits in a single chunk.
-    /// Segments for one decoded window: from timestamp tokens when the decode
-    /// produced them, otherwise one cue split at sentence boundaries.
-    fn segments_from_decode(&self, tokens: &[u32], text: &str, audio_len: usize) -> Vec<Segment> {
-        Self::segments_from_tokens(tokens, text, audio_len, |ts| self.tokenizer.decode(ts).ok())
+    /// Segments of one decoded window, from its timestamp tokens.
+    fn segments_from_decode(&self, tokens: &[u32]) -> Vec<Segment> {
+        Self::segments_from_tokens(tokens, |ts| self.tokenizer.decode(ts).ok())
     }
 
     fn transcribe_single_chunk(
@@ -586,8 +585,8 @@ impl WhisperApr {
         // 6. Convert full token sequence to text
         let text = self.tokenizer.decode(&tokens)?;
 
-        // 7. Extract segments with timestamps (fallback: sentence-split for full audio)
-        let segments = self.segments_from_decode(&tokens, &text, audio.len());
+        // 7. Extract segments with timestamps
+        let segments = self.segments_from_decode(&tokens);
 
         // 8. Build result with profiling from BrickProfiler (sovereign tooling)
         #[cfg(feature = "std")]
@@ -928,7 +927,7 @@ impl WhisperApr {
     /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
     /// the encoder accepts at most 1500 frames (30 s).
     ///
-    /// Contract `timeline_coverage`.
+    /// Contract `timeline_coverage`, FALSIFY-CHUNKGAP-007..012.
     ///
     /// # Errors
     /// Returns the first error of `decode_window`; no partial transcript.
@@ -943,7 +942,12 @@ impl WhisperApr {
     ) -> WhisperResult<TranscriptionResult> {
         // Audio that fits one window is decoded as it is.
         if audio.len() <= Self::CHUNK_SAMPLES {
-            return decode_window(audio, options);
+            let mut decoded = decode_window(audio, options)?;
+            if decoded.segments.is_empty() {
+                let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
+                decoded.segments = Self::untimed_cues(&decoded.text, audio_secs, 0.0);
+            }
+            return Ok(decoded);
         }
 
         let sample_rate = audio::SAMPLE_RATE as f32;
@@ -955,8 +959,6 @@ impl WhisperApr {
         };
 
         let mut all_segments: Vec<Segment> = Vec::new();
-        let mut all_text = String::new();
-
         // Absolute time (seconds) the timeline has reached: the end of the last
         // closed segment. Everything before it is emitted; the next window
         // decodes from here (#105).
@@ -978,7 +980,14 @@ impl WhisperApr {
             // the window edge to the next window.
             let time_offset = offset as f32 / sample_rate;
             let window_secs = window.len() as f32 / sample_rate;
-            let text_fallback = decoded.segments.is_empty();
+            if decoded.segments.is_empty() && !decoded.text.trim().is_empty() {
+                // No timestamps, so no cue boundary to start again from: the whole
+                // window is taken, and the next one starts where it ended.
+                all_segments.extend(Self::untimed_cues(&decoded.text, window_secs, time_offset));
+                offset = window_end;
+                decoded_until = offset as f32 / sample_rate;
+                continue;
+            }
             let (kept, seek) = Self::seek_window_segments(
                 decoded.segments,
                 window_secs,
@@ -986,24 +995,6 @@ impl WhisperApr {
                 window_end >= audio.len(),
                 decoded_until,
             );
-
-            // Text comes from the kept segments, so the text and the cues agree
-            // and nothing emitted twice.
-            let chunk_text = if text_fallback {
-                decoded.text.clone()
-            } else {
-                kept.iter()
-                    .map(|seg| seg.text.trim())
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            if !chunk_text.is_empty() {
-                if !all_text.is_empty() {
-                    all_text.push(' ');
-                }
-                all_text.push_str(&chunk_text);
-            }
             all_segments.extend(kept);
 
             // Advance to where the timeline now ends, never past what the
@@ -1015,19 +1006,47 @@ impl WhisperApr {
             offset += Self::window_advance(window.len(), covered);
         }
 
-        // Merge overlapping segments if any
-        let merged_segments = Self::stitch_segments(all_segments);
-
-        // Split long segments at sentence boundaries for proper subtitles
-        let final_segments =
-            timestamps::split_long_segments(&merged_segments, Self::MAX_SUBTITLE_SECS);
+        // The text is the kept cues, so the two agree.
+        let text = Self::text_of(&all_segments);
+        // Merge overlapping segments, then split long ones at sentence
+        // boundaries for proper subtitles.
+        let segments = timestamps::split_long_segments(
+            &Self::stitch_segments(all_segments),
+            Self::MAX_SUBTITLE_SECS,
+        );
 
         Ok(TranscriptionResult {
-            text: all_text,
+            text,
             language,
-            segments: final_segments,
+            segments,
             profiling: None,
         })
+    }
+
+    /// Cues for a window that was decoded without timestamps: its whole text over its
+    /// whole length, split at sentence ends. The times inside it are estimates.
+    fn untimed_cues(text: &str, window_secs: f32, time_offset: f32) -> Vec<Segment> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let whole = Segment {
+            start: time_offset,
+            end: time_offset + window_secs,
+            text: text.to_string(),
+            tokens: vec![],
+        };
+        timestamps::split_long_segments(&[whole], Self::MAX_SUBTITLE_SECS)
+    }
+
+    /// The words of the cues, separated by one space.
+    fn text_of(segments: &[Segment]) -> String {
+        segments
+            .iter()
+            .map(|seg| seg.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Stitch per-window segments onto one timeline.
@@ -1289,27 +1308,17 @@ impl WhisperApr {
         detector.detect(logits_fn)
     }
 
-    /// Timestamped segments from the token stream, or the whole text split by sentence
-    /// when the decoder emitted no timestamps.
+    /// Timestamped segments from the token stream. Empty when the decoder emitted no
+    /// timestamps: `transcribe_windows` then makes the cues from the text.
     pub(crate) fn segments_from_tokens(
         tokens: &[u32],
-        text: &str,
-        audio_len: usize,
         decode: impl Fn(&[u32]) -> Option<String>,
     ) -> Vec<Segment> {
         if timestamps::has_timestamps(tokens) {
-            return timestamps::extract_segments(tokens, decode);
+            timestamps::extract_segments(tokens, decode)
+        } else {
+            Vec::new()
         }
-        if text.trim().is_empty() {
-            return Vec::new();
-        }
-        let single = vec![Segment {
-            start: 0.0,
-            end: audio_len as f32 / audio::SAMPLE_RATE as f32,
-            text: text.to_string(),
-            tokens: tokens.to_vec(),
-        }];
-        timestamps::split_long_segments(&single, Self::MAX_SUBTITLE_SECS)
     }
 
     /// Decode tokens from audio features
