@@ -3396,11 +3396,14 @@ fn test_warmup_method() {
     // Call warmup
     eprintln!("[Warmup] Pre-compiling all GPU kernels...");
     let warmup_ms = cuda_model.warmup().expect("Warmup failed");
+    assert!(
+        cuda_model.gpu_decoder_weights.is_none(),
+        "warmup() uploaded decoder weights"
+    );
     eprintln!("  Warmup completed: {}ms", warmup_ms);
 
     // Now run encoder - should be fast since kernels are compiled
     let n_mels = cuda_model.config().n_mels as usize;
-    let d_model = cuda_model.config().n_text_state as usize;
     let mel: Vec<f32> = (0..n_mels * 100)
         .map(|i| (i as f32 * 0.001).sin())
         .collect();
@@ -3410,43 +3413,18 @@ fn test_warmup_method() {
     let enc_gpu = cuda_model.encode_gpu_resident(&mel).expect("Encode");
     let enc_time = enc_start.elapsed();
 
-    // Time cross K/V population (should be fast)
-    let ctx = cuda_model.executor.context();
-    let stream = CudaStream::new(ctx).expect("Create stream");
-    let kv_start = std::time::Instant::now();
-    cuda_model
-        .populate_cross_kv_caches_gpu(&enc_gpu, &stream)
-        .expect("K/V pop");
-    stream.synchronize().expect("Sync");
-    let kv_time = kv_start.elapsed();
-
-    // Time decoder (should be fast)
-    let enc_seq_len = enc_gpu.len() / d_model;
-    let dummy_emb: Vec<f32> = vec![0.1; d_model];
-    let dec_start = std::time::Instant::now();
-    let _dec_out = cuda_model
-        .forward_decoder_token_gpu_stream(&dummy_emb, 0, &stream, Some(enc_seq_len))
-        .expect("Decoder");
-    stream.synchronize().expect("Sync");
-    let dec_time = dec_start.elapsed();
-
-    let total_post_warmup = enc_time + kv_time + dec_time;
-
     eprintln!("\n[Results after warmup]");
     eprintln!("  Encoder:     {:?}", enc_time);
-    eprintln!("  Cross K/V:   {:?}", kv_time);
-    eprintln!("  Decoder:     {:?}", dec_time);
-    eprintln!("  Total:       {:?}", total_post_warmup);
     eprintln!(
         "  Speedup:     {:.1}x vs warmup",
-        warmup_ms as f64 / total_post_warmup.as_millis() as f64
+        warmup_ms as f64 / enc_time.as_millis() as f64
     );
 
-    // After warmup, total should be <20ms (vs ~200ms without warmup)
+    // After warmup the encoder needs no kernel compilation
     assert!(
-        total_post_warmup.as_millis() < 50,
-        "Post-warmup pipeline too slow: {:?}",
-        total_post_warmup
+        enc_time.as_millis() < 50,
+        "Post-warmup encoder too slow: {:?}",
+        enc_time
     );
 
     eprintln!("\n✓ WAPR-PERF-020: Warmup method verified - predictable latency achieved");
