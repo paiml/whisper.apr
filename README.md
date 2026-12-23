@@ -140,7 +140,7 @@ cargo install --path . --features converter
 whisper-apr transcribe -f audio.wav --model tiny        # needs `converter`
 whisper-apr transcribe -f audio.wav --model-path model.apr  # works in default build
 
-# Use a specific model by name (needs `converter`, as do the commands without --model-path below)
+# Use a specific model by name (needs `converter` to download it; so do the commands without --model-path below)
 whisper-apr transcribe -f audio.wav --model base
 
 # Boost domain vocabulary (safe with all model sizes)
