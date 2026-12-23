@@ -3181,7 +3181,11 @@ impl WhisperCuda {
             segments,
             profiling: None,
         };
-        Ok(crate::decode_stats::DecodedWindow { result, stats })
+        Ok(crate::decode_stats::DecodedWindow {
+            result,
+            stats,
+            single_timestamp_ending: crate::decode_stats::single_timestamp_ending(&tokens, n_vocab),
+        })
     }
 
     /// Select and run the encoder path based on environment variables.

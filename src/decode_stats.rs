@@ -35,14 +35,34 @@ pub(crate) struct WindowStats {
 pub(crate) struct DecodedWindow {
     pub(crate) result: TranscriptionResult,
     pub(crate) stats: WindowStats,
+    /// Whether the window's tokens ended with one closing time mark (#224).
+    pub(crate) single_timestamp_ending: bool,
 }
 
 /// A window of which nothing was measured.
 impl From<TranscriptionResult> for DecodedWindow {
     fn from(result: TranscriptionResult) -> Self {
         let stats = WindowStats::default();
-        Self { result, stats }
+        Self {
+            result,
+            stats,
+            single_timestamp_ending: false,
+        }
     }
+}
+
+/// `true` when `tokens` end with one closing time mark (#224): ignoring any
+/// trailing `<|endoftext|>`, the last token is a time mark and the one before
+/// it is text.
+pub(crate) fn single_timestamp_ending(tokens: &[u32], n_vocab: usize) -> bool {
+    let Some(sp) = SpecialTokens::from_vocab_size(n_vocab) else {
+        return false;
+    };
+    let tokens = tokens.strip_suffix(&[sp.eot]).unwrap_or(tokens);
+    let &[.., prev, last] = tokens else {
+        return false;
+    };
+    prev < sp.eot && sp.is_timestamp(last)
 }
 
 impl DecodedWindow {
@@ -178,5 +198,24 @@ mod tests {
         let avg = rec.stats(false).avg_logprob.expect("two tokens");
         assert!((avg - 0.5_f32.ln() / 2.0).abs() < 1e-4, "{avg}");
         assert_eq!(rec.stats(true).avg_logprob, None);
+    }
+
+    #[test]
+    fn single_timestamp_ending_matches_one_closing_mark_after_text() {
+        for n_vocab in [51864, 51865, 51866] {
+            let sp = SpecialTokens::for_vocab_size(n_vocab);
+            let (m, eot) = (sp.timestamp_base, sp.eot);
+            let check = |ts: &[u32], want: bool| {
+                assert_eq!(single_timestamp_ending(ts, n_vocab), want, "{ts:?}");
+                let s = [ts, &[eot][..]].concat();
+                assert_eq!(single_timestamp_ending(&s, n_vocab), want, "{s:?}");
+            };
+            check(&[m, 100, m + 50], true);
+            check(&[m, 100, m + 50, m + 50], false);
+            check(&[m, 100], false);
+            check(&[], false);
+            check(&[m], false);
+        }
+        assert!(!single_timestamp_ending(&[50364, 100, 50414], 32_768));
     }
 }
