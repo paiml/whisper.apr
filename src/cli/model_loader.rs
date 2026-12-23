@@ -818,6 +818,29 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::expect_used, clippy::panic)]
+    fn a_model_file_that_cannot_be_opened_is_named() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let missing = dir.path().join("no-such-model.apr");
+        let not_found = Some(std::io::ErrorKind::NotFound);
+        // A directory can be opened on Linux but cannot be mapped.
+        for (path, kind) in [(missing.as_path(), not_found), (dir.path(), None)] {
+            let Err(ModelLoaderError::Io(e)) = load_model_from_path(path) else {
+                panic!("{}: expected an IO error", path.display());
+            };
+            let text = e.to_string();
+            assert!(
+                text.contains(&path.display().to_string()),
+                "not named: {text}"
+            );
+            assert!(text.contains("os error"), "no system reason: {text}");
+            if let Some(kind) = kind {
+                assert_eq!(e.kind(), kind);
+            }
+        }
+    }
+
+    #[test]
     fn test_get_cache_dir() {
         let cache_dir = get_cache_dir();
         let path_str = cache_dir.to_string_lossy();
