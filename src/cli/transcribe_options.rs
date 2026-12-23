@@ -2,10 +2,10 @@
 //! options that nothing reads.
 //!
 //! An option that is accepted and ignored gives the user a normal exit and a wrong idea of
-//! what was run. The options listed here are refused before any model is loaded; other
-//! groups follow.
+//! what was run. Every option therefore either has its effect or is refused before any
+//! model is loaded.
 
-use super::args::TranscribeArgs;
+use super::args::{OutputFormatArg, TranscribeArgs};
 use super::commands::{CliError, CliResult};
 use crate::TranscriptionResult;
 
@@ -14,17 +14,29 @@ const SAMPLES_PER_MS: usize = 16;
 
 /// Options set on the command line that have no effect in this build.
 ///
-/// Not listed, because the requested effect is what already happens: `--no-fallback` and
-/// `--temperature 0`. Greedy decoding never reads the temperature; a beam search does, so
-/// `--temperature` is refused only without one.
+/// Not listed, because the requested effect is what already happens: `--no-gpu` without
+/// `--gpu`, `--no-fallback`, `--no-flash-attn`, `--no-prints`, and a numeric option set to
+/// the value that means "off" (`--offset-n 0`, `--audio-ctx 0`, `--max-context=-1`,
+/// `--processors 1`, `--speed 1`, `--temperature 0`). Greedy decoding never reads the
+/// temperature; a beam search does, so `--temperature` is refused only without one.
 fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
+    let txt = args.format == OutputFormatArg::Txt;
     [
+        ("--detect-language", args.detect_language),
+        ("--offset-n", args.offset_n != 0),
+        ("--max-context", args.max_context >= 0),
+        ("--audio-ctx", args.audio_ctx != 0),
         ("--best-of", args.best_of.is_some()),
         (
             "--temperature without --beam-size",
             args.beam_size <= 0 && args.temperature > 0.0,
         ),
         ("--temperature-inc", args.temperature_inc.is_some()),
+        ("--timestamps with txt output", args.timestamps && txt),
+        (
+            "--no-timestamps with timed output",
+            args.no_timestamps && !txt,
+        ),
         ("--entropy-thold", args.entropy_thold.is_some()),
         ("--logprob-thold", args.logprob_thold.is_some()),
         ("--no-speech-thold", args.no_speech_thold.is_some()),
@@ -40,6 +52,18 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ("--vad-max-speech-s", args.vad_max_speech_s.is_some()),
         ("--vad-pad-ms", args.vad_pad_ms.is_some()),
         ("--vad-overlap", args.vad_overlap.is_some()),
+        ("--processors", args.processors != 1),
+        ("--no-gpu with --gpu", args.no_gpu && args.gpu),
+        ("--flash-attn", args.flash_attn),
+        ("--print-special", args.print_special),
+        ("--colors", args.colors),
+        ("--confidence", args.confidence),
+        ("--progress", args.progress),
+        ("--print-memory", args.print_memory),
+        ("--hallucination-filter", args.hallucination_filter),
+        ("--speed", (args.speed - 1.0).abs() > f32::EPSILON),
+        ("--cache-dir", args.cache_dir.is_some()),
+        ("--zram-optimized", args.zram_optimized),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))

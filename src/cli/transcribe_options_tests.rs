@@ -101,9 +101,14 @@ fn an_offset_past_the_end_is_refused() {
 fn every_unread_option_is_refused_by_name() {
     let missing = Path::new("/nonexistent/options.wav");
     let cases: &[&[&str]] = &[
+        &["--detect-language"],
+        &["--offset-n", "1"],
+        &["--max-context", "16"],
+        &["--audio-ctx", "512"],
         &["--best-of", "2"],
         &["--temperature", "0.2"],
         &["--temperature-inc", "0.2"],
+        &["--timestamps"],
         &["--no-timestamps", "-o", "srt"],
         &["--entropy-thold", "2.4"],
         &["--logprob-thold=-1.0"],
@@ -120,6 +125,18 @@ fn every_unread_option_is_refused_by_name() {
         &["--vad-max-speech-s", "30"],
         &["--vad-pad-ms", "30"],
         &["--vad-overlap", "0.1"],
+        &["--processors", "2"],
+        &["--no-gpu", "--gpu"],
+        &["--flash-attn"],
+        &["--print-special"],
+        &["--colors"],
+        &["--confidence"],
+        &["--progress"],
+        &["--print-memory"],
+        &["--hallucination-filter"],
+        &["--speed", "1.5"],
+        &["--cache-dir", "x"],
+        &["--zram-optimized"],
     ];
     let accepted: Vec<_> = cases
         .iter()

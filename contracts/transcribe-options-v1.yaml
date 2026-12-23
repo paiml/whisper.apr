@@ -2,7 +2,7 @@ metadata:
   kind: pattern
   version: "1.0.0"
   author: "Sovereign AI Stack"
-  description: "transcribe command options: decoding, threshold, grammar and VAD options have their effect or are refused; --offset-t and --duration select a part of the audio and keep its cue times"
+  description: "transcribe command options: an option has its effect or is refused; --offset-t and --duration select a part of the audio and keep its cue times"
   crate: "whisper-apr"
   references:
     - "whisper.apr issue #154 (whisper.cpp option parity)"
@@ -12,7 +12,7 @@ metadata:
 equations:
   no_silent_option:
     formula: "forall o in set(args): has_effect(o) or run(args) = Err(InvalidArgument naming o)"
-    domain: "decoding, threshold, grammar and VAD options of the transcribe command, set to a value other than the one that asks for no change"
+    domain: "options of the transcribe command, set to a value other than the one that asks for no change"
     invariants:
       - "a refused option is named in the error"
       - "the refusal comes before any audio or model is loaded"
