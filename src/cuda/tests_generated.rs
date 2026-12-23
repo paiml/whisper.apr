@@ -470,19 +470,20 @@ fn test_gpu_encoder_performance() {
 
     // Verify outputs match (numerically close)
     assert_eq!(cpu_output.len(), gpu_output.len(), "Output size mismatch");
-    let max_diff: f32 = cpu_output
+    // Root-mean-square of the difference, relative to that of the CPU output,
+    // with the tolerance of tests/gpu_encoder_parity.rs.
+    let diff: f32 = cpu_output
         .iter()
         .zip(gpu_output.iter())
-        .map(|(c, g)| (*c - *g).abs())
-        .fold(0.0f32, f32::max);
-    eprintln!("Max difference: {:.6}", max_diff);
-
-    // Allow some numerical tolerance
-    if max_diff > 0.1 {
-        eprintln!("WARNING: Large numerical difference between CPU and GPU encoder");
-    }
-
-    eprintln!("\n✓ GPU Encoder Test Complete");
+        .map(|(c, g)| (g - c) * (g - c))
+        .sum();
+    let norm: f32 = cpu_output.iter().map(|c| c * c).sum();
+    let error = (diff / norm).sqrt();
+    eprintln!("Relative error: {error:e}");
+    assert!(
+        error < 1e-3,
+        "GPU encoder differs from CPU: relative error {error}"
+    );
 }
 
 /// Test GPU-resident attention (WAPR-PERF-004).
