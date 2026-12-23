@@ -3189,10 +3189,8 @@ impl WhisperCuda {
         // whisper.apr#103: the GPU encoder is the default. This pipeline never
         // falls back to the CPU encoder.
         if std::env::var("WHISPER_GPU_ENCODER").is_ok() {
-            eprintln!("[WAPR-PERF-005] Using GPU attention-only encoder...");
             return self.encode_gpu(mel);
         }
-        eprintln!("[WAPR-PERF-014] Using GPU total-offload encoder...");
         self.encode_gpu_total_offload(mel)
     }
 

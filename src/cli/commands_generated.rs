@@ -197,8 +197,6 @@ fn resolve_gpu_backend(requested: bool, global: &Args) -> CliResult<bool> {
                 let num_devices = CudaExecutor::num_devices();
                 if !global.quiet {
                     eprintln!("[INFO] GPU enabled: {} CUDA device(s)", num_devices);
-                    eprintln!("[WARN] Hybrid CPU→GPU path may be slower than CPU due to PCI-E transfer overhead");
-                    eprintln!("[WARN] Full GPU-resident implementation pending (WAPR-PERF-005)");
                 }
                 return Ok(true);
             }
@@ -206,9 +204,6 @@ fn resolve_gpu_backend(requested: bool, global: &Args) -> CliResult<bool> {
             return Err(CliError::InvalidArgument(
                 "GPU requested but no CUDA device is available".to_string(),
             ));
-        }
-        if global.verbose {
-            eprintln!("[INFO] Using CPU backend (default)");
         }
         return Ok(false);
     }
@@ -502,7 +497,13 @@ fn run_gpu_transcription(
             eprintln!("{line}");
         }
     };
-    let on_card = |mut c: WhisperCuda, o| c.transcribe_gpu(samples, o).map_err(err);
+    let on_card = |mut c: WhisperCuda, o| {
+        if !args.gpu && !global.quiet {
+            let dev = c.device_name();
+            eprintln!("using the GPU ({dev}); --no-gpu runs on the CPU");
+        }
+        c.transcribe_gpu(samples, o).map_err(err)
+    };
     let on_cpu = |m: WhisperApr, o| m.transcribe(samples, o).map_err(CliError::from);
     decode_started(s, options, on_n, on_card, on_cpu)
 }
@@ -567,18 +568,15 @@ fn finalize_transcription(
 /// Run GPU selection for `transcribe` after the model is loaded.
 #[cfg(feature = "realizar-gpu")]
 fn decide_gpu(args: &TranscribeArgs, whisper: &WhisperApr, global: &Args) -> CliResult<bool> {
-    use crate::cli::gpu_choice::{choose, Choice};
-    use crate::cli::gpu_facts::{collect, probe_card};
+    use crate::cli::gpu_choice::choose;
+    use crate::cli::gpu_facts::{collect, plan_choice, probe_card};
     let facts = collect(args, whisper);
-    match choose(&facts, || probe_card(args.gpu)) {
-        Choice::Card => Ok(args.gpu),
-        Choice::Cpu(Some(line)) if global.verbose => {
-            eprintln!("{line}");
-            Ok(false)
-        }
-        Choice::Cpu(_) => Ok(false),
-        Choice::Refuse(msg) => Err(CliError::InvalidArgument(msg)),
+    let choice = choose(&facts, || probe_card(args.gpu));
+    let (use_gpu, line) = plan_choice(choice, global.quiet).map_err(CliError::InvalidArgument)?;
+    if let Some(line) = line {
+        eprintln!("{line}");
     }
+    Ok(use_gpu)
 }
 
 /// Run transcribe command
