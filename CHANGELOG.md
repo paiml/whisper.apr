@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- Beam search no longer returns a text cut off because of an unlikely early end. It stops after
+  `beam_size * patience` hypotheses have ended and compares them by the average log probability
+  of the tokens they added. (#197)
 - `--beam-size` above 1 decodes each hypothesis with its own cache. All shared one, so the search
   did not search. (#197)
 - English-only models (`*.en`) stop at their own end token on the CPU, and `<|endoftext|>` no longer
