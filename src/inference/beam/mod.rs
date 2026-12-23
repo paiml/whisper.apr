@@ -221,14 +221,17 @@ impl BeamSearchDecoder {
     /// The `beam_size` likeliest continuations of `hyp`.
     fn expand(&self, hyp: &Hypothesis, logits: &[f32], eot: u32) -> Vec<Hypothesis> {
         let log_probs = self.log_softmax(logits);
-        let child = |(token, log_prob): (u32, f32)| {
+        let child = |(token, _): (u32, f32)| {
             let mut tokens = hyp.tokens.clone();
             tokens.push(token);
+            let log_prob = log_probs.get(token as usize).copied().unwrap_or_default();
             let mut child = Hypothesis::new(tokens, hyp.score + log_prob);
             child.is_complete = token == eot;
             child
         };
-        let best = Self::top_k_indices(&log_probs, self.beam_size);
+        // Ranked by the logits: rounding can make two log probabilities equal
+        // that are not, and beam size 1 has to choose as greedy does.
+        let best = Self::top_k_indices(logits, self.beam_size);
         best.into_iter().map(child).collect()
     }
 
