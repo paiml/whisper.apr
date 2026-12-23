@@ -133,6 +133,11 @@ fn every_unread_option_is_refused_by_name() {
         &["--speed", "1.5"],
         &["--cache-dir", "x"],
         &["--zram-optimized"],
+        &["--lfm2-model", "x"],
+        &["--summary-output", "x"],
+        &["--summary-format", "text"],
+        &["--action-items"],
+        &["--key-points"],
     ];
     let accepted: Vec<_> = cases
         .iter()
@@ -164,6 +169,8 @@ fn options_that_have_their_effect_are_not_refused() {
         &["--temperature", "0.2", "--beam-size", "5"],
         &["--prompt", "x", "--hotwords", "x", "--beam-size", "5"],
         &["--language", "en", "--translate", "--profile"],
+        &["--summarize", "--lfm2-model", "x", "--summary-output", "x"],
+        &["--summarize", "--summary-format", "text"],
     ];
     for case in cases {
         let msg = run_error(missing, case);

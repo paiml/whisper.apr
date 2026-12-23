@@ -5,7 +5,7 @@
 //! what was run. Every option therefore either has its effect or is refused before any
 //! model is loaded.
 
-use super::args::{OutputFormatArg, TranscribeArgs};
+use super::args::{OutputFormatArg, SummarizeFormat, TranscribeArgs};
 use super::commands::{CliError, CliResult};
 use crate::TranscriptionResult;
 
@@ -21,6 +21,7 @@ const SAMPLES_PER_MS: usize = 16;
 /// temperature; a beam search does, so `--temperature` is refused only without one.
 fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
     let txt = args.format == OutputFormatArg::Txt;
+    let no_summary = !args.summarize;
     [
         ("--detect-language", args.detect_language),
         ("--offset-n", args.offset_n != 0),
@@ -64,6 +65,20 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ("--speed", (args.speed - 1.0).abs() > f32::EPSILON),
         ("--cache-dir", args.cache_dir.is_some()),
         ("--zram-optimized", args.zram_optimized),
+        (
+            "--lfm2-model without --summarize",
+            no_summary && args.lfm2_model.is_some(),
+        ),
+        (
+            "--summary-output without --summarize",
+            no_summary && args.summary_output.is_some(),
+        ),
+        (
+            "--summary-format without --summarize",
+            no_summary && args.summary_format != SummarizeFormat::Json,
+        ),
+        ("--action-items", args.action_items),
+        ("--key-points", args.key_points),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
