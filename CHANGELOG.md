@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- `--gpu` no longer loses the sentence that runs across a 30 s window edge. The CUDA pipeline had
+  its own window loop with a fixed 30 s step; it now runs the same loop as the CPU pipeline
+  (`WhisperApr::transcribe_windows`), which starts the next window at the last closed segment.
 - Long audio no longer repeats up to 5 s of words after a window: the next window starts where the
   last kept cue ends. The advance used to be capped at 25 s, also when a kept cue ended later.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
