@@ -244,19 +244,10 @@ fn cpu_multihead_attention(
 
 /// Test FIX 1: Verify GPU gemm produces correct output projection.
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_gemm_output_projection() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping GPU test");
-        return;
-    }
-
     // Load model
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     // Load model from file
     let bytes = std::fs::read(model_path).expect("Failed to read model file");
     let apr = crate::WhisperApr::load_from_apr(&bytes).expect("Failed to load model");
@@ -338,24 +329,10 @@ fn test_gpu_gemm_output_projection() {
 /// - SAMPLE: Token sampling
 /// - DECODE: Detokenization
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_inference_tracing() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping tracing test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Audio not found at {}, skipping test", audio_path);
-        return;
-    }
-
     // Load model
     let bytes = std::fs::read(model_path).expect("Failed to read model");
     let apr = crate::WhisperApr::load_from_apr(&bytes).expect("Failed to load model");
@@ -425,24 +402,10 @@ fn test_inference_tracing() {
 /// - CPU encoder: ~6.15s (98.7% of total time)
 /// - GPU encoder target: <300ms
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_encoder_performance() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping GPU encoder test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Audio not found at {}, skipping test", audio_path);
-        return;
-    }
-
     // Load model
     let bytes = std::fs::read(model_path).expect("Failed to read model");
     let apr = crate::WhisperApr::load_from_apr(&bytes).expect("Failed to load model");
@@ -529,18 +492,9 @@ fn test_gpu_encoder_performance() {
 /// - New path: 3 H2D (Q, K, V) + 1 D2H (output) = 4 total
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_resident_attention() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping GPU-resident attention test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     // Load model
     let bytes = std::fs::read(model_path).expect("Failed to read model");
     let apr = crate::WhisperApr::load_from_apr(&bytes).expect("Failed to load model");
@@ -590,11 +544,7 @@ fn test_gpu_resident_attention() {
             eprintln!("\n✓ GPU-Resident Attention Test PASSED");
             eprintln!("  Eliminated ~146 unnecessary transfers per attention!");
         }
-        Err(e) => {
-            eprintln!("GPU-resident attention failed: {}", e);
-            eprintln!("This may be expected if CUDA kernels have issues.");
-            eprintln!("Falling back to old gemm-per-head path is still available.");
-        }
+        Err(e) => panic!("GPU-resident attention failed: {e}"),
     }
 }
 
@@ -605,13 +555,9 @@ fn test_gpu_resident_attention() {
 /// garbage text within 10-20 tokens.
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card"]
 fn test_incremental_attention_numerical_parity() {
     use trueno_gpu::memory::resident::incremental_attention_gpu;
-
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping numerical parity test");
-        return;
-    }
 
     eprintln!("\n=== WAPR-PERF-013 Point 154: Numerical Parity Test ===");
 
@@ -676,18 +622,9 @@ fn test_incremental_attention_numerical_parity() {
 /// Tests: self-attention (GPU) + FFN (CPU) path.
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_decoder_block_smoke() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping GPU decoder block test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n=== WAPR-PERF-013 Point 155: GPU Decoder Block Smoke Test ===");
 
     // Load model
@@ -769,18 +706,9 @@ fn test_gpu_decoder_block_smoke() {
 /// GpuResidentTensor-based forward pass.
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_executor_vs_gpu_decoder_parity() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping executor parity test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n=== WAPR-PERF-014: Executor vs GPU Decoder Parity ===");
 
     // Load model for GPU path
@@ -875,24 +803,10 @@ fn test_executor_vs_gpu_decoder_parity() {
 /// This is the critical test for detecting accumulation drift.
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_vs_cpu_decoder_parity() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping parity test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Audio not found at {}, skipping test", audio_path);
-        return;
-    }
-
     eprintln!("\n=== WAPR-PERF-013 Point 156: GPU vs CPU Decoder Parity ===");
 
     // Load model (compute mel before converting to CUDA)
@@ -1027,24 +941,10 @@ fn test_gpu_vs_cpu_decoder_parity() {
 /// 2. Executor path (persistent compute_stream)
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_vs_executor_decode_benchmark() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping benchmark");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping benchmark", model_path);
-        return;
-    }
-
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Audio not found at {}, skipping benchmark", audio_path);
-        return;
-    }
-
     eprintln!("\n=== WAPR-PERF-014: GPU vs Executor Decode Benchmark ===");
 
     // Load audio and compute mel
@@ -1207,18 +1107,9 @@ fn test_gpu_vs_executor_decode_benchmark() {
 /// where numerical divergence begins.
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_decoder_step_diagnostic() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping diagnostic test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n=== WAPR-PERF-013 Point 156b: Step-by-step Divergence Diagnostic ===");
 
     // Load model
@@ -1693,21 +1584,12 @@ fn print_per_head_divergence(
 /// all decoder weights to CudaExecutor's weight_cache.
 #[test]
 #[cfg(feature = "cuda")]
+#[ignore = "needs an NVIDIA card and a whisper-tiny .apr model (WHISPER_MODEL_PATH)"]
 fn test_executor_weight_upload() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     // Load model
     let model_path = std::env::var("WHISPER_MODEL_PATH").unwrap_or_else(|_| {
         concat!(env!("CARGO_MANIFEST_DIR"), "/models/whisper-tiny.apr").to_string()
     });
-
-    if !std::path::Path::new(&model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
 
     let bytes = std::fs::read(&model_path).expect("Failed to read model file");
     let apr = crate::WhisperApr::load_from_apr(&bytes).expect("Failed to load model");
@@ -1809,20 +1691,11 @@ fn test_executor_weight_upload() {
 /// - `forward_decoder_block_gpu`: Standard implementation (CPU LN, mixed streams)
 /// - `forward_decoder_block_gpu_stream`: All-GPU with external stream
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_stream_decoder_block_parity() {
     use trueno_gpu::driver::CudaStream;
 
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-017: GPU Stream Decoder Block Parity Test");
     eprintln!("============================================================\n");
@@ -1912,18 +1785,9 @@ fn test_gpu_stream_decoder_block_parity() {
 /// Verifies encoder output stays on GPU for cross-attention.
 /// Includes warmup to measure true encoder performance after kernel compilation.
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_encode_gpu_resident() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-018: GPU-Resident Encoder Output Test");
     eprintln!("============================================================\n");
@@ -1993,18 +1857,9 @@ fn test_encode_gpu_resident() {
 /// Tests the complete encoder -> cross-attention K/V population -> decoder flow.
 /// Includes warmup to measure true performance after kernel compilation.
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_gpu_cross_attention_pipeline() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-018: GPU Cross-Attention Pipeline Test");
     eprintln!("============================================================\n");
@@ -2125,18 +1980,9 @@ fn test_gpu_cross_attention_pipeline() {
 /// Verifies that warmup() pre-compiles all kernels and subsequent
 /// operations run at full speed.
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_warmup_method() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {}, skipping test", model_path);
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-020: Warmup Method Test");
     eprintln!("============================================================\n");
@@ -2209,24 +2055,10 @@ fn test_warmup_method() {
 /// Compares CPU vs GPU at each step within a single encoder layer to
 /// isolate exactly which operation diverges.
 #[test]
+#[ignore = "needs an NVIDIA card and models/whisper-tiny.apr"]
 fn test_encoder_single_layer_step_by_step() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Model not found at {model_path}, skipping test");
-        return;
-    }
-
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Test audio not found at {audio_path}, skipping test");
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-023: Single Layer Step-by-Step (Tile Trace)");
     eprintln!("============================================================\n");
@@ -2256,6 +2088,7 @@ fn test_encoder_single_layer_step_by_step() {
     let cpu_conv_output = cuda_model
         .encoder
         .conv_frontend()
+        .expect("conv frontend")
         .forward(&mel)
         .expect("CPU conv");
     let seq_len = cpu_conv_output.len() / d_model;
@@ -2780,12 +2613,8 @@ fn test_encoder_single_layer_step_by_step() {
 /// Uses small known matrices to verify the weight transpose and GPU linear
 /// match CPU linear computation.
 #[test]
+#[ignore = "needs an NVIDIA card"]
 fn test_linear_weight_transpose_correctness() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-024: Weight Transpose & Linear Debug Test");
     eprintln!("============================================================\n");
@@ -2919,12 +2748,8 @@ fn test_linear_weight_transpose_correctness() {
 ///
 /// Tests with larger matrices that trigger the WMMA Tensor Core path.
 #[test]
+#[ignore = "needs an NVIDIA card"]
 fn test_wmma_gemm_correctness() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-025: WMMA FP16 GEMM Correctness Test");
     eprintln!("============================================================\n");
@@ -3039,12 +2864,8 @@ fn test_wmma_gemm_correctness() {
 
 /// WAPR-PERF-026: Test WMMA with encoder-like dimensions and random weights
 #[test]
+#[ignore = "needs an NVIDIA card"]
 fn test_wmma_encoder_like_dims() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-026: WMMA with Encoder-Like Dimensions");
     eprintln!("============================================================\n");
@@ -3187,12 +3008,8 @@ fn test_wmma_encoder_like_dims() {
 /// WAPR-PERF-027: Test multiple consecutive GEMM calls with different weights
 /// Hypothesis: First call succeeds, subsequent calls fail
 #[test]
+#[ignore = "needs an NVIDIA card"]
 fn test_wmma_multiple_consecutive_calls() {
-    if !CudaExecutor::is_available() {
-        eprintln!("CUDA not available, skipping test");
-        return;
-    }
-
     eprintln!("\n============================================================");
     eprintln!("WAPR-PERF-027: Multiple Consecutive WMMA GEMM Calls");
     eprintln!("============================================================\n");
