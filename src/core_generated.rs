@@ -3271,7 +3271,7 @@ impl WhisperApr {
             whisper: self,
             processor,
             options,
-            last_partial_text: String::new(),
+            push_state: StreamingPushState::default(),
         }
     }
 
@@ -3390,6 +3390,31 @@ impl PartialTranscriptionResult {
     }
 }
 
+/// Per-session state needed by `push_streaming_audio`.
+#[derive(Debug, Default)]
+pub(crate) struct StreamingPushState {
+    pub(crate) last_partial_text: String,
+}
+
+/// Shared push body for `StreamingSession` and `StreamingSessionWasm`.
+pub(crate) fn push_streaming_audio(
+    processor: &mut audio::StreamingProcessor,
+    state: &mut StreamingPushState,
+    audio: &[f32],
+    mut transcribe: impl FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+) -> WhisperResult<Option<PartialTranscriptionResult>> {
+    processor.push_audio(audio);
+    processor.process();
+    if let Some(partial_audio) = processor.get_partial() {
+        let result = transcribe(&partial_audio, false)?;
+        if result.text != state.last_partial_text {
+            result.text.clone_into(&mut state.last_partial_text);
+            return Ok(Some(result));
+        }
+    }
+    Ok(None)
+}
+
 /// Streaming transcription session (WAPR-101)
 ///
 /// Manages the streaming processor and provides partial results
@@ -3402,8 +3427,8 @@ pub struct StreamingSession<'a> {
     processor: audio::StreamingProcessor,
     /// Transcription options
     options: TranscribeOptions,
-    /// Last partial text (for deduplication)
-    last_partial_text: String,
+    /// Per-session push state
+    push_state: StreamingPushState,
 }
 
 impl StreamingSession<'_> {
@@ -3418,25 +3443,10 @@ impl StreamingSession<'_> {
     /// # Errors
     /// Returns error if transcription fails
     pub fn push(&mut self, audio: &[f32]) -> WhisperResult<Option<PartialTranscriptionResult>> {
-        self.processor.push_audio(audio);
-        self.processor.process();
-
-        // Check for partial result
-        if self.processor.has_partial() {
-            if let Some(partial_audio) = self.processor.get_partial() {
-                let result =
-                    self.whisper
-                        .transcribe_partial(&partial_audio, self.options.clone(), false)?;
-
-                // Deduplicate (don't return same text twice)
-                if result.text != self.last_partial_text {
-                    result.text.clone_into(&mut self.last_partial_text);
-                    return Ok(Some(result));
-                }
-            }
-        }
-
-        Ok(None)
+        let (whisper, opts) = (self.whisper, &self.options);
+        push_streaming_audio(&mut self.processor, &mut self.push_state, audio, |c, f| {
+            whisper.transcribe_partial(c, opts.clone(), f)
+        })
     }
 
     /// Check if a full chunk is ready
@@ -3472,7 +3482,7 @@ impl StreamingSession<'_> {
         let result = self
             .whisper
             .transcribe_partial(&chunk, self.options.clone(), true)?;
-        self.last_partial_text.clear();
+        self.push_state.last_partial_text.clear();
 
         Ok(result)
     }
@@ -3489,7 +3499,7 @@ impl StreamingSession<'_> {
             let result = self
                 .whisper
                 .transcribe_partial(&chunk, self.options.clone(), true)?;
-            self.last_partial_text.clear();
+            self.push_state.last_partial_text.clear();
             Ok(Some(result))
         } else {
             Ok(None)
@@ -3499,7 +3509,7 @@ impl StreamingSession<'_> {
     /// Reset the session state
     pub fn reset(&mut self) {
         self.processor.reset();
-        self.last_partial_text.clear();
+        self.push_state = StreamingPushState::default();
     }
 
     /// Get streaming processor state

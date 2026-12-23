@@ -1019,6 +1019,7 @@ mod tests {
 // =============================================================================
 
 use crate::audio::{ProcessorState, StreamingConfig, StreamingEvent, StreamingProcessor};
+use crate::core_generated::{push_streaming_audio, StreamingPushState};
 use crate::PartialTranscriptionResult;
 
 /// WASM-friendly streaming configuration
@@ -1713,7 +1714,7 @@ pub struct StreamingSessionWasm {
     whisper: WhisperApr,
     processor: StreamingProcessor,
     options: TranscribeOptions,
-    last_partial_text: String,
+    push_state: StreamingPushState,
 }
 
 #[wasm_bindgen]
@@ -1740,7 +1741,7 @@ impl StreamingSessionWasm {
             whisper: whisper.inner.clone(),
             processor,
             options: TranscribeOptions::default(),
-            last_partial_text: String::new(),
+            push_state: StreamingPushState::default(),
         }
     }
 
@@ -1753,26 +1754,13 @@ impl StreamingSessionWasm {
     /// Push audio samples and get partial result if available
     #[wasm_bindgen(js_name = pushAudio)]
     pub fn push_audio(&mut self, audio: &[f32]) -> Option<PartialTranscriptionResultWasm> {
-        self.processor.push_audio(audio);
-        self.processor.process();
-
-        // Check for partial result
-        if self.processor.has_partial() {
-            if let Some(partial_audio) = self.processor.get_partial() {
-                if let Ok(result) =
-                    self.whisper
-                        .transcribe_partial(&partial_audio, self.options.clone(), false)
-                {
-                    // Deduplicate
-                    if result.text != self.last_partial_text {
-                        self.last_partial_text.clone_from(&result.text);
-                        return Some(result.into());
-                    }
-                }
-            }
-        }
-
-        None
+        let (whisper, opts) = (&self.whisper, &self.options);
+        push_streaming_audio(&mut self.processor, &mut self.push_state, audio, |c, f| {
+            whisper.transcribe_partial(c, opts.clone(), f)
+        })
+        .ok()
+        .flatten()
+        .map(Into::into)
     }
 
     /// Check if a complete chunk is ready
@@ -1830,7 +1818,7 @@ impl StreamingSessionWasm {
             .transcribe_partial(&chunk, self.options.clone(), true)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-        self.last_partial_text.clear();
+        self.push_state.last_partial_text.clear();
         Ok(result.into())
     }
 
@@ -1842,7 +1830,7 @@ impl StreamingSessionWasm {
                 .whisper
                 .transcribe_partial(&chunk, self.options.clone(), true)
             {
-                self.last_partial_text.clear();
+                self.push_state.last_partial_text.clear();
                 return Some(result.into());
             }
         }
@@ -1853,7 +1841,7 @@ impl StreamingSessionWasm {
     #[wasm_bindgen]
     pub fn reset(&mut self) {
         self.processor.reset();
-        self.last_partial_text.clear();
+        self.push_state = StreamingPushState::default();
     }
 
     /// Set partial result threshold in seconds
