@@ -170,6 +170,9 @@ mod window_loop_tests;
 mod streaming_session_tests;
 
 #[cfg(test)]
+mod vad_steady_voice_tests;
+
+#[cfg(test)]
 mod warmup_tests;
 
 #[cfg(test)]
