@@ -5,9 +5,10 @@
 //! what was run. Every option therefore either has its effect or is refused before any
 //! model is loaded.
 
-use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
+use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs, TranslateArgs};
 use super::commands::{CliError, CliResult};
 use crate::format::ModelFamily;
+use crate::tokenizer::special_tokens::SpecialTokens;
 use crate::{TranscriptionResult, WhisperApr};
 
 /// Samples in one millisecond of 16 kHz audio.
@@ -156,12 +157,38 @@ pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) ->
     )))
 }
 
+/// Refuse `translate` options that have no effect, before any audio or model is loaded.
+///
+/// # Errors
+/// `InvalidArgument` when `--gpu` is set.
+pub(crate) fn reject_translate_options(args: &TranslateArgs) -> CliResult<()> {
+    if !args.gpu {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(
+        "--gpu not supported: translate runs on the CPU (whisper-apr#222). \
+         Remove --gpu, or use `transcribe --translate --gpu`."
+            .to_string(),
+    ))
+}
+
 /// Refuse a model that cannot translate.
 ///
 /// # Errors
 /// `InvalidArgument` when the model has no translation task.
-pub(crate) fn require_translation(_model: &WhisperApr) -> CliResult<()> {
-    Ok(())
+pub(crate) fn require_translation(model: &WhisperApr) -> CliResult<()> {
+    let config = model.config();
+    let can_translate = config.model_family == ModelFamily::Whisper
+        && SpecialTokens::from_vocab_size(config.n_vocab as usize)
+            .is_some_and(|specials| specials.is_multilingual);
+    if can_translate {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(
+        "this model cannot translate: it has no translation task. \
+         Use a multilingual Whisper model."
+            .to_string(),
+    ))
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one

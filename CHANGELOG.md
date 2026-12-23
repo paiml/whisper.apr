@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documentation they ran on the CPU. Use `WhisperCuda::transcribe_gpu`. (#202)
 
 ### Fixed
+- `translate` now loads the model chosen by `--model` or `--model-path` through the same loader as
+  `transcribe`, instead of running an empty tiny model. It refuses `--gpu` (not supported by
+  `translate`) and models that cannot translate (Moonshine and English-only Whisper). (#222)
 - `WhisperApr::detect_language` returns `["en"]` with empty probabilities on English-only models
   without running the model; they have no language tokens, so it used to read other tokens as
   languages. (#198)

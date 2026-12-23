@@ -532,7 +532,7 @@ pub struct TranslateArgs {
     #[arg(short = 'o', long, default_value = "txt")]
     pub format: OutputFormatArg,
 
-    /// Use GPU acceleration
+    /// Use GPU acceleration (not supported by translate; setting it is refused)
     #[arg(long)]
     pub gpu: bool,
 

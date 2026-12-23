@@ -42,8 +42,8 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_model_options, reject_unread_options, require_translation, select_range,
-    transcribe_range,
+    message_flags, reject_model_options, reject_translate_options, reject_unread_options,
+    require_translation, select_range, transcribe_range,
 };
 
 /// CLI error type
@@ -431,22 +431,22 @@ fn setup_thread_pool(threads: Option<u32>, use_gpu: bool, global: &Args) -> CliR
 /// Load the Whisper model, logging progress if verbose.
 ///
 /// Returns the loaded model and the time spent loading in milliseconds.
-fn load_model_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<(WhisperApr, f64)> {
-    if global.verbose {
-        if let Some(path) = &args.model_path {
+fn load_model_with_timing(
+    model: crate::cli::args::ModelSize,
+    model_path: Option<&Path>,
+    verbose: bool,
+) -> CliResult<(WhisperApr, f64)> {
+    if verbose {
+        if let Some(path) = model_path {
             eprintln!("[INFO] Loading model from: {}", path.display());
         } else {
-            eprintln!("[INFO] Loading model: {}", args.model);
+            eprintln!("[INFO] Loading model: {model}");
         }
     }
     let model_start = Instant::now();
 
-    let whisper = crate::cli::model_loader::load_or_download_model(
-        args.model,
-        args.model_path.as_deref(),
-        global.verbose,
-    )
-    .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    let whisper = crate::cli::model_loader::load_or_download_model(model, model_path, verbose)
+        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
 
     let model_load_ms = model_start.elapsed().as_secs_f64() * 1000.0;
     Ok((whisper, model_load_ms))
@@ -594,7 +594,8 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         select_range(&audio.samples, args.offset_t, args.duration)?.len() as f64 / 16000.0;
 
     // Load model
-    let (whisper, model_load_ms) = load_model_with_timing(&args, global)?;
+    let (whisper, model_load_ms) =
+        load_model_with_timing(args.model, args.model_path.as_deref(), global.verbose)?;
     timings.model_load_ms = model_load_ms;
     reject_model_options(&args, &whisper)?;
 
@@ -739,13 +740,8 @@ fn run_post_transcription_summary(
 
 /// Run translate command
 pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandResult> {
-    // Configure thread pool for parallel inference (§11.3.6 P.6)
-    let thread_count = configure_thread_pool(args.threads)
-        .map_err(|e| CliError::InvalidArgument(format!("Failed to configure threads: {e}")))?;
-
-    if global.verbose {
-        eprintln!("[INFO] Using {thread_count} thread(s) for inference");
-    }
+    reject_translate_options(&args)?;
+    setup_thread_pool(args.threads, false, global)?;
 
     // Validate input file exists
     if !args.input.exists() {
@@ -756,9 +752,11 @@ pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandRes
     let audio_data = fs::read(&args.input)?;
     let samples = load_audio_samples(&args.input, &audio_data)?;
 
-    // Create model and transcribe with translation task
-    let whisper = WhisperApr::tiny();
+    // Load model and refuse one that cannot translate
+    let (whisper, _) =
+        load_model_with_timing(args.model, args.model_path.as_deref(), global.verbose)?;
     require_translation(&whisper)?;
+
     let options = TranscribeOptions {
         language: None, // Auto-detect source language
         task: Task::Translate,
@@ -772,14 +770,13 @@ pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandRes
 
     // Format and output
     let format = convert_format_arg(args.format);
-    let output_text = format_output(&result, format);
-
-    if let Some(output_path) = args.output {
-        fs::write(&output_path, &output_text)?;
-    } else if !global.quiet {
-        print!("{output_text}");
-        io::stdout().flush()?;
-    }
+    write_transcription_output(
+        &result,
+        format,
+        args.output.as_deref(),
+        global,
+        !global.quiet,
+    )?;
 
     Ok(CommandResult::success(result.text))
 }
@@ -4983,6 +4980,26 @@ mod tests {
             Err(CliError::FileNotFound(_)) => {}
             _ => panic!("Expected FileNotFound error"),
         }
+    }
+
+    #[test]
+    fn test_run_translate_refuses_gpu_before_audio() {
+        let args = TranslateArgs {
+            input: "nonexistent.wav".into(),
+            model: ModelSize::Base,
+            model_path: None,
+            output: None,
+            format: OutputFormatArg::Txt,
+            gpu: true,
+            threads: None,
+        };
+        let err = run_translate(args, &default_global_args())
+            .expect_err("expected --gpu to be refused before audio lookup")
+            .to_string();
+        assert!(
+            err.contains("--gpu") && err.contains("not supported"),
+            "{err}"
+        );
     }
 
     // -------------------------------------------------------------------------
