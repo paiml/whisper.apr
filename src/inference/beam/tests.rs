@@ -471,3 +471,78 @@ fn property_beam_nbest_all_bounded() {
         );
     }
 }
+
+// =========================================================================
+// What the search returns on a stand-in decoder (#197)
+// =========================================================================
+
+/// The next token after each sequence of the stand-in decoder, as
+/// probabilities of the ids 0 (the end), 1, 2 and 3.
+type Table = fn(&[u32]) -> [f32; 4];
+
+/// The likelier first token (1) leads nowhere; the best sequence starts with 2.
+fn garden_path(tokens: &[u32]) -> [f32; 4] {
+    match tokens {
+        [9] => [0.0, 0.6, 0.4, 0.0],
+        [9, 1] => [0.0, 0.34, 0.33, 0.33],
+        [9, 2] => [0.0, 0.0, 0.05, 0.95],
+        _ => [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// Ending at once is unlikely; the likely sequence is three tokens long.
+fn early_end(tokens: &[u32]) -> [f32; 4] {
+    match tokens.len() {
+        1 => [0.1, 0.899, 0.001, 0.0],
+        2 | 3 => [0.0, 0.999, 0.001, 0.0],
+        _ => [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// The result of `decode` from `[9]`, and the sequences it asked logits for.
+fn pinned(beam: usize, table: Table) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let mut calls = Vec::new();
+    let logits_fn = |tokens: &[u32]| {
+        calls.push(tokens.to_vec());
+        Ok(table(tokens).map(f32::ln).to_vec())
+    };
+    let result = BeamSearchDecoder::new(beam, 8).decode(logits_fn, &[9], 0);
+    (result.expect("decode"), calls)
+}
+
+fn pinned_nbest(beam: usize, table: Table, n: usize) -> Vec<Vec<u32>> {
+    let logits_fn = |tokens: &[u32]| Ok(table(tokens).map(f32::ln).to_vec());
+    let result = BeamSearchDecoder::new(beam, 8).decode_nbest(logits_fn, &[9], 0, n);
+    result.expect("decode_nbest")
+}
+
+#[test]
+fn decode_on_a_garden_path() {
+    let (result, calls) = pinned(1, garden_path);
+    assert_eq!(result, [9, 1, 1, 0]);
+    assert_eq!(calls, [vec![9], vec![9, 1], vec![9, 1, 1]]);
+
+    let (result, calls) = pinned(3, garden_path);
+    assert_eq!(result, [9, 2, 3, 0]);
+    let order: [&[u32]; 6] = [&[9], &[9, 1], &[9, 2], &[9, 2, 3], &[9, 1, 1], &[9, 1, 2]];
+    assert_eq!(calls, order);
+}
+
+#[test]
+fn decode_with_an_early_end() {
+    let (result, calls) = pinned(2, early_end);
+    // Wrong (#197): the search stops because the early end beats the worst
+    // live hypothesis, and returns a text cut off before its end.
+    assert_eq!(result, [9, 1, 1]);
+    assert_eq!(calls, [vec![9], vec![9, 1]]);
+}
+
+#[test]
+fn decode_nbest_in_its_order() {
+    assert_eq!(
+        pinned_nbest(3, garden_path, 3),
+        [[9, 2, 3, 0], [9, 1, 1, 0], [9, 1, 2, 0]]
+    );
+    let early = pinned_nbest(2, early_end, 2);
+    assert_eq!(early, [vec![9, 1, 1, 1, 0], vec![9, 0]]);
+}
