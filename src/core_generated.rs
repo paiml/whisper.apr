@@ -4,13 +4,14 @@
 // Re-import crate modules for use in this module
 #[cfg(feature = "realizar-gpu")]
 use crate::cuda;
+use crate::decode_stats::{DecodedWindow, StatsRecorder, WindowStats};
 use crate::{
     audio, detection, error, format, inference, model, progress, timestamps, tokenizer, vad,
 };
 use aprender::format::AprV2DequantExt;
 pub use error::{WhisperError, WhisperResult};
 /// Log of the sum of exponentials, computed without overflow. `-inf` when empty or all masked.
-fn log_sum_exp(xs: &[f32]) -> f32 {
+pub(crate) fn log_sum_exp(xs: &[f32]) -> f32 {
     let max = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max.is_finite() {
         return max;
@@ -469,7 +470,7 @@ impl WhisperApr {
         &self,
         audio: &[f32],
         options: TranscribeOptions,
-    ) -> WhisperResult<TranscriptionResult> {
+    ) -> WhisperResult<DecodedWindow> {
         #[cfg(feature = "std")]
         let start_total = if options.profile {
             Some(std::time::Instant::now())
@@ -579,7 +580,7 @@ impl WhisperApr {
         // 5. Decode tokens
         #[cfg(feature = "std")]
         let start_dec = start_total.map(|_| std::time::Instant::now());
-        let tokens = self.decode(&audio_features, &initial_tokens, &options)?;
+        let (tokens, stats) = self.decode(&audio_features, &initial_tokens, &options)?;
         #[cfg(feature = "std")]
         let dec_ms = start_dec.map(|s| s.elapsed().as_secs_f64() * 1000.0);
 
@@ -703,12 +704,13 @@ impl WhisperApr {
         #[cfg(not(feature = "std"))]
         let profiling = None;
 
-        Ok(TranscriptionResult {
+        let result = TranscriptionResult {
             text,
             language,
             segments,
             profiling,
-        })
+        };
+        Ok(DecodedWindow { result, stats })
     }
 
     /// The audio windows `transcribe_windows` will hand to the encoder.
@@ -917,15 +919,16 @@ impl WhisperApr {
         "whisper-chunk-advance-v1",
         equation = "timeline_coverage"
     )]
-    pub(crate) fn transcribe_windows(
+    pub(crate) fn transcribe_windows<W: Into<DecodedWindow>>(
         audio: &[f32],
         options: &TranscribeOptions,
-        mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<TranscriptionResult>,
+        mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
     ) -> WhisperResult<TranscriptionResult> {
         // Audio that fits one window is decoded as it is. The decoder can still
         // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
         if audio.len() <= Self::CHUNK_SAMPLES {
-            let mut decoded = decode_window(audio, options)?;
+            let window = DecodedWindow::reported(decode_window(audio, options)?, 0.0, options);
+            let mut decoded = window.result;
             let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
             decoded.segments = if decoded.segments.is_empty() {
                 Self::untimed_cues(&decoded.text, audio_secs, 0.0)
@@ -959,12 +962,13 @@ impl WhisperApr {
                 break;
             }
 
+            let time_offset = offset as f32 / sample_rate;
             let decoded = decode_window(window, &window_options)?;
+            let decoded = DecodedWindow::reported(decoded, time_offset, &window_options).result;
 
             // Settle this window onto the timeline: drop the audio the earlier
             // windows already emitted (the overlap), and hand a segment cut at
             // the window edge to the next window.
-            let time_offset = offset as f32 / sample_rate;
             let window_secs = window.len() as f32 / sample_rate;
             if decoded.segments.is_empty() && !decoded.text.trim().is_empty() {
                 // No timestamps, so no cue boundary to start again from: the whole
@@ -1318,7 +1322,7 @@ impl WhisperApr {
         audio_features: &[f32],
         initial_tokens: &[u32],
         options: &TranscribeOptions,
-    ) -> WhisperResult<Vec<u32>> {
+    ) -> WhisperResult<(Vec<u32>, WindowStats)> {
         Self::decode_features(
             &self.decoder,
             &self.config,
@@ -1340,7 +1344,7 @@ impl WhisperApr {
         audio_features: &[f32],
         initial_tokens: &[u32],
         options: &TranscribeOptions,
-    ) -> WhisperResult<Vec<u32>> {
+    ) -> WhisperResult<(Vec<u32>, WindowStats)> {
         use std::cell::RefCell;
 
         let n_vocab = config.n_vocab as usize;
@@ -1381,6 +1385,9 @@ impl WhisperApr {
         // Pre-allocate decoder scratch buffers (PMAT-014 O1)
         let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
 
+        // No-speech probability (#187).
+        let recorder = RefCell::new(StatsRecorder::new(n_vocab));
+
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
             let seq_len = tokens.len();
             let already_processed = *processed_count.borrow();
@@ -1395,6 +1402,7 @@ impl WhisperApr {
                     &mut cache.borrow_mut(),
                     &mut scratch.borrow_mut(),
                 )?;
+                recorder.borrow_mut().fed(token, &logits);
             }
 
             *processed_count.borrow_mut() = seq_len;
@@ -1426,7 +1434,7 @@ impl WhisperApr {
         };
 
         // Choose decoding strategy
-        match options.strategy {
+        let tokens = match options.strategy {
             DecodingStrategy::Greedy => {
                 let decoder = inference::GreedyDecoder::new(max_tokens);
                 decoder.decode(logits_fn, initial_tokens, eot)
@@ -1447,7 +1455,10 @@ impl WhisperApr {
                     inference::GreedyDecoder::new(max_tokens).with_temperature(temperature);
                 decoder.decode(logits_fn, initial_tokens, eot)
             }
-        }
+        }?;
+
+        let stats = recorder.into_inner().stats();
+        Ok((tokens, stats))
     }
 
     /// Apply n-gram repetition suppression to logits
@@ -2772,7 +2783,7 @@ impl WhisperApr {
             let initial_tokens = self.get_initial_tokens(&language, options.task);
 
             // Decode
-            let tokens = self.decode(&audio_features, &initial_tokens, &options)?;
+            let (tokens, _) = self.decode(&audio_features, &initial_tokens, &options)?;
 
             // Extract segments
             let segments = self.segments_from_decode(&tokens);
@@ -2847,7 +2858,7 @@ impl WhisperApr {
         // Decode each encoder output
         for features in &encoder_outputs {
             let initial_tokens = self.get_initial_tokens(&language, options.task);
-            let tokens = self.decode(features, &initial_tokens, &options)?;
+            let (tokens, _) = self.decode(features, &initial_tokens, &options)?;
 
             let segments = self.segments_from_decode(&tokens);
 

@@ -3358,7 +3358,7 @@ impl WhisperCuda {
         &mut self,
         audio: &[f32],
         options: &TranscribeOptions,
-    ) -> WhisperResult<TranscriptionResult> {
+    ) -> WhisperResult<crate::decode_stats::DecodedWindow> {
         const N_FRAMES: usize = 3000;
         #[allow(non_snake_case)]
         let N_MELS = self.config.n_mels as usize;
@@ -3403,7 +3403,7 @@ impl WhisperCuda {
         // The encoder ran on the GPU; token generation is the same loop the CPU
         // pipeline uses (whisper.apr#103).
         self.tracer.start_step(TraceStep::LmHead);
-        let tokens = crate::WhisperApr::decode_features(
+        let (tokens, stats) = crate::WhisperApr::decode_features(
             &self.decoder,
             &self.config,
             specials.eot,
@@ -3433,12 +3433,13 @@ impl WhisperCuda {
 
         let segments = Self::build_segments(&tokens, n_vocab, &self.tokenizer);
 
-        Ok(TranscriptionResult {
+        let result = TranscriptionResult {
             text,
             language,
             segments,
             profiling: None,
-        })
+        };
+        Ok(crate::decode_stats::DecodedWindow { result, stats })
     }
 
     /// Select and run the encoder path based on environment variables.
