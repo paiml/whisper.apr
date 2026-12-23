@@ -8,16 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **BREAKING (build-only): `cli` is now in default features.** `cargo install whisper-apr` (and
-  `cargo install --path .` from a checkout) lands the `whisper-apr` binary on PATH without
-  requiring `--features cli`. Library-only consumers (e.g. WASM targets) should opt out with
-  `default-features = false` and pick the subset they need (e.g. `["std", "simd", "parallel"]`).
-  Closes [#55](https://github.com/paiml/whisper.apr/issues/55).
-- **BREAKING (target name): the `whisper-apr-cli` bin alias was removed.** Both targets pointed
-  at the same source file (`src/bin/whisper-apr-cli.rs`), generating a `cargo` build-target
-  collision warning and confusing users about which name to invoke. The canonical name is
-  `whisper-apr`, matching the crate name and `default-run`. Users invoking the old alias should
-  switch to the canonical name.
+- **BREAKING:** `realizar-inference` is no longer a default feature; name it to keep it (#150).
+- **BREAKING (library):** `TranscribeOptions` has a new field `repetition_penalty` (#107).
+- **BREAKING (library):** `SpecialTokens::for_vocab_size` panics on a vocabulary size other than
+  51864, 51865 and 51866; `try_for_vocab_size` returns an error instead (#108).
+- **BREAKING (library):** without `realizar-inference`, `run_rtf_benchmark` and
+  `run_rtf_benchmark_instrumented` are gone; they returned fixed, made-up timings (#150).
+- Dependency updates for security advisories, among them `zip` 2 to 9 (#122, #128, #150).
+- The nightly binary build is retired (#165).
 
 ### Fixed
 - `--gpu` no longer loses the sentence that runs across a 30 s window edge. The CUDA pipeline had
@@ -27,12 +25,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   last kept cue ends. The advance used to be capped at 25 s, also when a kept cue ended later.
 - No cue ends after the end of the audio, also for recordings shorter than 30 s. The text is the
   words of the kept cues.
-- `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
-  through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
-  `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but
-  it masked the structural error variants the test suite asserts on. Three latent
-  `test_load_audio_*` tests (no_extension / unsupported_format / unknown_extension) now pass
-  under the default lint config (#55).
+- Audio longer than 30 s failed with `sequence length 1750 exceeds max 1500`: each window was
+  35 s wide (#82).
+- Long audio lost stretches when the decoder ended a window early: the next window now starts no
+  later than the decode reached (#84).
+- Long audio decoded the overlap of two windows twice and joined cues that only touched (#105).
+- Whisper's timestamp rules apply to the decode; a window with trailing silence could give only
+  "." (#106).
+- The CUDA backend builds and transcribes: the encoder runs on the GPU, the tokens are generated on
+  the CPU. Without a CUDA device, `--gpu` is an error and does not run on the CPU (#103).
+- `transcribe --gpu` refuses before the upload when the free memory is too small (#145).
+- large-v3 and large-v3-turbo take their special token ids from their own vocabulary; translation
+  and timestamps used the ids of the smaller models (#108).
+- A default decode no longer applies a repetition penalty or a trigram block, which replaced common
+  words and dropped clauses (#107).
+- An APR1 model file is refused with a message that names the version, and a file whose checksum
+  does not match is refused (#94).
+- `convert --family whisper` and `model convert` refuse Whisper safetensors; they wrote a file that
+  did not validate (#113).
+- Speaker embedding with `XVector` or `EcapaTdnn` is an error; it silently used MFCC (#102).
 - `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
   the audio to transcribe, and cue times stay times in the input file (#154).
 - `transcribe` options that nothing reads (for example `--vad`, `--no-speech-thold`, `--best-of`)
@@ -53,10 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields `set`, `reference` and `reference_kind`.
 
 ### Added
-- `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
-  domain-specific vocabulary (e.g. `--hotwords "Databricks,PySpark,SparkSQL"`) without the
-  hallucination risk of `--prompt`. Safe with all model sizes including tiny/base. The existing
-  `HotwordBooster` engine applies logit biasing during decoding — this flag exposes it to CLI users.
+- `whisper-apr parity` takes `-l`/`--language` (default `en`) and runs both programs greedy, so
+  that they are compared like for like (#95).
+- `--repetition-penalty` turns on the repetition penalty and the trigram block (#107).
 - `whisper-apr score --reference <text|srt> --reference-kind <human-checked|agent-corrected|script|other-engine>`
   reports the total word error rate of `-f` against a reference, with the word rules in the help. The
   line also splits the errors into substituted, lost (in the reference only) and invented (in the scored
@@ -71,13 +81,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file that holds it (#182).
 
 ### Changed
-- `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
-  With these models, `--prompt` feeds forced decoder tokens via `<|startofprev|>`, causing a degenerate
-  loop during silence segments where the model regurgitates the prompt as literal subtitle text. Prefer
-  `--hotwords` for domain vocabulary biasing.
 - `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
   longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
   remove it, and it still exits non-zero if duplicates are found, as before (#201).
+
+## [0.3.3] - 2026-08-15
+
+The git tag `v0.3.3` is 24 commits later than this crate. Their changes are not in the 0.3.3 crate;
+they are listed under Unreleased.
+
+### Changed
+- The aprender crates move from 0.51 to 0.63 (#79).
 
 ## [0.3.2] - 2026-07-05
 
@@ -129,6 +143,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Eliminated the `quick-xml` `RUSTSEC-2026-0194` / `RUSTSEC-2026-0195` advisories at the source
   (they arrived transitively via `apr-cli`), rather than suppressing them in `audit.toml`.
 - Removed `panic = "abort"` from the release profile, restoring stack unwinding in release builds.
+
+## [0.3.0] - 2026-07-05
+
+Versions 0.2.5 to 0.3.0 had no section until now; only 0.2.7 and 0.3.0 have entries.
+
+### Changed
+- **BREAKING (build-only): `cli` is now in default features.** `cargo install whisper-apr` (and
+  `cargo install --path .` from a checkout) lands the `whisper-apr` binary on PATH without
+  requiring `--features cli`. Library-only consumers (e.g. WASM targets) should opt out with
+  `default-features = false` and pick the subset they need (e.g. `["std", "simd", "parallel"]`).
+  Closes [#55](https://github.com/paiml/whisper.apr/issues/55).
+- **BREAKING (target name): the `whisper-apr-cli` bin alias was removed.** Both targets pointed
+  at the same source file (`src/bin/whisper-apr-cli.rs`), generating a `cargo` build-target
+  collision warning and confusing users about which name to invoke. The canonical name is
+  `whisper-apr`, matching the crate name and `default-run`. Users invoking the old alias should
+  switch to the canonical name.
+
+### Fixed
+- `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
+  through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
+  `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but
+  it masked the structural error variants the test suite asserts on. Three latent
+  `test_load_audio_*` tests (no_extension / unsupported_format / unknown_extension) now pass
+  under the default lint config (#55).
+
+## [0.2.7] - 2026-03-16
+
+### Added
+- `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
+  domain-specific vocabulary (e.g. `--hotwords "Databricks,PySpark,SparkSQL"`) without the
+  hallucination risk of `--prompt`. Safe with all model sizes including tiny/base. The existing
+  `HotwordBooster` engine applies logit biasing during decoding — this flag exposes it to CLI users.
+
+### Changed
+- `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
+  With these models, `--prompt` feeds forced decoder tokens via `<|startofprev|>`, causing a degenerate
+  loop during silence segments where the model regurgitates the prompt as literal subtitle text. Prefer
+  `--hotwords` for domain vocabulary biasing.
+- `make install` prevents duplicate binary installs: removes stale copies outside `~/.cargo/bin/` before
+  install, verifies single binary post-install (exits non-zero if duplicates detected).
 
 ## [0.2.2] - 2025-01-26
 
