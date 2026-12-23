@@ -7,6 +7,7 @@ metadata:
     - "whisper.apr issue #84 (multi-second spans of speech silently dropped: 17.00->25.00 on a 52.58s recording, 36.00->50.00 plus a 4.96s tail on a 193.40s recording)"
     - "whisper.apr issue #82/#83 (window WIDTH; this contract is about window ADVANCE and is a different failure)"
     - "src/core_generated.rs WhisperApr::window_advance — single source of truth for the advance"
+    - "src/core_generated.rs WhisperApr::transcribe_windows — the one window loop; the CPU and the CUDA pipeline both call it"
     - "whisper.apr issues #82 and #105: the 5 s overlap (rule 002 up to 1.x) protected a word cut by the window edge while the step was constant. Since #105 a cue that reaches the edge is dropped and decoded again (rule 007), so the overlap only repeated kept words"
     - "OpenAI whisper transcribe(): seek advances to the last emitted timestamp, never by a constant stride"
 
@@ -27,11 +28,12 @@ equations:
       - "covered(S, w) <= w — a hallucinated over-long segment cannot inflate the advance past its own window"
   timeline_coverage:
     formula: "union over windows i of [offset_i, offset_i + covered_i] = [0, audio_len]"
-    domain: "the callers of transcribe_windows, over any audio longer than CHUNK_SAMPLES"
+    domain: "transcribe_windows, as called by WhisperApr::transcribe and WhisperCuda::transcribe_gpu, over any audio longer than CHUNK_SAMPLES"
     invariants:
       - "offset_{i+1} <= offset_i + covered_i — the emitted timeline has no hole"
       - "the last window's decoded span reaches audio_len (up to the 0.5s tail guard)"
       - "a segment cut by a window edge is decoded again by the next window and emitted once"
+      - "no backend steps through the audio itself"
       - "an error in one window is the result of the run — a transcript never has a silent hole"
   segment_placement:
     formula: "place(S, w_secs, t0) = { (max(s.start,0)+t0, min(s.end,w_secs)+t0) : s in S, s.start < w_secs }"
@@ -78,6 +80,10 @@ proof_obligations:
     property: "A failed window fails the run"
     formal: "(exists i: d(window_i) = Err) implies transcribe_windows(audio, o, d) = Err"
     applies_to: all
+  - type: invariant
+    property: "One window loop for every backend"
+    formal: "forall b in {CPU, CUDA}: transcribe_b(audio, o) = transcribe_windows(audio, o, d_b)"
+    applies_to: all
 
 falsification_tests:
   - id: FALSIFY-CHUNKGAP-001
@@ -114,12 +120,17 @@ falsification_tests:
     rule: "Every sentence is emitted once"
     test: "no_sentence_is_lost_at_a_window_edge"
     prediction: "verified"
-    if_fails: "A loop with a constant 30 s stride never decodes the sentence that runs across the window edge; the CUDA pipeline still has its own loop with a constant 30 s step and does not call transcribe_windows"
+    if_fails: "A loop with a constant 30 s stride never decodes the sentence that runs across the window edge; the CUDA pipeline did this until the loops were merged"
   - id: FALSIFY-CHUNKGAP-009
     rule: "A failed window fails the run"
     test: "a_failed_window_fails_the_run"
     prediction: "verified"
     if_fails: "The transcript is returned with the failed window missing and no error"
+  - id: FALSIFY-CHUNKGAP-010
+    rule: "One window loop for every backend"
+    test: "the_cuda_pipeline_uses_the_shared_window_loop"
+    prediction: "verified"
+    if_fails: "A backend has its own copy of the loop again, and a fix to one does not reach the other"
   - id: FALSIFY-CHUNKGAP-012
     rule: "The advance is the decoded span"
     test: "a_kept_cue_is_not_decoded_again"
@@ -145,6 +156,7 @@ qa_gate:
     - a_cue_kept_to_the_window_edge_is_said_once
     - a_silent_short_tail_ends_the_loop
     - a_failed_window_fails_the_run
+    - the_cuda_pipeline_uses_the_shared_window_loop
     - every_window_gets_the_options_and_fits_the_encoder
 
 kani_harnesses:

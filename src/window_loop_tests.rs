@@ -1,6 +1,6 @@
-//! The window loop `transcribe_windows`, which `WhisperApr::transcribe` calls (contract
-//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009 and 012).
-//! The CUDA pipeline still has its own loop.
+//! The window loop `transcribe_windows`, which `WhisperApr::transcribe` and
+//! `WhisperCuda::transcribe_gpu` call (contract
+//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009, 010 and 012).
 //!
 //! No model is loaded. The audio carries its own sample index, so the stand-in
 //! decoder below knows which window it was handed and can answer the way
@@ -230,4 +230,21 @@ fn a_failed_window_fails_the_run() {
         });
     assert!(out.is_err());
     assert_eq!(windows, 2, "no window runs after the failure");
+}
+
+/// FALSIFY-CHUNKGAP-010 — the CUDA pipeline had its own copy of the loop, so the
+/// fix for issue #84 never reached it. It needs a GPU to run, which CI does not
+/// have, so this reads the source: the pipeline calls the shared loop and does
+/// not step through the audio itself.
+#[test]
+fn the_cuda_pipeline_uses_the_shared_window_loop() {
+    let source = include_str!("cuda/impl_generated.rs");
+    assert!(
+        source.contains("WhisperApr::transcribe_windows("),
+        "the CUDA pipeline does not call the shared window loop"
+    );
+    assert!(
+        !source.contains("offset += "),
+        "the CUDA pipeline advances an audio offset itself"
+    );
 }

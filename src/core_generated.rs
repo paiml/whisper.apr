@@ -920,6 +920,11 @@ impl WhisperApr {
     /// backend. `decode_window` transcribes one window and returns its segments
     /// in window-local seconds.
     ///
+    /// The CPU and the CUDA pipeline each used to have their own loop. The CPU copy
+    /// was fixed for issues #84 and #105 and the CUDA copy was not: it kept a
+    /// constant 30 s stride and lost the speech between the last closed segment
+    /// and the window edge. There is one loop now, so there is one advance rule.
+    ///
     /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
     /// the encoder accepts at most 1500 frames (30 s).
     ///
