@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- Long audio no longer repeats up to 5 s of words after a window: the next window starts where the
+  last kept cue ends. The advance used to be capped at 25 s, also when a kept cue ended later.
 - `load_audio_samples` now preserves `CliError::UnsupportedFormat` and `CliError::NotImplemented`
   through the symphonia → ffmpeg fallback chain, instead of wrapping every failure as
   `InvalidArgument`. The fallback was added later for HE-AAC codecs symphonia can't handle, but
