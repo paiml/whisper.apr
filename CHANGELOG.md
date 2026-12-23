@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch to the canonical name.
 
 ### Fixed
+- `--beam-size 1` chooses the same tokens as greedy decoding. Rounding could make it choose
+  others. (#197)
 - Beam search holds the cross-attention data of the audio once, not once for every hypothesis.
   `DecoderKVCache::cross_attn_cache` now holds each layer in an `Arc`. (#197)
 - Beam search no longer returns a text cut off because of an unlikely early end. It stops after
