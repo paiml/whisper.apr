@@ -32,6 +32,7 @@ use crate::model::lfm2::layer::LayerNormNoBias;
 use crate::model::lfm2::rope::{RopeConfig, RotaryEmbedding};
 use crate::model::moonshine::MoonshineDecoderBlock;
 use crate::model::{AttentionType, ModelConfig, MultiHeadAttention, PositionalEncoding};
+use std::sync::Arc;
 use trueno::Matrix;
 
 #[cfg(feature = "realizar-inference")]
@@ -659,8 +660,9 @@ pub struct DecoderKVCache {
     /// Self-attention KV caches (one per layer)
     pub self_attn_cache: Vec<LayerKVCache>,
     /// Cross-attention KV caches (one per layer)
-    /// Note: Cross-attention K/V only needs to be computed once per encoder output
-    pub cross_attn_cache: Vec<LayerKVCache>,
+    /// Note: Cross-attention K/V only needs to be computed once per encoder output,
+    /// so a clone of this cache reads the same copy (#197)
+    pub cross_attn_cache: Vec<Arc<LayerKVCache>>,
     /// Number of layers
     pub n_layers: usize,
     /// Model dimension
@@ -681,7 +683,8 @@ impl DecoderKVCache {
             .map(|_| LayerKVCache::new(d_model, max_len))
             .collect();
         let cross_attn_cache = (0..n_layers)
-            .map(|_| LayerKVCache::new(d_model, max_len * 4)) // Cross-attention can be longer
+            // Cross-attention can be longer
+            .map(|_| Arc::new(LayerKVCache::new(d_model, max_len * 4)))
             .collect();
 
         Self {
@@ -712,7 +715,7 @@ impl DecoderKVCache {
             .map(|_| LayerKVCache::new(kv_dim, max_len))
             .collect();
         let cross_attn_cache = (0..n_layers)
-            .map(|_| LayerKVCache::new(kv_dim, max_len * 4))
+            .map(|_| Arc::new(LayerKVCache::new(kv_dim, max_len * 4)))
             .collect();
 
         Self {
@@ -744,7 +747,7 @@ impl DecoderKVCache {
             cache.clear();
         }
         for cache in &mut self.cross_attn_cache {
-            cache.clear();
+            Arc::make_mut(cache).clear();
         }
         self.cross_attn_cached = false;
         self.seq_position = 0;
@@ -979,7 +982,7 @@ impl StreamingKVCache {
             cache.reset();
         }
         for cache in &mut self.inner.cross_attn_cache {
-            cache.reset();
+            Arc::make_mut(cache).reset();
         }
         self.inner.cross_attn_cached = false;
         // Keep total_tokens and slide_count for statistics
@@ -3133,7 +3136,7 @@ impl Decoder {
                 .cross_attn
                 .w_v()
                 .forward_simd(encoder_output, enc_len)?;
-            cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
+            Arc::make_mut(&mut cache.cross_attn_cache[layer_idx]).append(&k_enc, &v_enc)?;
 
             block
                 .cross_attn
@@ -3409,7 +3412,7 @@ impl Decoder {
                 .cross_attn
                 .w_v()
                 .forward_simd(encoder_output, enc_len)?;
-            cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
+            Arc::make_mut(&mut cache.cross_attn_cache[layer_idx]).append(&k_enc, &v_enc)?;
 
             // Compute Q projection for current query
             let q = block.cross_attn.w_q().forward_simd(&normed, 1)?;
@@ -3495,7 +3498,7 @@ impl Decoder {
                 .cross_attn
                 .w_v()
                 .forward_simd(encoder_output, enc_len)?;
-            cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
+            Arc::make_mut(&mut cache.cross_attn_cache[layer_idx]).append(&k_enc, &v_enc)?;
 
             // Compute Q projection for current query
             let q = block.cross_attn.w_q().forward_simd(&normed, 1)?;
@@ -3933,7 +3936,8 @@ impl Decoder {
                     .cross_attn
                     .w_v()
                     .forward_simd(&encoder_outputs[i], enc_len)?;
-                item_cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
+                Arc::make_mut(&mut item_cache.cross_attn_cache[layer_idx])
+                    .append(&k_enc, &v_enc)?;
                 self.compute_attention_cached(&block.cross_attn, q_i, &k_enc, &v_enc)?
             } else {
                 let k_cached = item_cache.cross_attn_cache[layer_idx].get_key();
@@ -5520,7 +5524,7 @@ mod tests {
         cache.self_attn_cache[0]
             .append(&[1.0; 8], &[2.0; 8])
             .expect("append");
-        cache.cross_attn_cache[0]
+        Arc::make_mut(&mut cache.cross_attn_cache[0])
             .append(&[1.0; 8], &[2.0; 8])
             .expect("append");
         cache.cross_attn_cached = true;

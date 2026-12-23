@@ -12,6 +12,21 @@ fn decoder() -> Decoder {
         n_text_layer: 2,
         ..ModelConfig::tiny()
     });
+    // The weights start at zero: give every token its own.
+    for (i, weight) in decoder.token_embedding_mut().iter_mut().enumerate() {
+        *weight = (i % 7) as f32 - 3.0;
+    }
+    for block in decoder.blocks_mut() {
+        for (i, weight) in block
+            .self_attn_mut()
+            .w_k_mut()
+            .weight
+            .iter_mut()
+            .enumerate()
+        {
+            *weight = (i % 3) as f32 - 0.5;
+        }
+    }
     decoder.finalize_weights();
     decoder
 }
