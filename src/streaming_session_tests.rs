@@ -2,8 +2,9 @@
 
 #![allow(clippy::expect_used)]
 
-use crate::audio::{StreamingConfig, StreamingProcessor};
+use crate::audio::{ProcessorState, StreamingConfig, StreamingProcessor};
 use crate::core_generated::{drain_streaming, push_streaming_audio, StreamingPushState};
+use crate::inference::{StreamingConfig as TrConfig, StreamingTranscriber};
 use crate::{PartialTranscriptionResult, WhisperError};
 
 const RATE: usize = 16_000;
@@ -146,4 +147,89 @@ fn partial_decode_error_loses_no_audio() {
     .expect("push")
     .expect("completed chunk");
     assert!(res.is_final && res.text == "full" && got_len == 48_000);
+}
+
+fn vad_speech(overlap: f32) -> StreamingProcessor {
+    let cfg = StreamingConfig::with_sample_rate(RATE as u32).chunk_overlap(overlap);
+    let mut proc = StreamingProcessor::new(cfg);
+    let k = core::f32::consts::TAU * 1000.0 / RATE as f32;
+    let mut audio = vec![0.0_f32; 5 * FRAME];
+    audio.extend((0..30 * FRAME).map(|i| 0.5 * (k * i as f32).sin()));
+    proc.push_audio(&audio);
+    proc.process();
+    assert_eq!(proc.state(), ProcessorState::AccumulatingSpeech, "VAD");
+    proc
+}
+
+#[test]
+fn short_utterance_after_pause_becomes_ready() {
+    let mut proc = vad_speech(1.0);
+    proc.push_audio(&[0.0_f32; 50 * FRAME]);
+    proc.process();
+    assert!(proc.has_chunk(), "short speech must not be discarded");
+    let chunk = proc.get_chunk().expect("short speech chunk");
+    assert!(chunk.iter().any(|&s| s.abs() > 0.4));
+}
+
+#[test]
+fn flush_reads_input_buffer_when_chunk_buffer_is_empty() {
+    let (mut proc, _) = session(10.0, 10.0);
+    proc.push_audio(&[0.5_f32; 5 * FRAME]);
+    let chunk = proc.flush().expect("flush must read input_buffer first");
+    assert_eq!(chunk.iter().filter(|&&s| s == 0.5).count(), 5 * FRAME);
+}
+
+#[test]
+fn flush_returns_speech_shorter_than_two_overlaps() {
+    let mut cfg = StreamingConfig::custom_latency(30.0, 1.0, 0, 10.0).without_vad();
+    cfg.input_sample_rate = RATE as u32;
+    let mut proc = StreamingProcessor::new(cfg);
+    proc.push_audio(&[0.5_f32; 10 * FRAME]);
+    proc.process();
+    let chunk = proc.flush().expect("flush must keep chunks under 2 s");
+    assert_eq!(chunk.iter().filter(|&&s| s == 0.5).count(), 10 * FRAME);
+}
+
+#[test]
+fn flush_includes_sub_frame_rest_for_speech_or_no_vad() {
+    let (mut proc, _) = session(1.5, 5.0);
+    proc.push_audio(&[0.5_f32; FRAME + 200]);
+    proc.process();
+    let chunk = proc.flush().expect("flush with sub-frame rest");
+    assert_eq!(chunk.iter().filter(|&&s| s == 0.5).count(), FRAME + 200);
+    proc.push_audio(&[0.5_f32; 200]);
+    let bare = proc.flush().expect("bare sub-frame rest");
+    assert_eq!(bare.iter().filter(|&&s| s == 0.5).count(), 200);
+    let mut proc = vad_speech(0.0);
+    proc.push_audio(&[0.75_f32; 200]);
+    let chunk = proc.flush().expect("VAD speech + sub-frame rest");
+    assert_eq!(chunk.iter().filter(|&&s| s == 0.75).count(), 200);
+}
+
+#[test]
+fn flush_does_not_cut_chunk_longer_than_chunk_samples() {
+    let (mut proc, _) = session(0.25, 2.0);
+    let mut audio = vec![0.5_f32; 4_000];
+    audio.resize(9 * FRAME, 0.75);
+    proc.push_audio(&audio);
+    proc.process();
+    let chunk = proc.flush().expect("flush");
+    assert_eq!(chunk.len(), 9 * FRAME);
+    assert_eq!(chunk.iter().filter(|&&s| s == 0.75).count(), 320);
+}
+
+#[test]
+fn streaming_transcriber_finalize_drains_all_buffered_chunks() {
+    let mut audio = StreamingConfig::custom_latency(0.25, 0.0, 0, 2.0).without_vad();
+    audio.input_sample_rate = RATE as u32;
+    let mut tr = StreamingTranscriber::new(TrConfig {
+        audio,
+        ..Default::default()
+    });
+    tr.push_audio(&[0.1_f32; 25 * FRAME]);
+    tr.process().expect("first chunk");
+    assert_eq!(tr.chunk_index(), 1);
+    tr.finalize().expect("finalize");
+    assert!(tr.stats().buffer_fill == 0.0 && tr.chunk_progress() == 0.0);
+    assert!(tr.chunk_index() >= 2);
 }
