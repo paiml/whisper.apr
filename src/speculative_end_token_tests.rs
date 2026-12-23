@@ -45,3 +45,23 @@ fn a_multilingual_model_does_not_end_at_the_english_end_token() {
         assert!(tokens.len() > 2, "n_vocab {n_vocab}: {tokens:?}");
     }
 }
+
+/// A draft of the same size is what `generated` runs with.
+#[test]
+fn a_draft_of_another_vocabulary_is_refused() {
+    let small = |n_vocab| {
+        Decoder::new(&ModelConfig {
+            n_vocab,
+            n_text_state: 4,
+            n_text_head: 1,
+            n_text_layer: 0,
+            ..ModelConfig::tiny()
+        })
+    };
+    let config = Default::default();
+    for (target, draft) in [(51864, 51865), (51865, 51864)] {
+        let run = small(target).generate_speculative(&small(draft), &[0.0; 4], &[1], &config);
+        let text = run.expect_err("two vocabularies").to_string();
+        assert!(text.contains("51864") && text.contains("51865"), "{text}");
+    }
+}
