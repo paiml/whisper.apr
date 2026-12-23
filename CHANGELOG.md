@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it masked the structural error variants the test suite asserts on. Three latent
   `test_load_audio_*` tests (no_extension / unsupported_format / unknown_extension) now pass
   under the default lint config (#55).
+- `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
+  the audio to transcribe, and cue times stay times in the input file (#154).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts

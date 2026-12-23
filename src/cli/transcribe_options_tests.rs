@@ -1,0 +1,97 @@
+//! Falsifiers for the `transcribe` audio range. No model file is needed.
+//!
+//! The range tests decode with a stand-in that hears one word per second of audio, numbered
+//! by the sample values, so a wrong range or shift shows up in the words or cue times.
+
+use super::*;
+use crate::cli::args::{Args, Command, TranscribeArgs};
+use crate::cli::commands::run_transcribe;
+use crate::Segment;
+use std::path::Path;
+
+const SECOND: usize = 16_000;
+
+/// Audio in which every sample of second `n` has the value `n`.
+fn counted_audio(secs: usize) -> Vec<f32> {
+    (0..secs * SECOND).map(|i| (i / SECOND) as f32).collect()
+}
+
+/// One cue per second, on the time line of the samples it was given.
+#[rustfmt::skip]
+fn hear(samples: &[f32]) -> CliResult<TranscriptionResult> {
+    let cue = |(i, second): (usize, &[f32])| Segment {
+        start: i as f32, end: i as f32 + second.len() as f32 / SECOND as f32,
+        text: format!("word{}", second[0]), tokens: Vec::new(),
+    };
+    let segments: Vec<Segment> = samples.chunks(SECOND).enumerate().map(cue).collect();
+    let text = segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+    Ok(TranscriptionResult { text, language: "en".to_string(), segments, profiling: None })
+}
+
+#[rustfmt::skip]
+fn cues(offset_ms: u32, duration_ms: u32) -> Vec<(String, f32, f32)> {
+    let result = transcribe_range(&counted_audio(10), offset_ms, duration_ms, hear);
+    let segments = result.expect("range inside the audio").segments;
+    segments.into_iter().map(|s| (s.text, s.start, s.end)).collect()
+}
+
+/// One second of silence: 16 kHz, mono, 16-bit PCM.
+#[rustfmt::skip] // one header chunk per group
+fn one_second_wav() -> Vec<u8> {
+    let data = 2 * SECOND as u32;
+    let mut wav = [
+        &b"RIFF"[..], &(36 + data).to_le_bytes(), b"WAVEfmt ", &16_u32.to_le_bytes(),
+        &[1, 0, 1, 0], &16_000_u32.to_le_bytes(), &32_000_u32.to_le_bytes(),
+        &[2, 0, 16, 0], b"data", &data.to_le_bytes(),
+    ].concat();
+    wav.resize(44 + data as usize, 0);
+    wav
+}
+
+#[rustfmt::skip]
+fn run_error(input: &Path, extra: &[&str]) -> String {
+    let mut argv = vec!["transcribe", "-f", input.to_str().expect("utf-8 path")];
+    argv.extend_from_slice(extra);
+    let args = <TranscribeArgs as clap::Parser>::try_parse_from(argv).expect("parse transcribe args");
+    let global = Args { command: Command::Tui, verbose: false, quiet: true,
+                        json: false, trace: None, no_color: false };
+    match run_transcribe(args, &global) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("expected an error for {extra:?}"),
+    }
+}
+
+/// FALSIFY-TOPT-001
+#[test]
+#[rustfmt::skip]
+fn offset_and_duration_select_the_range_and_keep_file_time() {
+    let expected = vec![("word3".to_string(), 3.0, 4.0), ("word4".to_string(), 4.0, 5.0)];
+    assert_eq!(cues(3_000, 2_000), expected);
+}
+
+#[test]
+fn a_part_second_offset_is_not_rounded() {
+    let first = cues(2_500, 1_000).remove(0);
+    assert_eq!(first, ("word2".to_string(), 2.5, 3.5));
+}
+
+#[test]
+fn no_range_is_the_whole_audio_and_a_long_duration_stops_at_the_end() {
+    assert_eq!(cues(0, 0).len(), 10);
+    assert_eq!(cues(0, u32::MAX).len(), 10);
+    assert_eq!(cues(9_000, 60_000), vec![("word9".to_string(), 9.0, 10.0)]);
+}
+
+/// FALSIFY-TOPT-002: checked before the model is loaded, so no model is needed to see it.
+#[test]
+#[rustfmt::skip]
+fn an_offset_past_the_end_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let wav = dir.path().join("one-second.wav");
+    std::fs::write(&wav, one_second_wav()).expect("write wav");
+    let at = |ms: &str| run_error(&wav, &["--model-path", "/nonexistent/model.apr", "--offset-t", ms]);
+    let msg = at("5000");
+    assert!(msg.contains("--offset-t 5000"), "{msg}");
+    let msg = at("500");
+    assert!(!msg.contains("--offset-t"), "a valid offset was refused: {msg}");
+}
