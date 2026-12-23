@@ -516,6 +516,33 @@ fn set_comments_and_blank_lines_are_ignored() {
 }
 
 #[test]
+fn set_list_with_byte_order_mark_gives_the_same_rows() {
+    let dir = set_dir("bom");
+    write_file(&dir, "a.txt", "one two three");
+    for list in ["a.txt\ta.txt\n", "# header\na.txt\ta.txt\n"] {
+        let plain = run_set_list(&dir, list).expect("run").message;
+        let marked = run_set_list(&dir, &format!("\u{feff}{list}")).expect("marked");
+        assert_eq!(marked.message, plain);
+    }
+}
+
+#[test]
+fn set_missing_or_unreadable_file_names_the_row() {
+    let dir = set_dir("row");
+    write_file(&dir, "a.txt", "one two three");
+    // Not UTF-8, so it exists and cannot be read as text
+    fs::write(dir.join("binary.txt"), [0xff, 0x00]).expect("write");
+    for file in ["gone.txt", "binary.txt"] {
+        for row in [format!("{file}\ta.txt"), format!("a.txt\t{file}")] {
+            let list = format!("# header\n{row}\n");
+            let error = run_set_list(&dir, &list).expect_err("error").to_string();
+            assert!(error.contains(file), "{error}");
+            assert!(error.contains("list.tsv line 2"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn set_bad_line_names_its_line_number() {
     let dir = set_dir("columns");
     let err = run_set_list(&dir, "a.txt\tb.txt\textra\n").expect_err("error");
