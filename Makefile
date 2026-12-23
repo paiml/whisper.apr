@@ -515,6 +515,12 @@ install: ## Install whisper-apr binary via cargo install
 		echo "WARNING: another whisper-apr is in your PATH: $$bin"; \
 		echo "  To remove it: rm '$$bin'"; \
 	done
+	@# Verify single install, after it
+	@if [ "$$(which -a whisper-apr 2>/dev/null | sort -u | wc -l)" -gt 1 ]; then \
+		echo "ERROR: the install went through, but multiple whisper-apr are in your PATH:"; \
+		which -a whisper-apr | sort -u; \
+		exit 1; \
+	fi
 
 smoke-test: ## Quick smoke test via cargo run (no install required)
 	@echo "🔥 Smoke test (cargo run)..."
