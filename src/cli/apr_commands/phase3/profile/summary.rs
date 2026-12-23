@@ -47,7 +47,7 @@ impl ProfileSummary<'_> {
             brick_json,
             hw_json,
             self.avg_rtf,
-            serde_json::json!(self.avg_tokens),
+            self.avg_tokens,
             self.text.replace('"', "\\\"")
         )
     }
@@ -111,15 +111,15 @@ impl ProfileSummary<'_> {
             concat!(
                 "{{\"name\":\"decoder\",\"cat\":\"apr_profile\",\"ph\":\"X\",",
                 "\"ts\":{:.0},\"dur\":{:.0},\"pid\":1,\"tid\":1,",
-                "\"args\":{{\"tokens\":{},\"ms_per_token\":{}}}}}"
+                "\"args\":{{\"tokens\":{},\"ms_per_token\":{:.1}}}}}"
             ),
             ts_us,
             dec_dur,
-            serde_json::json!(self.avg_tokens),
-            match self.avg_tokens {
-                Some(0) => "0.0".to_string(),
-                Some(n) => format!("{:.1}", self.avg_dec / n as f64),
-                None => "null".to_string(),
+            self.avg_tokens,
+            if self.avg_tokens > 0 {
+                self.avg_dec / self.avg_tokens as f64
+            } else {
+                0.0
             }
         ));
 
@@ -392,12 +392,11 @@ fn print_decoder_and_totals(s: &ProfileSummary<'_>, args: &AprProfileArgs) {
     println!("  Total         {:>8.1}    100.0%", s.avg_total);
     println!();
     println!("  RTF:    {:.2}x", s.avg_rtf);
-    let tok = s.avg_tokens.map(|n| n.to_string());
-    println!("  Tokens: {}", tok.as_deref().unwrap_or("not counted"));
-    if let Some(counted_tokens) = s.avg_tokens.filter(|&n| args.per_token && n > 0) {
+    println!("  Tokens: {}", s.avg_tokens);
+    if args.per_token && s.avg_tokens > 0 {
         println!(
             "  ms/token (decode): {:.1}",
-            s.avg_dec / counted_tokens as f64
+            s.avg_dec / s.avg_tokens as f64
         );
     }
     println!("  Text:   \"{}\"", s.text.trim());
