@@ -4086,3 +4086,7 @@ impl WhisperCuda {
         Ok(hidden)
     }
 }
+
+#[cfg(test)]
+#[path = "tests_generated.rs"]
+mod tests_generated;

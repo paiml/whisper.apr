@@ -108,7 +108,7 @@ enum DecodeBackend {
 /// Run a timed decode loop using the specified backend, returning tokens and elapsed time.
 #[cfg(feature = "cuda")]
 fn benchmark_decode_loop(
-    cuda_model: &mut crate::cuda::CudaWhisperApr,
+    cuda_model: &mut WhisperCuda,
     encoder_output: &[f32],
     initial_tokens: &[u32],
     num_decode_tokens: usize,
@@ -145,8 +145,8 @@ fn benchmark_decode_loop(
 /// Benchmark CUDA graph replay vs direct execution for cross-attention decoder
 #[cfg(feature = "cuda")]
 fn benchmark_graph_vs_direct(
-    cuda_model: &mut crate::cuda::CudaWhisperApr,
-    enc_gpu: &[f32],
+    cuda_model: &mut WhisperCuda,
+    enc_gpu: &GpuResidentTensor<f32>,
     token_embedding: &[f32],
     enc_seq_len: usize,
     n_layers: u32,
@@ -2823,8 +2823,8 @@ fn test_gpu_stream_decoder_multi_iteration() {
 fn benchmark_captured_graph(
     graph: &trueno_gpu::driver::CudaGraph,
     stream: &trueno_gpu::driver::CudaStream,
-    cuda_model: &mut CudaWhisperApr,
-    x_gpu: &GpuResidentTensor,
+    cuda_model: &mut WhisperCuda,
+    x_gpu: &GpuResidentTensor<f32>,
 ) {
     match graph.instantiate() {
         Ok(exec) => {
