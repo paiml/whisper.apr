@@ -166,4 +166,7 @@ fn beam_size_one_is_greedy_token_by_token_with_a_prompt() {
     assert!(greedy.len() > 3, "too short to tell: {greedy:?}");
     assert_eq!(beam, greedy);
     assert_eq!(beam_stats.no_speech_prob, stats.no_speech_prob);
+    let (a, b) = (beam_stats.avg_logprob, stats.avg_logprob);
+    let close = a.zip(b).is_some_and(|(a, b)| (a - b).abs() < 1e-4);
+    assert!(close, "average log probability: beam {a:?}, greedy {b:?}");
 }

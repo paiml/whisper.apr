@@ -546,3 +546,46 @@ fn decode_nbest_in_its_order() {
     let early = pinned_nbest(2, early_end, 2);
     assert_eq!(early, [vec![9, 1, 1, 1, 0], vec![9, 0]]);
 }
+
+// =========================================================================
+// One decoder state per hypothesis (#197)
+// =========================================================================
+
+/// Decode with a stand-in decoder that keeps the tokens it was fed, as a KV
+/// cache does. Returns the result and every call whose cache did not hold
+/// exactly the tokens of the hypothesis.
+fn decode_cached(beam: usize, table: Table) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let mut mixed = Vec::new();
+    let logits_fn = |cache: &mut Vec<u32>, tokens: &[u32]| {
+        let new = tokens.get(cache.len()..).unwrap_or_default();
+        let fed = !new.is_empty();
+        cache.extend_from_slice(new);
+        if cache.as_slice() != tokens {
+            mixed.push(tokens.to_vec());
+        }
+        // Nothing fed, no logits: as `WhisperApr::decode_features` does it.
+        let logits = table(cache).map(|p| if fed { p.ln() } else { f32::NEG_INFINITY });
+        Ok(logits.to_vec())
+    };
+    let decoder = BeamSearchDecoder::new(beam, 8);
+    let result = decoder.decode_with_state(Vec::new(), logits_fn, &[9], 0);
+    (result.expect("decode").0, mixed)
+}
+
+#[test]
+fn every_hypothesis_sees_its_own_tokens_and_the_best_path_wins() {
+    let (result, mixed) = decode_cached(3, garden_path);
+    assert_eq!(mixed, Vec::<Vec<u32>>::new(), "caches were mixed");
+    assert_eq!(result, [9, 2, 3, 0]);
+}
+
+#[test]
+fn beam_size_one_is_greedy() {
+    for table in [garden_path as Table, early_end] {
+        let (result, mixed) = decode_cached(1, table);
+        let logits_fn = |tokens: &[u32]| Ok(table(tokens).map(f32::ln).to_vec());
+        let greedy = crate::inference::GreedyDecoder::new(8).decode(logits_fn, &[9], 0);
+        assert_eq!(mixed, Vec::<Vec<u32>>::new(), "caches were mixed");
+        assert_eq!(result, greedy.expect("greedy"));
+    }
+}

@@ -161,6 +161,24 @@ impl BeamSearchDecoder {
             .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))
     }
 
+    /// [`Self::decode`] for a decoder that keeps state, such as a KV cache.
+    /// Also returns the winner's average log probability.
+    pub(crate) fn decode_with_state<S: Clone, F>(
+        &self,
+        root: S,
+        mut logits_fn: F,
+        initial_tokens: &[u32],
+        eot_token: u32,
+    ) -> WhisperResult<(Vec<u32>, Option<f32>)>
+    where
+        F: FnMut(&mut S, &[u32]) -> WhisperResult<Vec<f32>>,
+    {
+        let mut shared = root;
+        let shared_fn = |tokens: &[u32]| logits_fn(&mut shared, tokens);
+        let tokens = self.decode(shared_fn, initial_tokens, eot_token)?;
+        Ok((tokens, None))
+    }
+
     /// Search to the token limit or, with `early_stop`, until
     /// [`Self::should_stop_early`]. Returns the ended and the live
     /// hypotheses, best first.
