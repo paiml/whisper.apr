@@ -9,6 +9,7 @@ use crate::model::lfm2::layer::LayerNormNoBias;
 use crate::model::lfm2::mlp::GatedMlpFfn;
 use crate::model::lfm2::rope::RotaryEmbedding;
 use crate::model::LayerKVCache;
+use std::sync::Arc;
 
 /// Single Moonshine decoder transformer block
 ///
@@ -114,7 +115,7 @@ impl MoonshineDecoderBlock {
         position: usize,
         rope: &RotaryEmbedding,
         self_attn_cache: &mut LayerKVCache,
-        cross_attn_cache: &mut LayerKVCache,
+        cross_attn_cache: &mut Arc<LayerKVCache>,
         cross_attn_cached: bool,
     ) -> WhisperResult<Vec<f32>> {
         let d_model = self.self_attn.config.hidden_size;
@@ -146,7 +147,7 @@ impl MoonshineDecoderBlock {
         let cross_out = if !cross_attn_cached || cross_attn_cache.is_empty() {
             // First token: project encoder output to K/V and cache
             let (k_enc, v_enc) = self.cross_attn.project_kv(encoder_out, enc_seq_len);
-            cross_attn_cache.append(&k_enc, &v_enc)?;
+            Arc::make_mut(cross_attn_cache).append(&k_enc, &v_enc)?;
 
             let q_cross = self.cross_attn.project_q(&normed_cross);
             let attn_out =
@@ -400,7 +401,7 @@ mod tests {
 
         // Simulate 3 decode steps
         let mut self_cache = LayerKVCache::new(padded_kv_dim, max_tokens);
-        let mut cross_cache = LayerKVCache::new(padded_kv_dim, max_tokens);
+        let mut cross_cache = Arc::new(LayerKVCache::new(padded_kv_dim, max_tokens));
 
         for pos in 0..3 {
             let x = vec![0.1_f32; d_model];
@@ -422,6 +423,23 @@ mod tests {
 
         assert_eq!(self_cache.len(), 3);
         assert_eq!(cross_cache.len(), enc_seq_len);
+
+        // A copy of the cache stays one copy: later steps only read it (#197)
+        let copy = Arc::clone(&cross_cache);
+        let x = vec![0.1_f32; d_model];
+        block
+            .forward_cached(
+                &x,
+                &encoder_output,
+                enc_seq_len,
+                3,
+                &rope,
+                &mut self_cache,
+                &mut cross_cache,
+                true,
+            )
+            .expect("forward_cached");
+        assert!(Arc::ptr_eq(&copy, &cross_cache));
     }
 
     #[test]
