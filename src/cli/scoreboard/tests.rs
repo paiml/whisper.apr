@@ -256,7 +256,7 @@ fn missing_file_is_file_not_found() {
 }
 
 #[test]
-fn json_with_reference_is_refused() {
+fn json_with_reference_gives_every_field() {
     let hyp = temp_file("json-hyp.txt", SECOND);
     let reference = temp_file("json-ref.txt", REF);
     let args = parse(&[
@@ -271,7 +271,56 @@ fn json_with_reference_is_refused() {
         "script",
     ])
     .expect("parse");
-    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+    let mut report = json(&run(args).expect("run").message);
+    let rules = report["word_rules"].take();
+    assert!(rules.as_str().is_some_and(|r| r.starts_with("lowercase")));
+    let rate = report["wer_percent"].take().as_f64().expect("rate");
+    assert!((rate - 900.0 / 17.0).abs() < 1e-9, "{rate}");
+    let expected = serde_json::json!({
+        "reference_kind": "script", "word_rules": null, "wer_percent": null,
+        "words": 17, "substituted": 0, "lost": 9, "invented": 0, "longest_lost_run": 9
+    });
+    assert_eq!(report, expected);
+}
+
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).expect("json")
+}
+
+#[test]
+fn json_of_a_set_has_rows_total_and_range() {
+    let dir = set_dir("json-rows");
+    write_file(&dir, "a.txt", "one two three four");
+    write_file(&dir, "a \"q\".txt", "one four");
+    write_file(&dir, "b.txt", "red blue green gold");
+    let mut args = list_args(&dir, "a \"q\".txt\ta.txt\nb.txt\tb.txt\n");
+    args.json = true;
+    let Command::Score(score) = &args.command else {
+        panic!("not the score command");
+    };
+    let mut out = Vec::new();
+    set::run_set_to(score, &args, &mut out).expect("run");
+    let report = json(&String::from_utf8(out).expect("utf8"));
+    assert_eq!(
+        report["rows"][0],
+        serde_json::json!({
+            "file": "a \"q\".txt", "words": 4, "substituted": 0, "lost": 2,
+            "invented": 0, "wer_percent": 50.0, "longest_lost_run": 2
+        })
+    );
+    assert_eq!(report["rows"][1]["file"], "b.txt");
+    assert_eq!(
+        report["total"],
+        serde_json::json!({
+            "words": 8, "substituted": 0, "lost": 2, "invented": 0, "wer_percent": 25.0,
+            "longest_lost_run": 2, "longest_lost_run_file": "a \"q\".txt"
+        })
+    );
+    // A quarter of the draws take one file twice, so the range ends are the two file rates
+    assert_eq!(
+        report["range_95"],
+        serde_json::json!({ "low_percent": 0.0, "high_percent": 50.0 })
+    );
 }
 
 #[test]
@@ -800,7 +849,7 @@ fn reference_kind_needs_reference_or_set() {
 }
 
 #[test]
-fn set_with_json_is_refused() {
+fn json_of_one_file_set_has_null_for_what_is_not_measured() {
     let dir = set_dir("json");
     write_file(&dir, "a.txt", "one two three");
     let list_path = dir.join("list.tsv");
@@ -815,7 +864,13 @@ fn set_with_json_is_refused() {
         "script",
     ])
     .expect("parse");
-    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+    let report = json(&run(args).expect("run").message);
+    assert!(report["range_95"].is_null(), "{report}");
+    assert!(
+        report["total"]["longest_lost_run_file"].is_null(),
+        "{report}"
+    );
+    assert_eq!(report["total"]["longest_lost_run"], 0);
 }
 
 #[test]
