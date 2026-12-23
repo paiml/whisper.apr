@@ -3196,9 +3196,7 @@ pub fn run_validate(args: ValidateArgs, global: &Args) -> CliResult<CommandResul
 /// Computes word count, TTR, silence ratio, and composite score.
 pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
     let Some(input) = args.input.as_ref() else {
-        return Err(CliError::InvalidArgument(
-            "-f is required without --set".into(),
-        ));
+        return Err(CliError::InvalidArgument("-f or --set is required".into()));
     };
     if !input.exists() {
         return Err(CliError::FileNotFound(input.display().to_string()));
