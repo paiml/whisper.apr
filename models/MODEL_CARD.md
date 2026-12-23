@@ -110,7 +110,7 @@ whisper.apr inference is CPU/WASM-based, with minimal environmental impact:
 
 #### Software
 
-- Rust 1.75+
+- Rust 1.91+
 - wasm-pack for WASM builds
 - See [CONTRIBUTING.md](../CONTRIBUTING.md) for full requirements
 
