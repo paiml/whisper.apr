@@ -586,16 +586,18 @@ fn set_flag_conflicts_are_refused_by_clap() {
 
 #[test]
 fn reference_kind_needs_reference_or_set() {
+    let path = temp_file("kind.srt", "1\n00:00:00,000 --> 00:00:02,000\nHello\n");
     let argv = [
         "whisper-apr",
         "score",
         "-f",
-        "a.srt",
+        path.to_str().expect("utf8"),
         "--reference-kind",
         "script",
     ];
     let args = parse(&argv).expect("clap accepts the flag; run refuses it");
-    assert!(crate::cli::run(args).is_err());
+    let error = crate::cli::run(args).expect_err("refused").to_string();
+    assert!(error.starts_with("Invalid argument: --reference-kind"));
 }
 
 #[test]
