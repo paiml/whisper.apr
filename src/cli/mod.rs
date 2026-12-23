@@ -29,6 +29,8 @@ pub mod commands;
 pub(crate) mod gpu_choice;
 pub(crate) mod gpu_facts;
 pub mod gpu_fit;
+#[cfg(any(test, feature = "realizar-gpu"))]
+pub(crate) mod gpu_start;
 pub mod model_loader;
 pub mod output;
 pub mod parity;

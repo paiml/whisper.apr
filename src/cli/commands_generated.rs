@@ -482,12 +482,38 @@ fn run_gpu_transcription(
     whisper: WhisperApr,
     samples: &[f32],
     options: TranscribeOptions,
+    args: &TranscribeArgs,
     global: &Args,
 ) -> CliResult<crate::TranscriptionResult> {
-    let mut cuda_model = whisper
-        .into_cuda(0)
-        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    use crate::cli::gpu_start::{decode_started, start_card};
+    use crate::cli::model_loader::load_or_download_model;
+    use crate::cuda::WhisperCuda;
 
+    let err = |e: crate::WhisperError| CliError::InvalidArgument(e.to_string());
+    let up = |m: WhisperApr| m.into_cuda(0).map_err(|e| e.to_string());
+    let warm = |c: &mut WhisperCuda| warmup_cuda(c, global).map_err(|e| e.to_string());
+    let rel = || {
+        load_or_download_model(args.model, args.model_path.as_deref(), global.verbose)
+            .map_err(|e| e.to_string())
+    };
+    let s = start_card(whisper, args.gpu, up, warm, rel).map_err(CliError::InvalidArgument)?;
+    let on_n = |line: &str| {
+        if !global.quiet {
+            eprintln!("{line}");
+        }
+    };
+    let on_card = |mut c: WhisperCuda, o| c.transcribe_gpu(samples, o).map_err(err);
+    let on_cpu = |m: WhisperApr, o| m.transcribe(samples, o).map_err(CliError::from);
+    decode_started(s, options, on_n, on_card, on_cpu)
+}
+
+/// Warm up the CUDA encoder and log GPU info when `--verbose` is set.
+#[cfg(feature = "realizar-gpu")]
+fn warmup_cuda(
+    cuda_model: &mut crate::cuda::WhisperCuda,
+    global: &Args,
+) -> crate::WhisperResult<()> {
+    let ms = cuda_model.warmup()?;
     if global.verbose {
         eprintln!("[INFO] Running on GPU: {}", cuda_model.device_name());
         let (free, total) = cuda_model.memory_info();
@@ -496,27 +522,9 @@ fn run_gpu_transcription(
             free as f64 / 1e9,
             total as f64 / 1e9
         );
+        eprintln!("[INFO] GPU warmup: {ms}ms");
     }
-
-    // WAPR-PERF-020: Pre-compile GPU kernels for predictable latency
-    // This moves ~2s compilation overhead from first transcription to model init
-    let warmup_start = std::time::Instant::now();
-    if let Err(e) = cuda_model.warmup() {
-        if global.verbose {
-            eprintln!("[WARN] GPU warmup failed: {}", e);
-        }
-    } else if global.verbose {
-        eprintln!(
-            "[INFO] GPU warmup: {:.1}ms",
-            warmup_start.elapsed().as_millis()
-        );
-    }
-
-    // WAPR-PERF-004: Use GPU-accelerated transcription path
-    // The encoder runs on the GPU; token generation is shared with the CPU path.
-    cuda_model
-        .transcribe_gpu(samples, options)
-        .map_err(|e| CliError::InvalidArgument(e.to_string()))
+    Ok(())
 }
 
 /// Finalize transcription: compute RTF, emit profile, write output, and run summarization.
@@ -616,7 +624,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
         #[cfg(feature = "realizar-gpu")]
         if use_gpu {
-            return run_gpu_transcription(whisper, samples, options, global);
+            return run_gpu_transcription(whisper, samples, options, &args, global);
         }
         Ok(whisper.transcribe(samples, options)?)
     };
