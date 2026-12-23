@@ -1201,17 +1201,26 @@ pub enum ValidateOutputFormat {
 /// Arguments for score command (SRT transcript quality scoring)
 #[derive(Parser, Debug, Clone)]
 pub struct ScoreArgs {
-    /// Input SRT file to score (the hypothesis when --reference is given)
-    #[arg(short = 'f', long = "file", required = true)]
+    /// Input SRT file to score (the hypothesis when --reference or --set is given)
+    #[arg(short = 'f', long = "file", required_unless_present = "set")]
     pub input: Option<PathBuf>,
 
     /// Minimum passing score (0-100)
-    #[arg(long, default_value = "60", conflicts_with = "reference")]
+    #[arg(long, default_value = "60", conflicts_with_all = ["reference", "set"])]
     pub min_score: u32,
 
     /// Expected video duration in seconds (for silence ratio calc)
-    #[arg(long, conflicts_with = "reference")]
+    #[arg(long, conflicts_with_all = ["reference", "set"])]
     pub duration: Option<f64>,
+
+    /// Many files in one run: a list with one file per line, `<scored path><TAB><reference path>`.
+    ///
+    /// Blank lines and lines starting with '#' are ignored; a relative path is relative to
+    /// the folder of the list. The word rules are those of --reference. Each file gets one
+    /// line; then a TOTAL line pools all errors over all reference words (not the mean of the
+    /// file rates).
+    #[arg(long, requires = "reference_kind", conflicts_with_all = ["input", "reference", "min_score", "duration"])]
+    pub set: Option<PathBuf>,
 
     /// Reference text (plain text or .srt) to measure word errors against.
     ///
@@ -1229,7 +1238,7 @@ pub struct ScoreArgs {
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 
-    /// What the reference is; required with --reference
+    /// What the reference is; required with --reference or --set
     #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
 }

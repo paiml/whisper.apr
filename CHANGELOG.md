@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   defaults are gone where the default described behaviour that does not exist (#154).
 - `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
   the transcript is still printed (#154).
+- The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
