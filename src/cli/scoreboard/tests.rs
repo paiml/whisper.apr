@@ -526,16 +526,16 @@ fn set_unreadable_list_is_named() {
 #[test]
 fn set_bad_line_names_its_line_number() {
     let dir = set_dir("columns");
-    let err = run_set_list(&dir, "a.txt\tb.txt\textra\n").expect_err("error");
-    assert!(
-        matches!(&err, CliError::InvalidArgument(m) if m.contains("line 1")),
-        "{err:?}"
-    );
-    let err = run_set_list(&dir, "a.txt\n").expect_err("error");
-    assert!(
-        matches!(&err, CliError::InvalidArgument(m) if m.contains("line 1")),
-        "{err:?}"
-    );
+    write_file(&dir, "a.txt", "one two three");
+    // The bad row is line 3: the comment and the good row before it are counted
+    for bad in ["a.txt\tb.txt\textra", "a.txt"] {
+        let list = format!("# header\na.txt\ta.txt\n{bad}\n");
+        let err = run_set_list(&dir, &list).expect_err("error");
+        assert!(
+            matches!(&err, CliError::InvalidArgument(m) if m.contains("list.tsv line 3:")),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]
