@@ -48,8 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text only). Without `--reference` the output is unchanged; `--json` with `--reference` is refused for
   now (#182).
 - `whisper-apr score --set <list.tsv> --reference-kind <kind>` scores many files in one run: one line per
-  file, in list order, then one TOTAL line that pools all errors over all reference words. Each list
-  row is `<scored path><TAB><reference path>`; `--json` with `--set` is refused for now (#182).
+  file, in list order, then one TOTAL line that pools all errors over all reference words, with a 95%
+  range found by resampling whole files (10,000 draws, fixed seed). Each list row is
+  `<scored path><TAB><reference path>`; `--json` with `--set` is refused for now (#182).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
