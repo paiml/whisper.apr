@@ -1203,6 +1203,9 @@ impl WhisperCuda {
     ///
     /// - `encoder_output`: Optional encoder hidden states for cross-attention.
     ///   If None, cross-attention is skipped (useful for testing self-attention).
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_block_gpu(
         &mut self,
@@ -1388,6 +1391,9 @@ impl WhisperCuda {
     /// # Returns
     ///
     /// Output tensor on GPU [1, d_model] (still on GPU, no D2H)
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_block_gpu_stream(
         &mut self,
@@ -1660,6 +1666,9 @@ impl WhisperCuda {
     /// - `token_embedding`: Embedded token vector [d_model]
     /// - `pos`: Current position in sequence
     /// - `encoder_output`: Encoder hidden states for cross-attention
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_token_gpu(
         &mut self,
@@ -1702,6 +1711,9 @@ impl WhisperCuda {
     /// # Returns
     ///
     /// GPU-resident output tensor (no D2H - caller handles sync and download)
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_token_gpu_stream(
         &mut self,
@@ -2441,6 +2453,9 @@ impl WhisperCuda {
     /// # Returns
     ///
     /// Logits over vocabulary (n_vocab)
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     pub fn forward_one_gpu_resident(
         &mut self,
         token: u32,
@@ -2667,101 +2682,6 @@ impl WhisperCuda {
         Ok(output)
     }
 
-    /// Run encoder forward pass on GPU.
-    ///
-    /// Uses CudaExecutor for matrix multiplications when possible.
-    /// Falls back to CPU for operations not yet GPU-accelerated.
-    ///
-    /// # Arguments
-    ///
-    /// * `mel` - Mel spectrogram features [n_mels * n_frames]
-    ///
-    /// # Returns
-    ///
-    /// Encoder hidden states [seq_len * n_state]
-    pub fn encode_cuda(&mut self, mel: &[f32]) -> WhisperResult<Vec<f32>> {
-        // Ensure weights are uploaded
-        if !self.weights_uploaded {
-            self.upload_weights()?;
-        }
-
-        // WAPR-PERF-004: GPU encoder forward pass
-        // The encoder processes mel spectrogram through:
-        // 1. Conv1d layers (CPU - complex kernel, not worth GPU overhead)
-        // 2. Positional embedding (CPU - element-wise addition)
-        // 3. Transformer blocks (GPU - heavy matmul operations)
-        // 4. Final layer norm (CPU - reduction operation)
-        //
-        // For now, use CPU encoder as GPU wiring requires architecture changes.
-        // The main bottleneck is the decoder, not the encoder.
-        self.encoder.forward(mel)
-    }
-
-    /// Run decoder forward pass on GPU.
-    ///
-    /// # Arguments
-    ///
-    /// * `tokens` - Input token IDs
-    /// * `encoder_output` - Encoder hidden states
-    ///
-    /// # Returns
-    ///
-    /// Logits over vocabulary [vocab_size]
-    pub fn decode_cuda(
-        &mut self,
-        tokens: &[u32],
-        encoder_output: &[f32],
-    ) -> WhisperResult<Vec<f32>> {
-        // Ensure weights are uploaded
-        if !self.weights_uploaded {
-            self.upload_weights()?;
-        }
-
-        // GPU decoder forward tracked in WAPR-PERF-009
-        // CPU decoder achieves target RTF; GPU optimization deferred
-        self.decoder.forward(tokens, encoder_output)
-    }
-
-    /// Run full transcription on GPU.
-    ///
-    /// # Arguments
-    ///
-    /// * `mel` - Mel spectrogram features
-    ///
-    /// # Returns
-    ///
-    /// Transcribed token IDs
-    pub fn transcribe_cuda(&mut self, mel: &[f32]) -> WhisperResult<Vec<u32>> {
-        let encoder_output = self.encode_cuda(mel)?;
-        let n_vocab = self.config.n_vocab as usize;
-        let specials =
-            crate::tokenizer::special_tokens::SpecialTokens::try_for_vocab_size(n_vocab)?;
-
-        // Simple greedy decode
-        let mut tokens = vec![specials.sot];
-        let max_tokens = 448;
-
-        for _ in 0..max_tokens {
-            let logits = self.decode_cuda(&tokens, &encoder_output)?;
-
-            // Argmax for greedy decode
-            let next_token = logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .map_or(specials.eot, |(idx, _)| idx as u32); // EOT fallback
-
-            if next_token == specials.eot {
-                // EOT
-                break;
-            }
-
-            tokens.push(next_token);
-        }
-
-        Ok(tokens)
-    }
-
     /// Get a reference to the underlying CudaExecutor.
     pub fn executor(&self) -> &CudaExecutor {
         &self.executor
@@ -2791,6 +2711,9 @@ impl WhisperCuda {
     /// # Returns
     ///
     /// Logits over vocabulary (n_vocab)
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     pub fn forward_one_gpu(
         &mut self,
         token: u32,
@@ -2851,6 +2774,9 @@ impl WhisperCuda {
     /// - GPU self-attention with head-first KV cache (no layout conversion)
     /// - Cross-attention on CPU (encoder K/V not GPU-resident yet)
     /// - Single sync point at the end (after all blocks)
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_one_gpu_total_offload(
         &mut self,
@@ -3006,6 +2932,9 @@ impl WhisperCuda {
     ///
     /// Uses `forward_decoder_block_executor()` which uses the executor's
     /// persistent stream for GEMV operations, avoiding stream creation overhead.
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_one_executor(
         &mut self,
@@ -3085,6 +3014,9 @@ impl WhisperCuda {
     /// # Returns
     ///
     /// Logits over vocabulary [n_vocab]
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     pub fn project_to_vocab_gpu(&mut self, hidden: &[f32]) -> WhisperResult<Vec<f32>> {
         let n_vocab = self.config.n_vocab as usize;
         let d_model = self.config.n_text_state as usize;
@@ -3576,6 +3508,9 @@ impl WhisperCuda {
     /// - `x`: Input hidden state [d_model]
     /// - `pos`: Current position in sequence
     /// - `encoder_output`: Optional encoder hidden states for cross-attention
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_block_executor(
         &mut self,
@@ -3763,6 +3698,9 @@ impl WhisperCuda {
     /// WAPR-PERF-014: Full executor-based decoder forward pass
     ///
     /// Uses `forward_decoder_block_executor` for all layers.
+    ///
+    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_token_executor(
         &mut self,

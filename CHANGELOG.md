@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `whisper-apr`, matching the crate name and `default-run`. Users invoking the old alias should
   switch to the canonical name.
 
+### Removed
+- `WhisperCuda::transcribe_cuda`, `encode_cuda` and `decode_cuda`. In spite of their names and
+  documentation they ran on the CPU. Use `WhisperCuda::transcribe_gpu`. (#202)
+
 ### Fixed
 - `warmup()` uploads and runs the encoder only. It also put the decoder weights and caches on the
   card, which `transcribe --gpu` never used. `WHISPER_GPU_DECODER_OFFLOAD` no longer does
