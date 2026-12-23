@@ -504,22 +504,35 @@ AUDIO_PATH := demos/test-audio/test-speech-1.5s.wav
 EXPECT_TEXT := birds
 
 install: ## Install whisper-apr binary via cargo install
-	@if command -v nvidia-smi >/dev/null 2>&1; then \
-		echo "CUDA detected — building with GPU support"; \
-		cargo install --locked --path . --features "cli,realizar-gpu"; \
-	else \
-		cargo install --locked --path . --features cli; \
+	@set -eo pipefail
+	log=$$(mktemp)
+	trap 'rm -f "$$log"' EXIT
+	export CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false
+	if command -v nvidia-smi >/dev/null 2>&1; then
+		echo "CUDA detected — building with GPU support"
+		cargo install --locked --path . --features "cli,realizar-gpu"
+	else
+		cargo install --locked --path . --features cli
+	fi 2>&1 | tee "$$log"
+	# cargo names the folder it installed into, however that folder was chosen
+	dir=$$(sed -n -E 's#^ *(Installing|Replacing) (.*)/whisper-apr$$#\2#p' "$$log" | tail -n 1)
+	if [ -z "$$dir" ]; then
+		echo "ERROR: cargo did not say where it put whisper-apr"
+		exit 1
 	fi
-	@# A copy this target did not install is reported, never deleted
-	@which -a whisper-apr 2>/dev/null | grep -v '\.cargo/bin/' | sort -u | while read -r bin; do \
-		echo "WARNING: another whisper-apr is in your PATH: $$bin"; \
-		echo "  To remove it: rm '$$bin'"; \
-	done
-	@# Verify single install, after it
-	@if [ "$$(which -a whisper-apr 2>/dev/null | sort -u | wc -l)" -gt 1 ]; then \
-		echo "ERROR: the install went through, but multiple whisper-apr are in your PATH:"; \
-		which -a whisper-apr | sort -u; \
-		exit 1; \
+	# Another copy is reported, never deleted
+	others=0
+	while read -r bin; do
+		if [ -z "$$bin" ] || [ "$$bin" -ef "$$dir/whisper-apr" ]; then continue; fi
+		others=1
+		echo "WARNING: another whisper-apr is in your PATH: $$bin"
+		printf '  To remove it: rm -- %q\n' "$$bin"
+	done < <(which -a whisper-apr 2>/dev/null | sort -u)
+	# Verify single install
+	if [ "$$others" = 1 ] && [ "$$(which -a whisper-apr | sort -u | wc -l)" -gt 1 ]; then
+		echo "ERROR: the install went through, but multiple whisper-apr are in your PATH:"
+		which -a whisper-apr | sort -u
+		exit 1
 	fi
 
 smoke-test: ## Quick smoke test via cargo run (no install required)
