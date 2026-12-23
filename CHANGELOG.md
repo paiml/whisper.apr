@@ -41,7 +41,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   defaults are gone where the default described behaviour that does not exist (#154).
 - `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
   the transcript is still printed (#154).
+- The locked dependencies move off an unsound release and two yanked ones: rustix 1.1.4 to 1.1.6
+  (RUSTSEC-2026-0486), chacha20 to 0.10.2 and pin-project-lite to 0.2.19.
 - The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
+  **Breaking:** public functions return types of those crates (`WhisperCuda::tracer` and
+  `tracer_mut`, `simd::matrix::take_blis_profiler`), so code that names these types from 0.75 no
+  longer compiles.
+- **Breaking:** these `TranscribeArgs` fields are now `Option` and have no default: `best_of`,
+  `temperature_inc`, `word_thold`, `entropy_thold`, `logprob_thold`, `no_speech_thold`,
+  `grammar_penalty`, `vad_threshold`, `vad_min_speech_ms`, `vad_min_silence_ms`, `vad_pad_ms` and
+  `vad_overlap`. `ScoreArgs::input` is now `Option<PathBuf>`, and `ScoreArgs` has the new public
+  fields `set`, `reference` and `reference_kind`.
 - Subtitle cues and untimed transcripts no longer cut inside numbers, domains, or abbreviations
   (such as `3.5` or `example.com`). A full stop, exclamation mark, or question mark now ends a
   sentence only when whitespace or the end of the text follows, with any closing quotes or
@@ -70,8 +80,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With these models, `--prompt` feeds forced decoder tokens via `<|startofprev|>`, causing a degenerate
   loop during silence segments where the model regurgitates the prompt as literal subtitle text. Prefer
   `--hotwords` for domain vocabulary biasing.
-- `make install` prevents duplicate binary installs: removes stale copies outside `~/.cargo/bin/` before
-  install, verifies single binary post-install (exits non-zero if duplicates detected).
+- `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
+  longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
+  remove it, and it still exits non-zero if duplicates are found, as before (#201).
 
 ## [0.3.2] - 2026-07-05
 

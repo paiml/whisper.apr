@@ -504,20 +504,20 @@ AUDIO_PATH := demos/test-audio/test-speech-1.5s.wav
 EXPECT_TEXT := birds
 
 install: ## Install whisper-apr binary via cargo install
-	@# Prevent duplicate installs: remove any whisper-apr outside ~/.cargo/bin
-	@for bin in $$(which -a whisper-apr 2>/dev/null | grep -v '\.cargo/bin/' | sort -u); do \
-		echo "Removing stale whisper-apr at $$bin"; \
-		rm -f "$$bin"; \
-	done
 	@if command -v nvidia-smi >/dev/null 2>&1; then \
 		echo "CUDA detected — building with GPU support"; \
-		cargo install --path . --features "cli,realizar-gpu"; \
+		cargo install --locked --path . --features "cli,realizar-gpu"; \
 	else \
-		cargo install --path . --features cli; \
+		cargo install --locked --path . --features cli; \
 	fi
-	@# Verify single install
+	@# A copy this target did not install is reported, never deleted
+	@which -a whisper-apr 2>/dev/null | grep -v '\.cargo/bin/' | sort -u | while read -r bin; do \
+		echo "WARNING: another whisper-apr is in your PATH: $$bin"; \
+		echo "  To remove it: rm '$$bin'"; \
+	done
+	@# Verify single install, after it
 	@if [ "$$(which -a whisper-apr 2>/dev/null | sort -u | wc -l)" -gt 1 ]; then \
-		echo "ERROR: multiple whisper-apr installs detected:"; \
+		echo "ERROR: the install went through, but multiple whisper-apr are in your PATH:"; \
 		which -a whisper-apr | sort -u; \
 		exit 1; \
 	fi
