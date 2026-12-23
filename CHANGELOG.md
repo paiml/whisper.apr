@@ -77,6 +77,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
   the transcript is still printed (#154).
 - The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
+  **Breaking:** public functions return types of those crates (`WhisperCuda::tracer` and
+  `tracer_mut`, `simd::matrix::take_blis_profiler`), so code that names these types from 0.75 no
+  longer compiles.
+- **Breaking:** these `TranscribeArgs` fields are now `Option` and have no default: `best_of`,
+  `temperature_inc`, `word_thold`, `entropy_thold`, `logprob_thold`, `no_speech_thold`,
+  `grammar_penalty`, `vad_threshold`, `vad_min_speech_ms`, `vad_min_silence_ms`, `vad_pad_ms` and
+  `vad_overlap`. `ScoreArgs::input` is now `Option<PathBuf>`, and `ScoreArgs` has the new public
+  fields `set`, `reference` and `reference_kind`.
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
