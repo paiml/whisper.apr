@@ -147,59 +147,47 @@ impl BeamSearchDecoder {
     /// Best token sequence found
     pub fn decode<F>(
         &self,
-        mut logits_fn: F,
+        logits_fn: F,
         initial_tokens: &[u32],
         eot_token: u32,
     ) -> WhisperResult<Vec<u32>>
     where
         F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let eot = eot_token;
-
-        // Initialize with single hypothesis
-        let mut hypotheses = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
-        let mut completed: Vec<Hypothesis> = Vec::new();
-
-        // Loop until all hypotheses reach max_tokens (total length, not new tokens)
-        loop {
-            // Check if shortest hypothesis has reached max_tokens
-            let min_len = hypotheses
-                .iter()
-                .map(|h| h.tokens.len())
-                .min()
-                .unwrap_or(self.max_tokens);
-            if min_len >= self.max_tokens {
-                break;
-            }
-
-            hypotheses = self.advance(&mut logits_fn, &hypotheses, eot, &mut completed)?;
-
-            // Early stopping with patience
-            if self.should_stop_early(&completed, &hypotheses) {
-                break;
-            }
-
-            // All hypotheses completed
-            if hypotheses.is_empty() {
-                break;
-            }
-        }
-
-        // Add remaining incomplete hypotheses to completed (if any)
-        for hyp in hypotheses {
-            if !hyp.is_complete {
-                completed.push(hyp);
-            }
-        }
-
-        // Return best hypothesis
-        completed.sort_by(|a, b| self.by_score(a, b));
-
-        completed
+        self.search(logits_fn, initial_tokens, eot_token, true)?
             .into_iter()
             .next()
             .map(|h| h.tokens)
             .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))
+    }
+
+    /// Search to the token limit or, with `early_stop`, until
+    /// [`Self::should_stop_early`]. Returns the ended and the live
+    /// hypotheses, best first.
+    fn search<F>(
+        &self,
+        mut logits_fn: F,
+        initial_tokens: &[u32],
+        eot: u32,
+        early_stop: bool,
+    ) -> WhisperResult<Vec<Hypothesis>>
+    where
+        F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
+    {
+        let mut live = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
+        let mut completed = Vec::new();
+
+        // `max_tokens` counts the whole sequence, not only the new tokens.
+        while live.iter().any(|h| h.tokens.len() < self.max_tokens) {
+            live = self.advance(&mut logits_fn, &live, eot, &mut completed)?;
+            if early_stop && self.should_stop_early(&completed, &live) {
+                break;
+            }
+        }
+
+        completed.append(&mut live);
+        completed.sort_by(|a, b| self.by_score(a, b));
+        Ok(completed)
     }
 
     /// One step: expand every live hypothesis, move the ones that ended to
@@ -342,7 +330,7 @@ impl BeamSearchDecoder {
     /// Get N-best hypotheses from beam search
     pub fn decode_nbest<F>(
         &self,
-        mut logits_fn: F,
+        logits_fn: F,
         initial_tokens: &[u32],
         eot_token: u32,
         n: usize,
@@ -350,40 +338,8 @@ impl BeamSearchDecoder {
     where
         F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let eot = eot_token;
-        let mut hypotheses = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
-        let mut completed: Vec<Hypothesis> = Vec::new();
-
-        // Loop until all hypotheses reach max_tokens (total length, not new tokens)
-        loop {
-            // Check if shortest hypothesis has reached max_tokens
-            let min_len = hypotheses
-                .iter()
-                .map(|h| h.tokens.len())
-                .min()
-                .unwrap_or(self.max_tokens);
-            if min_len >= self.max_tokens {
-                break;
-            }
-
-            hypotheses = self.advance(&mut logits_fn, &hypotheses, eot, &mut completed)?;
-
-            if hypotheses.is_empty() {
-                break;
-            }
-        }
-
-        // Add remaining incomplete hypotheses
-        for hyp in hypotheses {
-            if !hyp.is_complete {
-                completed.push(hyp);
-            }
-        }
-
-        // Sort and return top n
-        completed.sort_by(|a, b| self.by_score(a, b));
-
-        Ok(completed.into_iter().take(n).map(|h| h.tokens).collect())
+        let ranked = self.search(logits_fn, initial_tokens, eot_token, false)?;
+        Ok(ranked.into_iter().take(n).map(|h| h.tokens).collect())
     }
 }
 
