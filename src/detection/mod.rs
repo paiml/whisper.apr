@@ -31,7 +31,8 @@ use crate::tokenizer::special_tokens;
 pub struct LanguageProbs {
     /// Language codes in order of probability (highest first)
     pub languages: Vec<String>,
-    /// Probabilities for each language (same order)
+    /// Probabilities for each language (same order); empty when nothing was measured
+    /// (for example on an English-only model, which has no language tokens)
     pub probabilities: Vec<f32>,
 }
 

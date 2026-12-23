@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documentation they ran on the CPU. Use `WhisperCuda::transcribe_gpu`. (#202)
 
 ### Fixed
+- `WhisperApr::detect_language` returns `["en"]` with empty probabilities on English-only models
+  without running the model; they have no language tokens, so it used to read other tokens as
+  languages. (#198)
 - `transcribe` refuses `--no-speech-thold`, `--prompt`, `--translate` and `--language` (other than
   `en` or `auto`) on a Moonshine model: it decodes from one start token and has no Whisper special
   tokens, so those options had no effect there. (#187)

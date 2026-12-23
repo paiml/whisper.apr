@@ -233,7 +233,7 @@ impl LanguageDetectionResult {
         self.languages.first().cloned()
     }
 
-    /// Get the confidence score (top probability)
+    /// Get the confidence score (top probability, or 0.0 when nothing was measured)
     #[wasm_bindgen(getter)]
     pub fn confidence(&self) -> f32 {
         self.probabilities.first().copied().unwrap_or(0.0)

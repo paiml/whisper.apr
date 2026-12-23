@@ -1266,6 +1266,10 @@ impl WhisperApr {
     ///
     /// Analyzes the first few seconds of audio to detect the spoken language.
     ///
+    /// For an English-only model (a known non-multilingual vocabulary), returns
+    /// `languages = ["en"]` with empty `probabilities` without running the mel
+    /// filterbank, encoder, or decoder, because no probability was measured.
+    ///
     /// # Arguments
     /// * `audio` - Audio samples (mono, 16kHz, f32 normalized to [-1, 1])
     ///
@@ -1275,6 +1279,16 @@ impl WhisperApr {
     /// # Errors
     /// Returns error if detection fails
     pub fn detect_language(&self, audio: &[f32]) -> WhisperResult<detection::LanguageProbs> {
+        let n_vocab = self.config.n_vocab as usize;
+        if tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab)
+            .is_some_and(|specials| !specials.is_multilingual)
+        {
+            return Ok(detection::LanguageProbs {
+                languages: vec!["en".to_string()],
+                probabilities: Vec::new(),
+            });
+        }
+
         // 1. Compute mel spectrogram
         let mel = self.compute_mel(audio)?;
 
@@ -1282,7 +1296,6 @@ impl WhisperApr {
         let audio_features = self.encode(&mel)?;
 
         // 3. Create logits function
-        let n_vocab = self.config.n_vocab as usize;
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
             let all_logits = self.decoder.forward(tokens, &audio_features)?;
             let seq_len = tokens.len();
