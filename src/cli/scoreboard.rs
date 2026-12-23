@@ -105,6 +105,18 @@ impl WordErrors {
     }
 }
 
+impl std::ops::Add for WordErrors {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            substituted: self.substituted + other.substituted,
+            lost: self.lost + other.lost,
+            invented: self.invented + other.invented,
+        }
+    }
+}
+
 /// Counts the word errors of `scored` against `reference`. The alignment has the fewest
 /// errors and, among those, the fewest substitutions (most words matched), so the split
 /// does not depend on order: `lost - invented` always equals `reference.len() -
@@ -259,6 +271,9 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
     println!("{line}");
     Ok(CommandResult::success(line))
 }
+
+mod set;
+pub use set::run_set;
 
 #[cfg(test)]
 mod tests;

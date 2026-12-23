@@ -173,11 +173,12 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Export(e) => run_export(e.clone(), &args),
         Command::Apr(a) => crate::cli::apr_commands::run_apr(a, &args),
         Command::Selftest(s) => run_selftest(s.clone(), &args),
+        Command::Score(s) if s.set.is_some() => crate::cli::scoreboard::run_set(s, &args),
         Command::Score(s) if s.reference.is_some() => {
             crate::cli::scoreboard::run_reference(s, &args)
         }
         Command::Score(s) if s.reference_kind.is_some() => Err(CliError::InvalidArgument(
-            "--reference-kind needs --reference".into(),
+            "--reference-kind needs --reference or --set".into(),
         )),
         Command::Score(s) => run_score(s.clone(), &args),
     }
@@ -3196,7 +3197,7 @@ pub fn run_validate(args: ValidateArgs, global: &Args) -> CliResult<CommandResul
 /// Computes word count, TTR, silence ratio, and composite score.
 pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
     let Some(input) = args.input.as_ref() else {
-        return Err(CliError::InvalidArgument("-f is required".into()));
+        return Err(CliError::InvalidArgument("-f or --set is required".into()));
     };
     if !input.exists() {
         return Err(CliError::FileNotFound(input.display().to_string()));
