@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::cli::{run, Args};
+use crate::model::ModelConfig;
 use crate::Segment;
 
 const SECOND: usize = 16_000;
@@ -191,4 +192,33 @@ fn no_prints_asks_for_quiet_messages() {
     assert_eq!(flags(&["--verbose"], true), (true, false));
     assert_eq!(flags(&["--verbose"], false), (false, true));
     assert_eq!(flags(&["--quiet"], false), (true, false));
+}
+
+/// #187 — a Moonshine model has no `<|nospeech|>` token, so no window of it is
+/// ever judged silent and the threshold would do nothing.
+#[test]
+fn a_moonshine_model_refuses_no_speech_thold() {
+    let model = |config: ModelConfig| {
+        crate::WhisperApr::from_config(ModelConfig {
+            n_audio_layer: 0,
+            n_text_layer: 0,
+            ..config
+        })
+    };
+    let refusal = |model: &crate::WhisperApr, extra: &[&str]| {
+        let argv = [&["whisper-apr", "transcribe", "-f", WAV][..], extra].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let crate::cli::args::Command::Transcribe(args) = given.command else {
+            panic!("not transcribe")
+        };
+        reject_model_options(&args, model).map_err(|e| e.to_string())
+    };
+    let moonshine = model(ModelConfig::moonshine_tiny());
+    let message = refusal(&moonshine, &["--no-speech-thold", "0.6"])
+        .expect_err("--no-speech-thold has no effect on Moonshine");
+    assert!(message.contains("--no-speech-thold"), "{message}");
+    assert!(message.contains("not supported"), "{message}");
+    assert_eq!(refusal(&moonshine, &[]), Ok(()));
+    let whisper = model(ModelConfig::tiny());
+    assert_eq!(refusal(&whisper, &["--no-speech-thold", "0.6"]), Ok(()));
 }
