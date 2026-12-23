@@ -233,3 +233,49 @@ fn streaming_transcriber_finalize_drains_all_buffered_chunks() {
     assert!(tr.stats().buffer_fill == 0.0 && tr.chunk_progress() == 0.0);
     assert!(tr.chunk_index() >= 2);
 }
+
+fn trim_pad(c: &[f32]) -> &[f32] {
+    &c[..c.iter().rposition(|&s| s != 0.0).map_or(0, |i| i + 1)]
+}
+
+fn tone(len: usize, a0: f32, a1: f32) -> Vec<f32> {
+    let (k, d) = (
+        core::f32::consts::TAU * 1000.0 / RATE as f32,
+        (a1 - a0) / len as f32,
+    );
+    (0..len)
+        .map(|i| (a0 + d * i as f32) * (k * ((i % 16) as f32 + 0.5)).sin())
+        .collect()
+}
+
+#[test]
+fn vad_pre_roll_keeps_speech_onset() {
+    let mut proc = StreamingProcessor::with_sample_rate(RATE as u32);
+    let speech = tone(30 * FRAME, 0.5, 0.5);
+    proc.push_audio(&[0.0_f32; 50 * FRAME]);
+    proc.push_audio(&speech);
+    proc.process();
+    assert_eq!(proc.state(), ProcessorState::AccumulatingSpeech, "VAD");
+    let c = proc.flush().expect("flushed speech");
+    let got = trim_pad(&c);
+    assert!(
+        got.ends_with(&speech) && got.len() - speech.len() <= RATE / 2,
+        "kept {}",
+        got.len()
+    );
+}
+
+#[test]
+fn no_vad_keeps_first_24000_samples() {
+    let cfg = StreamingConfig::with_sample_rate(RATE as u32).without_vad();
+    let mut proc = StreamingProcessor::new(cfg);
+    let audio: Vec<f32> = (1..=24_000).map(|i| i as f32 / 24_000.0).collect();
+    proc.push_audio(&audio);
+    let c = proc.flush().expect("flush");
+    assert!(
+        trim_pad(&c) == audio.as_slice(),
+        "got {} of {}",
+        trim_pad(&c).len(),
+        audio.len()
+    );
+}
