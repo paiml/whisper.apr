@@ -31,6 +31,7 @@ pub mod model_loader;
 pub mod output;
 pub mod parity;
 pub mod scoreboard;
+pub(crate) mod transcribe_options;
 
 pub use args::{Args, Command};
 pub use commands::{run, CliError, CliResult};
