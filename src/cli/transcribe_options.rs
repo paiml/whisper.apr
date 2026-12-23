@@ -32,6 +32,10 @@ pub(crate) fn select_range(samples: &[f32], offset_ms: u32, duration_ms: u32) ->
 ///
 /// # Errors
 /// The error of `select_range` or of `decode`.
+#[provable_contracts_macros::contract(
+    "whisper-transcribe-options-v1",
+    equation = "range_on_file_timeline"
+)]
 pub(crate) fn transcribe_range(
     samples: &[f32],
     offset_ms: u32,
