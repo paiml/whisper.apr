@@ -89,9 +89,11 @@ pub enum Task {
 /// Options for transcription
 #[derive(Debug, Clone, Default)]
 pub struct TranscribeOptions {
-    /// Language code (e.g., "en", "es") or "auto" for detection
+    /// Language code (e.g., "en", "es") or "auto" for detection.
+    /// On a Moonshine model this is not refused; it has no effect and only labels the result.
     pub language: Option<String>,
-    /// Task type (transcribe or translate)
+    /// Task type (transcribe or translate).
+    /// On a Moonshine model this is not refused and has no effect.
     pub task: Task,
     /// Decoding strategy
     pub strategy: DecodingStrategy,
@@ -101,6 +103,7 @@ pub struct TranscribeOptions {
     pub profile: bool,
     /// Initial prompt text to condition the decoder (WAPR-173).
     /// Guides vocabulary and style. Tokenized and prepended to decoder input.
+    /// On a Moonshine model this is not refused and has no effect.
     pub prompt: Option<String>,
     /// Hotwords to boost during decoding (WAPR-170).
     /// Each string is tokenized and biased positively in the logit space.

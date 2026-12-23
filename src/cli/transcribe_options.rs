@@ -119,19 +119,41 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
     )))
 }
 
+/// Options set on the command line that a Moonshine model cannot act on.
+///
+/// Moonshine decodes from a single start token and has no `<|nospeech|>` token. `--language en`
+/// and the default `auto` ask for what the English model already does.
+fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
+    let other_language = !matches!(args.language.as_str(), "auto" | "en");
+    [
+        ("--no-speech-thold", args.no_speech_thold.is_some()),
+        ("--prompt", !args.prompt.is_empty()),
+        ("--translate", args.translate),
+        ("--language", other_language),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
 /// Refuse options that the loaded model cannot act on.
 ///
 /// # Errors
-/// `InvalidArgument` naming the option.
+/// `InvalidArgument` naming every such option.
 pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) -> CliResult<()> {
-    if model.config().model_family == ModelFamily::Moonshine && args.no_speech_thold.is_some() {
-        return Err(CliError::InvalidArgument(
-            "--no-speech-thold not supported: a Moonshine model has no no-speech token \
-             (whisper-apr#187). Remove the option; the transcript is the same without it."
-                .to_string(),
-        ));
+    if model.config().model_family != ModelFamily::Moonshine {
+        return Ok(());
     }
-    Ok(())
+    let refused = moonshine_unread_options(args);
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported on a Moonshine model: it decodes from a single start token and \
+         has no Whisper special tokens. Remove the option(s); the transcript is the same \
+         without them.",
+        refused.join(", ")
+    )))
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one
