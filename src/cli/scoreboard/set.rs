@@ -47,7 +47,11 @@ pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
             summary_line(kind, row.errors, row.words)
         );
     }
-    let files = format!(", {} files,", rows.len());
+    let files = if rows.len() == 1 {
+        ", 1 file,".to_owned()
+    } else {
+        format!(", {} files,", rows.len())
+    };
     let line = summary_with_range("TOTAL WER", &files, kind, pooled, words);
     println!("{line}");
     Ok(CommandResult::success(line))

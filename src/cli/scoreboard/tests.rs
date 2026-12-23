@@ -1,3 +1,4 @@
+use super::set::{self};
 use super::*;
 use crate::cli::commands::{CliResult, CommandResult};
 use crate::cli::parity::levenshtein_distance;
@@ -170,7 +171,7 @@ fn missing_kind_is_refused_by_clap() {
         "--reference",
         "r.txt"
     ])
-    .is_err());
+    .is_err_and(|e| e.to_string().contains("--reference-kind")));
     assert!(parse(&[
         "whisper-apr",
         "score",
@@ -181,7 +182,7 @@ fn missing_kind_is_refused_by_clap() {
         "--reference-kind",
         "nope"
     ])
-    .is_err());
+    .is_err_and(|e| e.to_string().contains("--reference-kind")));
 }
 
 #[test]
@@ -433,6 +434,157 @@ fn set_total_is_pooled_not_mean_of_rates() {
 }
 
 #[test]
+fn set_one_file_total_is_singular() {
+    let dir = set_dir("one");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "a-hyp.txt", "one two three");
+    let result = run_set_list(&dir, "a-hyp.txt\ta.txt\n").expect("run");
+    assert!(result.message.contains(", 1 file, "), "{}", result.message);
+}
+
+#[test]
+fn set_row_names_are_the_paths_as_written() {
+    let dir = set_dir("names");
+    fs::create_dir_all(dir.join("a")).expect("mkdir");
+    fs::create_dir_all(dir.join("b")).expect("mkdir");
+    write_file(&dir.join("a"), "hyp.txt", "one two three");
+    write_file(&dir.join("b"), "hyp.txt", "one two");
+    write_file(&dir, "ref.txt", "one two three");
+    write_file(
+        &dir,
+        "list.tsv",
+        "a/hyp.txt\tref.txt\n./b/hyp.txt\tref.txt\n",
+    );
+    let rows = set::score_list(&dir.join("list.tsv")).expect("rows");
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["a/hyp.txt", "./b/hyp.txt"]);
+}
+
+#[test]
+fn set_bad_line_names_its_line_number() {
+    let dir = set_dir("columns");
+    let err = run_set_list(&dir, "a.txt\tb.txt\textra\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::InvalidArgument(m) if m.contains("line 1")),
+        "{err:?}"
+    );
+    let err = run_set_list(&dir, "a.txt\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::InvalidArgument(m) if m.contains("line 1")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_empty_list_is_an_error() {
+    let dir = set_dir("empty");
+    let err = run_set_list(&dir, "# nothing here\n\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::InvalidArgument(m) if m.contains("has no files")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_missing_file_names_the_file() {
+    let dir = set_dir("missing");
+    write_file(&dir, "a.txt", "one two three");
+    let err = run_set_list(&dir, "gone-hyp.txt\ta.txt\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::FileNotFound(p) if p.contains("gone-hyp.txt")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_empty_reference_names_the_file() {
+    let dir = set_dir("empty-ref");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "blank.txt", "  ...  \n");
+    let err = run_set_list(&dir, "a.txt\tblank.txt\n").expect_err("error");
+    assert!(
+        matches!(&err, CliError::InvalidArgument(m) if m.contains("blank.txt")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn set_empty_scored_file_is_all_lost() {
+    let dir = set_dir("empty-scored");
+    write_file(&dir, "ref.txt", "one two three");
+    write_file(&dir, "silent.txt", "");
+    let result = run_set_list(&dir, "silent.txt\tref.txt\n").expect("run");
+    assert!(
+        result
+            .message
+            .ends_with("(3 errors in 3 words: 0 substituted, 3 lost, 0 invented)"),
+        "{}",
+        result.message
+    );
+}
+
+#[test]
+fn set_flag_conflicts_are_refused_by_clap() {
+    let refused: [&[&str]; 7] = [
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "-f",
+            "a.srt",
+            "--reference-kind",
+            "script",
+        ],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "--reference",
+            "r.txt",
+            "--reference-kind",
+            "script",
+        ],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "--min-score",
+            "70",
+            "--reference-kind",
+            "script",
+        ],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "l.tsv",
+            "--duration",
+            "3",
+            "--reference-kind",
+            "script",
+        ],
+        &["whisper-apr", "score", "--set", "l.tsv"],
+        &["whisper-apr", "score"],
+        &[
+            "whisper-apr",
+            "score",
+            "--reference",
+            "r.txt",
+            "--set",
+            "l.tsv",
+            "--reference-kind",
+            "script",
+        ],
+    ];
+    for argv in refused {
+        assert!(parse(argv).is_err(), "{argv:?}");
+    }
+}
+
+#[test]
 fn reference_kind_needs_reference_or_set() {
     let path = temp_file("kind.srt", "1\n00:00:00,000 --> 00:00:02,000\nHello\n");
     let argv = [
@@ -446,4 +598,34 @@ fn reference_kind_needs_reference_or_set() {
     let args = parse(&argv).expect("clap accepts the flag; run refuses it");
     let error = crate::cli::run(args).expect_err("refused").to_string();
     assert!(error.starts_with("Invalid argument: --reference-kind"));
+}
+
+#[test]
+fn set_with_json_is_refused() {
+    let dir = set_dir("json");
+    write_file(&dir, "a.txt", "one two three");
+    let list_path = dir.join("list.tsv");
+    write_file(&dir, "list.tsv", "a.txt\ta.txt\n");
+    let args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_path.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    assert!(matches!(run(args), Err(CliError::InvalidArgument(_))));
+}
+
+#[test]
+fn set_unreadable_srt_cue_refuses_the_whole_set() {
+    let dir = set_dir("unreadable-srt");
+    write_file(&dir, "a.txt", "one two three");
+    let broken = "1\n00:00:00,000 --> 00:00:02,000\nzebra\n\nzebra zebra\n";
+    write_file(&dir, "broken.srt", broken);
+    // The first row is good: a refusal must still give no result and no total
+    let result = run_set_list(&dir, "a.txt\ta.txt\nbroken.srt\ta.txt\n").map(|r| r.message);
+    assert_refused(result, "broken.srt", 2);
 }
