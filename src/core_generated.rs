@@ -6787,3 +6787,7 @@ mod repetition_default_107 {
         assert_eq!(logits[13], -12.0, "-2 penalty plus -10 trigram block");
     }
 }
+
+#[cfg(test)]
+#[path = "end_token_tests.rs"]
+mod end_token_tests;
