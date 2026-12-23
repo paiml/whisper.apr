@@ -80,7 +80,7 @@ proof_obligations:
     formal: "forall s in speech: count(s, segments(transcribe_windows(audio, o, d))) = 1, for a decoder d that closes the sentences ending inside its window"
     applies_to: all
   - type: invariant
-    property: "Every second of speech is emitted once without cue boundaries"
+    property: "Every second of speech is emitted once without cue boundaries (up to the 0.5s tail guard)"
     formal: "forall t < len(audio): count(t, text(transcribe_windows(audio, o, d))) = 1, for a decoder d that returns no timestamps or one cue over the whole window"
     applies_to: all
   - type: invariant
@@ -148,7 +148,7 @@ falsification_tests:
     prediction: "verified"
     if_fails: "A backend has its own copy of the loop again, and a fix to one does not reach the other"
   - id: FALSIFY-CHUNKGAP-011
-    rule: "Every second of speech is emitted once without cue boundaries"
+    rule: "Every second of speech is emitted once without cue boundaries (up to the 0.5s tail guard)"
     test: "an_untimed_decode_says_every_second_once"
     prediction: "verified"
     if_fails: "The next window starts 25 s after a window whose 30 s were all emitted, and 5 s of speech appear twice"
