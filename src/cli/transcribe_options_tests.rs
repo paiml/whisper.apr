@@ -4,7 +4,7 @@
 //! by the sample values, so a wrong range or shift shows up in the words or cue times.
 
 use super::*;
-use crate::cli::args::{Args, Command, TranscribeArgs};
+use crate::cli::args::{Args, Command};
 use crate::cli::commands::run_transcribe;
 use crate::Segment;
 use std::path::Path;
@@ -94,4 +94,54 @@ fn an_offset_past_the_end_is_refused() {
     assert!(msg.contains("--offset-t 5000"), "{msg}");
     let msg = at("500");
     assert!(!msg.contains("--offset-t"), "a valid offset was refused: {msg}");
+}
+
+/// FALSIFY-TOPT-003
+#[test]
+fn every_unread_option_is_refused_by_name() {
+    let missing = Path::new("/nonexistent/options.wav");
+    let cases: &[&[&str]] = &[
+        &["--best-of", "2"],
+        &["--temperature", "0.2"],
+        &["--temperature-inc", "0.2"],
+        &["--no-timestamps", "-o", "srt"],
+        &["--entropy-thold", "2.4"],
+        &["--logprob-thold=-1.0"],
+        &["--no-speech-thold", "0.6"],
+    ];
+    let accepted: Vec<_> = cases
+        .iter()
+        .filter(|case| {
+            let name = case[0].split('=').next().expect("option name");
+            let msg = run_error(missing, case);
+            !(msg.contains(name) && msg.contains("not supported"))
+        })
+        .collect();
+    assert!(accepted.is_empty(), "accepted and ignored: {accepted:?}");
+}
+
+/// FALSIFY-TOPT-004
+#[test]
+fn options_that_have_their_effect_are_not_refused() {
+    let missing = Path::new("/nonexistent/options.wav");
+    let cases: &[&[&str]] = &[
+        &[],
+        &["--no-gpu"],
+        &["--no-prints"],
+        &["--no-fallback"],
+        &["--no-flash-attn"],
+        &["--no-timestamps"],
+        &["--timestamps", "-o", "srt"],
+        &["--processors", "1", "--speed", "1.0"],
+        &["--offset-n", "0", "--audio-ctx", "0", "--max-context=-1"],
+        &["--offset-t", "1000", "--duration", "1000"],
+        &["--temperature", "0"],
+        &["--temperature", "0.2", "--beam-size", "5"],
+        &["--prompt", "x", "--hotwords", "x", "--beam-size", "5"],
+        &["--language", "en", "--translate", "--profile"],
+    ];
+    for case in cases {
+        let msg = run_error(missing, case);
+        assert!(!msg.contains("not supported"), "{case:?} refused: {msg}");
+    }
 }

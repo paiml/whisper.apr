@@ -41,7 +41,7 @@ use crate::cli::args::{
 };
 
 use crate::cli::output::{format_output, OutputFormat};
-use crate::cli::transcribe_options::{select_range, transcribe_range};
+use crate::cli::transcribe_options::{reject_unread_options, select_range, transcribe_range};
 
 /// CLI error type
 #[derive(Debug, thiserror::Error)]
@@ -561,6 +561,7 @@ fn finalize_transcription(
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
+    reject_unread_options(&args)?;
     let start = Instant::now();
     let mut timings = Timings::default();
     let use_gpu = resolve_gpu_backend(args.gpu, global)?;
@@ -1353,10 +1354,10 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         max_context: -1,
         max_len: 0,
         audio_ctx: 0,
-        best_of: 2,
+        best_of: None,
         beam_size: -1,
         temperature: 0.0,
-        temperature_inc: 0.2,
+        temperature_inc: None,
         no_fallback: false,
         split_on_word: false,
         word_thold: None,
@@ -1364,9 +1365,9 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         repetition_penalty: false,
         timestamps: false,
         no_timestamps: false,
-        entropy_thold: 2.40,
-        logprob_thold: -1.0,
-        no_speech_thold: 0.6,
+        entropy_thold: None,
+        logprob_thold: None,
+        no_speech_thold: None,
         prompt: String::new(),
         hotwords: Vec::new(),
         suppress_regex: String::new(),
@@ -4422,10 +4423,10 @@ mod tests {
             max_context: -1,
             max_len: 0,
             audio_ctx: 0,
-            best_of: 2,
+            best_of: None,
             beam_size: -1,
             temperature: 0.0,
-            temperature_inc: 0.2,
+            temperature_inc: None,
             no_fallback: false,
             split_on_word: false,
             word_thold: None,
@@ -4433,9 +4434,9 @@ mod tests {
             repetition_penalty: false,
             timestamps: false,
             no_timestamps: false,
-            entropy_thold: 2.40,
-            logprob_thold: -1.0,
-            no_speech_thold: 0.6,
+            entropy_thold: None,
+            logprob_thold: None,
+            no_speech_thold: None,
             prompt: String::new(),
             hotwords: Vec::new(),
             suppress_regex: String::new(),
