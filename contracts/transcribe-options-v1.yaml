@@ -1,0 +1,51 @@
+metadata:
+  kind: pattern
+  version: "1.0.0"
+  author: "Sovereign AI Stack"
+  description: "transcribe command options: --offset-t and --duration select a part of the audio and keep its cue times"
+  crate: "whisper-apr"
+  references:
+    - "whisper.apr issue #154 (whisper.cpp option parity)"
+    - "src/cli/transcribe_options.rs — the range"
+
+equations:
+  range_on_file_timeline:
+    formula: "cues(audio, offset, duration) = shift(cues(audio[offset .. min(offset + duration, len)]), offset)"
+    domain: "16 kHz mono audio; offset and duration in milliseconds; duration 0 means to the end"
+    invariants:
+      - "only samples inside the range are decoded"
+      - "cue times are times in the input file, not in the range"
+      - "an offset at or after the end of the audio is an error, before the model is loaded"
+
+proof_obligations:
+  - type: invariant
+    property: "The range is decoded and cue times are file times"
+    formal: "forall c in cues(audio, offset, duration): offset <= c.start and c.end <= offset + duration"
+    applies_to: all
+  - type: invariant
+    property: "An offset past the end is an error"
+    formal: "offset > 0 and offset >= len(audio) implies Err"
+    applies_to: all
+
+falsification_tests:
+  - id: FALSIFY-TOPT-001
+    rule: "The range is decoded and cue times are file times"
+    test: "offset_and_duration_select_the_range_and_keep_file_time"
+    prediction: "verified"
+    if_fails: "--offset-t and --duration are accepted and the whole file is transcribed, or the cues start at zero again"
+  - id: FALSIFY-TOPT-002
+    rule: "An offset past the end is an error"
+    test: "an_offset_past_the_end_is_refused"
+    prediction: "verified"
+    if_fails: "An offset outside the audio gives an empty or a full transcript and exit 0"
+
+qa_gate:
+  id: QA-TRANSCRIBE-OPTIONS
+  name: "transcribe options contract"
+  min_coverage: 0.90
+  max_complexity: 10
+  required_tests:
+    - offset_and_duration_select_the_range_and_keep_file_time
+    - a_part_second_offset_is_not_rounded
+    - no_range_is_the_whole_audio_and_a_long_duration_stops_at_the_end
+    - an_offset_past_the_end_is_refused

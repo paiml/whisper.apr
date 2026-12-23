@@ -1,4 +1,4 @@
-//! Falsifiers for the `transcribe` audio range. No model file is needed.
+//! Falsifiers for `whisper-transcribe-options-v1`. No model file is needed.
 //!
 //! The range tests decode with a stand-in that hears one word per second of audio, numbered
 //! by the sample values, so a wrong range or shift shows up in the words or cue times.
