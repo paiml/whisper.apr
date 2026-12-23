@@ -1202,8 +1202,8 @@ pub enum ValidateOutputFormat {
 #[derive(Parser, Debug, Clone)]
 pub struct ScoreArgs {
     /// Input SRT file to score (the hypothesis when --reference is given)
-    #[arg(short = 'f', long = "file")]
-    pub input: PathBuf,
+    #[arg(short = 'f', long = "file", required = true)]
+    pub input: Option<PathBuf>,
 
     /// Minimum passing score (0-100)
     #[arg(long, default_value = "60", conflicts_with = "reference")]
@@ -1230,7 +1230,7 @@ pub struct ScoreArgs {
     pub reference: Option<PathBuf>,
 
     /// What the reference is; required with --reference
-    #[arg(long, value_enum, requires = "reference")]
+    #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
 }
 
@@ -2356,7 +2356,7 @@ mod tests {
         let args = args.expect("test parse should succeed");
         match args.command {
             Command::Score(s) => {
-                assert_eq!(s.input, PathBuf::from("transcript.srt"));
+                assert_eq!(s.input, Some(PathBuf::from("transcript.srt")));
                 assert_eq!(s.min_score, 60);
                 assert!(s.duration.is_none());
             }
@@ -2380,7 +2380,7 @@ mod tests {
         let args = args.expect("test parse should succeed");
         match args.command {
             Command::Score(s) => {
-                assert_eq!(s.input, PathBuf::from("video.srt"));
+                assert_eq!(s.input, Some(PathBuf::from("video.srt")));
                 assert_eq!(s.min_score, 75);
                 assert!((s.duration.unwrap() - 120.5).abs() < 0.01);
             }

@@ -176,6 +176,9 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Score(s) if s.reference.is_some() => {
             crate::cli::scoreboard::run_reference(s, &args)
         }
+        Command::Score(s) if s.reference_kind.is_some() => Err(CliError::InvalidArgument(
+            "--reference-kind needs --reference".into(),
+        )),
         Command::Score(s) => run_score(s.clone(), &args),
     }
 }
@@ -3191,11 +3194,14 @@ pub fn run_validate(args: ValidateArgs, global: &Args) -> CliResult<CommandResul
 /// Pure SRT parsing — no model loading required.
 /// Computes word count, TTR, silence ratio, and composite score.
 pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
-    if !args.input.exists() {
-        return Err(CliError::FileNotFound(args.input.display().to_string()));
+    let Some(input) = args.input.as_ref() else {
+        return Err(CliError::InvalidArgument("-f is required".into()));
+    };
+    if !input.exists() {
+        return Err(CliError::FileNotFound(input.display().to_string()));
     }
 
-    let content = fs::read_to_string(&args.input)?;
+    let content = fs::read_to_string(input)?;
     let entries = parse_srt_entries(&content);
 
     if entries.is_empty() {
@@ -3258,7 +3264,7 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
             .unwrap_or_default();
         let json = format!(
             "{{\n  \"file\": \"{}\",\n  \"word_count\": {word_count},\n  \"unique_words\": {unique_count},\n  \"type_token_ratio\": {ttr:.2},\n  \"segment_count\": {segment_count},\n  \"avg_segment_words\": {avg_segment_words:.1},\n  \"total_speech_secs\": {total_speech_secs:.1},\n  {silence_field}\"score\": {score},\n  \"pass\": {pass}\n}}",
-            args.input.display()
+            input.display()
         );
         println!("{json}");
     } else {
@@ -3268,7 +3274,7 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         let status = if pass { "PASS" } else { "FAIL" };
         println!(
             "{}: score={score}/100 ({status}) words={word_count} unique={unique_count} TTR={ttr:.2} segments={segment_count}{silence_str}",
-            args.input.display()
+            input.display()
         );
     }
 
