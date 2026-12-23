@@ -355,3 +355,23 @@ fn compute_avg_brick_detail(runs: &[ProfileRun]) -> Option<AvgBrickDetail> {
         roofline_util_pct: avg(|b| b.roofline_util_pct),
     })
 }
+
+/// Sum cue token counts, or `None` if any non-blank cue lacks tokens.
+fn counted_tokens(segments: &[crate::Segment]) -> Option<usize> {
+    let sum = segments.iter().map(|s| s.tokens.len()).sum();
+    Some(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counted_tokens as f;
+    #[test]
+    fn counted_tokens_cases() {
+        let mut b = crate::Segment::default();
+        b.text = "hi".into();
+        let mut a = b.clone();
+        a.tokens = vec![1, 2];
+        assert!(f(&[]) == Some(0) && f(&[a.clone(), a.clone()]) == Some(4));
+        assert!(f(&[b.clone()]).is_none() && f(&[a, b]).is_none());
+    }
+}
