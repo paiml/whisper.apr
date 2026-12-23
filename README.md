@@ -28,7 +28,7 @@ contract_count: 15
     <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT">
   </a>
   <a href="https://www.rust-lang.org/">
-    <img src="https://img.shields.io/badge/rust-1.75%2B-orange.svg" alt="Rust Version">
+    <img src="https://img.shields.io/badge/rust-1.91%2B-orange.svg" alt="Rust Version">
   </a>
 </p>
 
@@ -140,7 +140,7 @@ cargo install --path . --features converter
 whisper-apr transcribe -f audio.wav --model tiny        # needs `converter`
 whisper-apr transcribe -f audio.wav --model-path model.apr  # works in default build
 
-# Use specific model
+# Use a specific model by name (needs `converter`, as do the commands without --model-path below)
 whisper-apr transcribe -f audio.wav --model base
 
 # Boost domain vocabulary (safe with all model sizes)
@@ -160,15 +160,15 @@ whisper-apr transcribe -f podcast.mp3
 
 ```html
 <script type="module">
-  import init, { WhisperModel } from './whisper_apr.js';
+  import init, { WhisperAprWasm, TranscribeOptionsWasm } from './whisper_apr.js';
 
-  async function transcribe() {
+  async function transcribe(audio /* Float32Array, 16 kHz mono */) {
     await init();
 
-    const model = await WhisperModel.load('/models/whisper-tiny.apr');
-    const audioData = await fetchAudioAsFloat32Array('/audio/sample.wav');
+    const response = await fetch('/models/whisper-tiny.apr');
+    const model = WhisperAprWasm.fromAprBytes(new Uint8Array(await response.arrayBuffer()));
 
-    const result = await model.transcribe(audioData);
+    const result = model.transcribe(audio, new TranscribeOptionsWasm());
     console.log(result.text);
   }
 </script>
@@ -196,25 +196,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Streaming Transcription
 
 ```rust
-use whisper_apr::{StreamingProcessor, StreamingConfig};
+use std::path::Path;
+use whisper_apr::audio::decode::load_audio_file;
+use whisper_apr::{TranscribeOptions, WhisperApr};
 
-let config = StreamingConfig {
-    chunk_duration_ms: 5000,
-    overlap_ms: 500,
-    language: Some("en"),
-};
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = WhisperApr::load_from_apr(&std::fs::read("whisper-tiny.apr")?)?;
+    // load_audio_file returns 16 kHz mono samples.
+    let audio = load_audio_file(Path::new("sample.wav"))?;
+    let mut session = model.create_streaming_session(TranscribeOptions::default(), 16_000);
 
-let mut processor = StreamingProcessor::new(model, config);
-
-// Feed audio chunks as they arrive
-while let Some(chunk) = audio_source.next_chunk() {
-    if let Some(partial) = processor.process_chunk(&chunk)? {
-        println!("Partial: {}", partial.text);
+    // Feed audio as it arrives; here, one second at a time.
+    for chunk in audio.chunks(16_000) {
+        if let Some(partial) = session.push(chunk)? {
+            println!("Partial: {}", partial.text);
+        }
     }
-}
 
-let final_result = processor.finalize()?;
-println!("Final: {}", final_result.text);
+    // Transcribe what is left, shorter than a full 30 s chunk.
+    if let Some(last) = session.flush()? {
+        println!("Final: {}", last.text);
+    }
+    Ok(())
+}
 ```
 
 ---
@@ -223,7 +227,7 @@ println!("Final: {}", final_result.text);
 
 ### Prerequisites
 
-- Rust 1.75+ with `wasm32-unknown-unknown` target
+- Rust 1.91+ (required by the `aprender` crates), plus the `wasm32-unknown-unknown` target for WASM
 - wasm-pack (for WASM builds)
 
 ### From crates.io
@@ -250,7 +254,7 @@ cd whisper.apr
 cargo build --release
 
 # Build WASM
-make wasm
+make build-wasm
 
 # Run tests
 cargo test
@@ -399,76 +403,13 @@ whisper.apr can load pre-quantized GGUF models from HuggingFace directly:
 
 ## API Reference
 
-### Core Types
+The full reference is on [docs.rs](https://docs.rs/whisper-apr). The main names:
 
-```rust
-/// Main model interface
-pub struct WhisperModel { /* ... */ }
+- Library: `WhisperApr` (`load_from_apr`, `transcribe`, `detect_language`, `create_streaming_session`),
+  `TranscribeOptions`, `TranscriptionResult` (`text`, `language`, `segments`).
+- Browser bindings: `WhisperAprWasm` (`fromAprBytes`, `transcribe`, `detectLanguage`),
+  `TranscribeOptionsWasm` (`setLanguage`, `setTask`, `setBeamSize`, `setTemperature`).
 
-impl WhisperModel {
-    /// Load model from .apr file
-    pub fn load(path: impl AsRef<Path>) -> WhisperResult<Self>;
-
-    /// Load with custom options
-    pub fn load_with_options(path: impl AsRef<Path>, opts: LoadOptions) -> WhisperResult<Self>;
-
-    /// Transcribe audio samples (f32, 16kHz mono)
-    pub fn transcribe(&self, audio: &[f32], opts: TranscribeOptions) -> WhisperResult<TranscribeResult>;
-
-    /// Translate to English
-    pub fn translate(&self, audio: &[f32], opts: TranscribeOptions) -> WhisperResult<TranscribeResult>;
-
-    /// Detect language
-    pub fn detect_language(&self, audio: &[f32]) -> WhisperResult<DetectedLanguage>;
-}
-
-/// Transcription options
-pub struct TranscribeOptions {
-    pub language: Option<String>,      // Force language (None = auto-detect)
-    pub task: Task,                    // Transcribe or Translate
-    pub beam_size: usize,              // Beam search width (1 = greedy)
-    pub best_of: usize,               // Sample multiple and pick best
-    pub temperature: f32,              // Sampling temperature
-    pub compression_ratio_threshold: f32,
-    pub logprob_threshold: f32,
-    pub no_speech_threshold: f32,
-}
-
-/// Transcription result
-pub struct TranscribeResult {
-    pub text: String,
-    pub segments: Vec<Segment>,
-    pub language: String,
-    pub language_probability: f32,
-}
-```
-
-### WASM Bindings
-
-```typescript
-// TypeScript definitions
-export class WhisperModel {
-  static load(url: string): Promise<WhisperModel>;
-  transcribe(audio: Float32Array, options?: TranscribeOptions): Promise<TranscribeResult>;
-  translate(audio: Float32Array, options?: TranscribeOptions): Promise<TranscribeResult>;
-  detectLanguage(audio: Float32Array): Promise<DetectedLanguage>;
-  free(): void;
-}
-
-export interface TranscribeOptions {
-  language?: string;
-  task?: 'transcribe' | 'translate';
-  beamSize?: number;
-  temperature?: number;
-}
-
-export interface TranscribeResult {
-  text: string;
-  segments: Segment[];
-  language: string;
-  languageProbability: number;
-}
-```
 
 ---
 
@@ -485,12 +426,6 @@ whisper-apr transcribe -f audio.wav --model tiny
 
 # Boost domain-specific vocabulary during decoding
 whisper-apr transcribe -f lecture.wav --hotwords "Kubernetes,etcd,gRPC"
-
-# Probe model internals (forward-pass debugging)
-whisper-apr probe --model-path model.apr
-
-# Check model configuration
-whisper-apr config-check --model-path model.apr
 
 # Run parity checks against reference implementations
 whisper-apr parity --model-path model.apr -f audio.wav
@@ -510,7 +445,7 @@ WAV, MP3, FLAC, OGG/Vorbis, AAC, M4A, MKV/WebM (via symphonia).
 Zero-JavaScript demos showcasing whisper.apr capabilities. All demos are pure Rust/WASM with Probar serving (handles required COOP/COEP headers for SharedArrayBuffer):
 
 ```text
-cd demos && probar serve
+make -C demos serve   # builds, then serves with probar
 # Open http://localhost:8080
 ```
 
@@ -534,23 +469,11 @@ probar coverage               # Pixel regression tests
 
 ## Running Examples
 
-The `examples/` directory contains 100+ examples demonstrating various features:
+`Cargo.toml` turns example auto-discovery off and declares one example, so `cargo run --example <name>`
+works only for that one; the other files in `examples/` are not built by Cargo.
 
 ```text
-# Basic transcription
-cargo run --example basic_transcription --release
-
-# Benchmark pipeline performance
-cargo run --example benchmark_pipeline --release
-
-# TUI-based benchmark visualization
-cargo run --example benchmark_tui --release --features tui
-
-# Format comparison (APR vs SafeTensors)
-cargo run --example format_comparison --release
-
-# List all available examples
-ls examples/*.rs | xargs -I {} basename {} .rs
+cargo run --example filterbank_embedding --features converter
 ```
 
 ---
@@ -582,8 +505,8 @@ whisper.apr/
 ### Make Commands
 
 ```text
-make build      # Build release
-make wasm       # Build WASM package
+make build      # Debug build with all features
+make build-wasm # Build WASM package (needs wasm-pack)
 make test       # Run all tests
 make bench      # Run benchmarks
 make lint       # Clippy + fmt check
@@ -597,14 +520,12 @@ make docs       # Build documentation
 # Unit tests (fast, no large models)
 cargo test --lib
 
-# Integration tests (requires large models, feature-gated)
-cargo test --features integration-tests
-
 # WASM tests (requires wasm-pack)
 wasm-pack test --headless --chrome
 ```
 
-> **Note:** Integration tests that load large models are behind the `integration-tests` feature flag.
+> **Note:** with `--features integration-tests` the test targets do not all compile at the moment
+> ([#190](https://github.com/paiml/whisper.apr/issues/190)).
 > Heavy lib tests that allocate large decoders are marked `#[ignore]` and skipped by default.
 
 ---
@@ -733,7 +654,7 @@ so run it by hand.
 
 ## See Also
 
-- [Cookbook](examples/) — 104 runnable examples
+- [Examples](examples/) — source files; see [Running Examples](#running-examples)
 
 ## License
 
