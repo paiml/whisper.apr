@@ -361,7 +361,11 @@ fn measured(window: &[f32], no_speech_prob: f32, avg_logprob: f32) -> DecodedWin
         no_speech_prob: Some(no_speech_prob),
         avg_logprob: Some(avg_logprob),
     };
-    DecodedWindow { result, stats }
+    DecodedWindow {
+        result,
+        stats,
+        single_timestamp_ending: false,
+    }
 }
 
 /// #187 — a silent start and a silent tail give no words, and the loop moves on
@@ -450,4 +454,105 @@ fn a_long_untimed_recording_keeps_numbers_and_domains_whole() {
     assert_eq!(out.text, said);
     let cues: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(cues, ["It costs 3.5 dollars.", "See example.com today."]);
+}
+
+fn timed_window(end: f32, text: &str, single: bool) -> DecodedWindow {
+    let mut w = DecodedWindow::from(result(vec![Segment {
+        start: 0.0,
+        end,
+        text: text.to_string(),
+        tokens: vec![],
+    }]));
+    w.single_timestamp_ending = single;
+    w
+}
+
+/// Run `30 s + tail_cs * 0.01 s`: window 1 covers 30 s, window 2 ends at `mark_secs`.
+fn last_window(tail_cs: usize, mark_secs: f32, single: bool) -> (usize, String) {
+    let recording = &audio(60)[..(3000 + tail_cs) * 160];
+    let mut windows = 0;
+    let out = WhisperApr::transcribe_windows(recording, &TranscribeOptions::default(), |w, _| {
+        windows += 1;
+        let (end, text) = match windows {
+            1 => (30.0, "a"),
+            2 => (mark_secs, "b"),
+            _ => (w.len() as f32 / RATE, "c"),
+        };
+        Ok(timed_window(end, text, single))
+    })
+    .expect("the stand-in decoder never fails");
+    (windows, out.text)
+}
+
+#[test]
+fn single_timestamp_ending_under_one_second_on_last_window_stops() {
+    assert_eq!(last_window(1196, 11.36, true), (2, String::from("a b")));
+}
+
+#[test]
+fn a_rest_of_exactly_one_second_is_still_decoded() {
+    assert_eq!(last_window(1236, 11.36, true), (3, String::from("a b c")));
+}
+
+#[test]
+fn a_thirteen_second_rest_after_one_mark_is_still_decoded() {
+    assert_eq!(last_window(3000, 17.0, true), (3, String::from("a b c")));
+}
+
+#[test]
+fn two_closing_marks_still_decode_a_short_rest() {
+    assert_eq!(last_window(1196, 11.36, false), (3, String::from("a b c")));
+}
+
+#[test]
+fn a_short_rest_in_a_non_final_window_is_still_decoded() {
+    let mut starts = Vec::new();
+    let out = WhisperApr::transcribe_windows(&audio(45), &TranscribeOptions::default(), |w, _| {
+        starts.push(w[0] / RATE);
+        let (end, text) = match starts.len() {
+            1 => (29.40, "first"),
+            _ => (w.len() as f32 / RATE, "second"),
+        };
+        Ok(timed_window(end, text, true))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!((starts.len(), out.text.as_str()), (2, "first second"));
+    assert!((starts[1] - 29.40).abs() < 1e-3, "{starts:?}");
+}
+
+#[test]
+fn an_untimed_window_still_decodes_a_short_rest() {
+    let recording = &audio(31)[..3060 * 160];
+    let mut windows = 0;
+    let out = WhisperApr::transcribe_windows(recording, &TranscribeOptions::default(), |_, _| {
+        windows += 1;
+        let mut out = result(vec![]);
+        let text = if windows == 1 { "first" } else { "tail" };
+        out.text = text.to_string();
+        Ok(out)
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!((windows, out.text.as_str()), (2, "first tail"));
+}
+
+#[test]
+fn both_pipelines_set_single_timestamp_ending() {
+    const CALL: &str = "decode_stats::single_timestamp_ending(";
+    let cpu = include_str!("core_generated.rs");
+    let cuda = include_str!("cuda/impl_generated.rs");
+    for (name, source, header) in [
+        ("CPU", cpu, "fn transcribe_single_chunk("),
+        ("CUDA", cuda, "fn transcribe_gpu_single_chunk("),
+    ] {
+        let (_, rest) = source.split_once(header).expect(name);
+        let (body, _) = rest.split_once("\n    }\n").expect(name);
+        let code: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(code.contains(CALL), "{name}");
+        assert!(!code.contains("single_timestamp_ending: false"), "{name}");
+        assert!(!code.contains("single_timestamp_ending: true"), "{name}");
+    }
 }
