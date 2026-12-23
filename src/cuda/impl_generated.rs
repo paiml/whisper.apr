@@ -1204,7 +1204,7 @@ impl WhisperCuda {
     /// - `encoder_output`: Optional encoder hidden states for cross-attention.
     ///   If None, cross-attention is skipped (useful for testing self-attention).
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_block_gpu(
@@ -1392,7 +1392,7 @@ impl WhisperCuda {
     ///
     /// Output tensor on GPU [1, d_model] (still on GPU, no D2H)
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_block_gpu_stream(
@@ -1667,7 +1667,7 @@ impl WhisperCuda {
     /// - `pos`: Current position in sequence
     /// - `encoder_output`: Encoder hidden states for cross-attention
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_token_gpu(
@@ -1712,7 +1712,7 @@ impl WhisperCuda {
     ///
     /// GPU-resident output tensor (no D2H - caller handles sync and download)
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_token_gpu_stream(
@@ -2454,7 +2454,7 @@ impl WhisperCuda {
     ///
     /// Logits over vocabulary (n_vocab)
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     pub fn forward_one_gpu_resident(
         &mut self,
@@ -2712,7 +2712,7 @@ impl WhisperCuda {
     ///
     /// Logits over vocabulary (n_vocab)
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: its projection differs from the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     pub fn forward_one_gpu(
         &mut self,
@@ -2933,7 +2933,7 @@ impl WhisperCuda {
     /// Uses `forward_decoder_block_executor()` which uses the executor's
     /// persistent stream for GEMV operations, avoiding stream creation overhead.
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_one_executor(
@@ -3509,7 +3509,7 @@ impl WhisperCuda {
     /// - `pos`: Current position in sequence
     /// - `encoder_output`: Optional encoder hidden states for cross-attention
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_block_executor(
@@ -3699,7 +3699,7 @@ impl WhisperCuda {
     ///
     /// Uses `forward_decoder_block_executor` for all layers.
     ///
-    /// Experimental: the results differ from the CPU decoder, and `transcribe_gpu` does not use
+    /// Experimental: not checked against the CPU decoder, and `transcribe_gpu` does not use
     /// this function (see #206).
     #[cfg(feature = "cuda")]
     pub fn forward_decoder_token_executor(
