@@ -1129,7 +1129,10 @@ impl WhisperApr {
         if self.config.model_family == format::ModelFamily::Moonshine {
             2 // SentencePiece EOS token
         } else {
-            tokenizer::special_tokens::EOT
+            // 50256 on English-only models, 50257 on the others (#198).
+            let n_vocab = self.config.n_vocab as usize;
+            tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab)
+                .map_or(tokenizer::special_tokens::EOT, |specials| specials.eot)
         }
     }
 

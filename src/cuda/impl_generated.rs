@@ -2776,9 +2776,12 @@ impl WhisperCuda {
     /// Transcribed token IDs
     pub fn transcribe_cuda(&mut self, mel: &[f32]) -> WhisperResult<Vec<u32>> {
         let encoder_output = self.encode_cuda(mel)?;
+        let n_vocab = self.config.n_vocab as usize;
+        let specials =
+            crate::tokenizer::special_tokens::SpecialTokens::try_for_vocab_size(n_vocab)?;
 
         // Simple greedy decode
-        let mut tokens = vec![50258_u32]; // SOT token
+        let mut tokens = vec![specials.sot];
         let max_tokens = 448;
 
         for _ in 0..max_tokens {
@@ -2789,9 +2792,9 @@ impl WhisperCuda {
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .map_or(50257, |(idx, _)| idx as u32); // EOT fallback
+                .map_or(specials.eot, |(idx, _)| idx as u32); // EOT fallback
 
-            if next_token == 50257 {
+            if next_token == specials.eot {
                 // EOT
                 break;
             }

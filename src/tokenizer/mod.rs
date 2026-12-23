@@ -185,12 +185,9 @@ impl BpeTokenizer {
             return Ok(String::new());
         }
 
+        let end = self.vocab.end_of_text();
         let filtered: Vec<u32> = if skip_special {
-            tokens
-                .iter()
-                .filter(|&&t| t < special_tokens::EOT)
-                .copied()
-                .collect()
+            tokens.iter().filter(|&&t| t < end).copied().collect()
         } else {
             tokens.to_vec()
         };

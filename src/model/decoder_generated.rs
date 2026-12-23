@@ -4171,7 +4171,12 @@ impl<'a> SpeculativeDecoderWrapper<'a> {
             decoder,
             encoder_output,
             cache: std::cell::RefCell::new(cache),
-            eos_token_id: 50257, // Whisper's <|endoftext|> token
+            eos_token_id: crate::tokenizer::special_tokens::SpecialTokens::from_vocab_size(
+                decoder.n_vocab,
+            )
+            .map_or(crate::tokenizer::special_tokens::EOT, |specials| {
+                specials.eot
+            }),
         }
     }
 

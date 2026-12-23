@@ -518,10 +518,11 @@ impl Vocabulary {
         }
 
         // Collect all bytes
+        let end = self.end_of_text();
         let mut bytes = Vec::new();
         for &token_id in tokens {
             // Skip special tokens for text output
-            if token_id >= special_tokens::EOT {
+            if token_id >= end {
                 continue;
             }
             let token_bytes = self.get_bytes(token_id)?;
@@ -530,6 +531,16 @@ impl Vocabulary {
 
         // Convert bytes to UTF-8 string (lossy conversion for robustness)
         Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The id of this vocabulary's `<|endoftext|>`; ids from it on are not text.
+    ///
+    /// By its name. A vocabulary that names none goes by its size, and one of
+    /// no known size counts as multilingual (#198).
+    pub(crate) fn end_of_text(&self) -> u32 {
+        self.get_id(b"<|endoftext|>")
+            .or_else(|| special_tokens::SpecialTokens::from_vocab_size(self.len()).map(|s| s.eot))
+            .unwrap_or(special_tokens::EOT)
     }
 
     /// Get number of merge rules
