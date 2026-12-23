@@ -168,3 +168,6 @@ mod window_loop_tests;
 
 #[cfg(test)]
 mod warmup_tests;
+
+#[cfg(test)]
+mod quantized_forward_tests;
