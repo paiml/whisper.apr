@@ -4175,12 +4175,7 @@ impl<'a> SpeculativeDecoderWrapper<'a> {
             decoder,
             encoder_output,
             cache: std::cell::RefCell::new(cache),
-            eos_token_id: crate::tokenizer::special_tokens::SpecialTokens::from_vocab_size(
-                decoder.n_vocab,
-            )
-            .map_or(crate::tokenizer::special_tokens::EOT, |specials| {
-                specials.eot
-            }),
+            eos_token_id: decoder.default_eos_token(),
         }
     }
 
@@ -4291,7 +4286,7 @@ pub struct WhisperSpeculativeConfig {
     pub acceptance_threshold: f32,
     /// Maximum tokens to generate
     pub max_tokens: usize,
-    /// EOS token ID
+    /// EOS token ID; the default (50257) resolves to `<|endoftext|>` on known Whisper vocabularies.
     pub eos_token: u32,
 }
 
@@ -4309,11 +4304,25 @@ impl Default for WhisperSpeculativeConfig {
 
 #[cfg(feature = "realizar-inference")]
 impl Decoder {
+    fn default_eos_token(&self) -> u32 {
+        crate::tokenizer::special_tokens::SpecialTokens::from_vocab_size(self.n_vocab)
+            .map_or(crate::tokenizer::special_tokens::EOT, |s| s.eot)
+    }
+
+    fn speculative_eos_token(&self, config: &WhisperSpeculativeConfig) -> u32 {
+        if config.eos_token == crate::tokenizer::special_tokens::EOT {
+            self.default_eos_token()
+        } else {
+            config.eos_token
+        }
+    }
+
     fn speculative_draft_tokens(
         draft_decoder: &Decoder,
         encoder_output: &[f32],
         start_token: u32,
         config: &WhisperSpeculativeConfig,
+        eos_token: u32,
         draft_cache: &mut DecoderKVCache,
         draft_scratch: &mut DecoderScratch,
     ) -> WhisperResult<Vec<u32>> {
@@ -4328,7 +4337,7 @@ impl Decoder {
             )?;
             let (next_token, _prob) = sample_with_prob(&draft_logits);
             draft_tokens.push(next_token);
-            if next_token == config.eos_token {
+            if next_token == eos_token {
                 break;
             }
             current_token = next_token;
@@ -4341,7 +4350,7 @@ impl Decoder {
         draft_decoder: &Decoder,
         encoder_output: &[f32],
         draft_tokens: &[u32],
-        config: &WhisperSpeculativeConfig,
+        eos_token: u32,
         tokens: &mut Vec<u32>,
         draft_cache: &mut DecoderKVCache,
         target_cache: &mut DecoderKVCache,
@@ -4365,7 +4374,7 @@ impl Decoder {
             let (target_token, _target_prob) = sample_with_prob(&target_logits);
             if draft_token == target_token {
                 tokens.push(draft_token);
-                if draft_token == config.eos_token {
+                if draft_token == eos_token {
                     return Ok(true);
                 }
                 continue;
@@ -4380,7 +4389,7 @@ impl Decoder {
                     draft_scratch,
                 )?;
             }
-            return Ok(target_token == config.eos_token);
+            return Ok(target_token == eos_token);
         }
         Ok(false)
     }
@@ -4405,6 +4414,13 @@ impl Decoder {
         initial_tokens: &[u32],
         config: &WhisperSpeculativeConfig,
     ) -> WhisperResult<Vec<u32>> {
+        if draft_decoder.n_vocab != self.n_vocab {
+            return Err(WhisperError::Model(format!(
+                "draft vocabulary size {} does not match target vocabulary size {}",
+                draft_decoder.n_vocab, self.n_vocab
+            )));
+        }
+        let eos_token = self.speculative_eos_token(config);
         let mut draft_cache = draft_decoder.create_kv_cache();
         let mut target_cache = self.create_kv_cache();
         let mut draft_scratch = draft_decoder.create_decoder_scratch();
@@ -4435,6 +4451,7 @@ impl Decoder {
                 encoder_output,
                 start_token,
                 config,
+                eos_token,
                 &mut draft_cache,
                 &mut draft_scratch,
             )?;
@@ -4445,7 +4462,7 @@ impl Decoder {
                 draft_decoder,
                 encoder_output,
                 &draft_tokens,
-                config,
+                eos_token,
                 &mut tokens,
                 &mut draft_cache,
                 &mut target_cache,

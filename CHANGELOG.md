@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documentation they ran on the CPU. Use `WhisperCuda::transcribe_gpu`. (#202)
 
 ### Fixed
+- Speculative decoding (`Decoder::generate_speculative`) now uses the decoder's own
+  `<|endoftext|>` token instead of 50257 on English-only models, and refuses draft and target
+  decoders with different vocabulary sizes. (#198)
 - `transcribe` refuses `--translate` and `--language` (other than `en` or `auto`) on an
   English-only Whisper model, which has no language or task tokens; `translate` now names the kind
   of model it refuses (Moonshine or English-only Whisper). (#198)
