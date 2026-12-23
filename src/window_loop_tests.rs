@@ -164,7 +164,7 @@ fn assert_every_second_once(out: &TranscriptionResult, secs: usize) {
 
 /// FALSIFY-CHUNKGAP-011 — a decode without timestamps (English-only models) has no
 /// cue boundary to start again from, so its whole window is taken and the next
-/// window starts where it ended. A 25 s advance says s25..s29 twice.
+/// window starts where it ended (up to the 0.5 s tail guard). A 25 s advance says s25..s29 twice.
 #[test]
 fn an_untimed_decode_says_every_second_once() {
     for secs in [20, 31, 70] {
@@ -339,4 +339,18 @@ fn the_cuda_pipeline_uses_the_shared_window_loop() {
         arguments[..end].contains(ONE_WINDOW),
         "the one call of {ONE_WINDOW} is not in the shared loop's closure"
     );
+}
+
+#[test]
+fn a_tail_under_half_a_second_is_skipped() {
+    let (buf, opts, mut base) = (audio(31), TranscribeOptions::default(), result(vec![]));
+    base.text = "speech".into();
+    for (secs, want) in [(30.4, 1), (30.6, 2)] {
+        let mut calls = 0;
+        let r = WhisperApr::transcribe_windows(&buf[..(secs * RATE) as usize], &opts, |_, _| {
+            calls += 1;
+            Ok(base.clone())
+        });
+        assert!(r.is_ok() && calls == want, "{secs}s: {calls}");
+    }
 }
