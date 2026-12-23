@@ -6816,3 +6816,7 @@ mod end_token_tests;
 #[cfg(test)]
 #[path = "kv_share_tests.rs"]
 mod kv_share_tests;
+
+#[cfg(test)]
+#[path = "detect_language_tests.rs"]
+mod detect_language_tests;
