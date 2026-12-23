@@ -1228,9 +1228,10 @@ pub struct ScoreArgs {
     /// Reference text (plain text or .srt) to measure word errors against.
     ///
     /// Word rules, the same for every engine: lowercase; apostrophes (' and U+2019)
-    /// removed ("don't" -> "dont"); hyphens, dashes, slashes and underscores split words;
-    /// a '.' or ',' between two digits stays in the number ("3.5"); other punctuation
-    /// separates words; numbers are not converted to words. For .srt, cue numbers,
+    /// removed ("don't" -> "dont"); a '.' or ',' directly between two digits 0 to 9 stays
+    /// in the number ("3.5"); every other character that is not a letter or number (Unicode
+    /// alphabetic or numeric) separates words, hyphens, dashes, slashes and underscores
+    /// among them; numbers are not converted to words. For .srt, cue numbers,
     /// timestamps and whole [TAG] words are dropped. An .srt with a cue that cannot be read
     /// is refused.
     ///

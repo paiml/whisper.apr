@@ -9,10 +9,11 @@ use super::set::{pooled, pooled_range, run_file, Scored};
 use super::{kind_name, wer_percent, ReferenceKind, WordErrors};
 
 /// The word rules, written in every report
-const WORD_RULES: &str = "lowercase; apostrophes (' and U+2019) removed; hyphens, dashes, \
-    slashes and underscores split words; a '.' or ',' between two digits stays in the number; \
-    other punctuation separates words; numbers are not converted to words; in .srt files cue \
-    numbers, timestamps and whole [TAG] words are dropped";
+const WORD_RULES: &str = "lowercase; apostrophes (' and U+2019) removed; a '.' or ',' \
+    directly between two digits 0 to 9 stays in the number; every other character that is not a \
+    letter or number (Unicode alphabetic or numeric) separates words, hyphens, dashes, slashes \
+    and underscores among them; numbers are not converted to words; in .srt files cue numbers, \
+    timestamps and whole [TAG] words are dropped";
 
 #[derive(Serialize)]
 struct Head {
