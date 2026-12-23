@@ -400,7 +400,16 @@ impl LinearWeights {
     ///
     /// # Returns
     /// Output tensor (batch_size x seq_len x out_features) flattened
+    ///
+    /// # Errors
+    /// Returns an error for an input of the wrong size, and for weights that are quantized
+    /// (f16 or int8): use `forward_simd` for those.
     pub fn forward(&self, input: &[f32], seq_len: usize) -> WhisperResult<Vec<f32>> {
+        if self.weight.len() != self.in_features * self.out_features {
+            return Err(WhisperError::Model(
+                "forward needs f32 weights; use forward_simd for quantized ones".into(),
+            ));
+        }
         if input.len() % (seq_len * self.in_features) != 0 {
             return Err(WhisperError::Model("input size mismatch".into()));
         }
