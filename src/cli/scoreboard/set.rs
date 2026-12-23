@@ -30,7 +30,8 @@ pub(super) struct Scored {
 /// Entry point of `score --set`.
 ///
 /// # Errors
-/// Returns an error for a list without files, a row without exactly two columns, a missing file, an empty reference or a failed write. No row is skipped.
+/// Returns an error for a list without files, a row without exactly two columns, a missing
+/// file, an empty reference or a failed write. No row is skipped.
 pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
     run_set_to(args, global, &mut std::io::stdout().lock())
 }
