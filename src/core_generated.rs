@@ -897,8 +897,9 @@ impl WhisperApr {
         (kept, seek)
     }
 
-    /// Transcribe audio of any length, one encoder window at a time, for every
-    /// backend. `decode_window` transcribes one window and returns its segments
+    /// Transcribe audio of any length, one encoder window at a time, for
+    /// `WhisperApr::transcribe` and `WhisperCuda::transcribe_gpu`. `decode_window`
+    /// transcribes one window and returns its segments
     /// in window-local seconds.
     ///
     /// The CPU and the CUDA pipeline each used to have their own loop. The CPU copy
@@ -3569,6 +3570,34 @@ impl VadSpeechSegment {
     #[must_use]
     pub fn has_text(&self) -> bool {
         !self.text.is_empty()
+    }
+}
+
+/// Kani harnesses of `whisper-chunk-advance-v1`. Both inputs are symbolic, from 0 up to one
+/// whole window, so the advance floor lies inside the range.
+#[cfg(kani)]
+mod chunk_advance_proofs {
+    use super::*;
+
+    /// chunk-advance-kani-001: advance never outruns the decode.
+    #[kani::proof]
+    fn chunk_advance_kani_001() {
+        let window: usize = kani::any();
+        let covered: usize = kani::any();
+        kani::assume(window <= WhisperApr::CHUNK_SAMPLES);
+        kani::assume(covered <= WhisperApr::CHUNK_SAMPLES);
+        kani::assume(covered >= WhisperApr::MIN_ADVANCE_SAMPLES);
+        assert!(WhisperApr::window_advance(window, covered) <= covered);
+    }
+
+    /// chunk-advance-kani-002: loop progress.
+    #[kani::proof]
+    fn chunk_advance_kani_002() {
+        let window: usize = kani::any();
+        let covered: usize = kani::any();
+        kani::assume(window > 0 && window <= WhisperApr::CHUNK_SAMPLES);
+        kani::assume(covered <= WhisperApr::CHUNK_SAMPLES);
+        assert!(WhisperApr::window_advance(window, covered) > 0);
     }
 }
 

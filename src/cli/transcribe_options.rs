@@ -1,0 +1,104 @@
+//! `transcribe` options: the audio range (`--offset-t`, `--duration`) and the refusal of
+//! options that nothing reads.
+//!
+//! An option that is accepted and ignored gives the user a normal exit and a wrong idea of
+//! what was run. The options listed here are refused before any model is loaded; other
+//! groups follow.
+
+use super::args::TranscribeArgs;
+use super::commands::{CliError, CliResult};
+use crate::TranscriptionResult;
+
+/// Samples in one millisecond of 16 kHz audio.
+const SAMPLES_PER_MS: usize = 16;
+
+/// Options set on the command line that have no effect in this build.
+///
+/// Not listed, because the requested effect is what already happens: `--no-fallback` and
+/// `--temperature 0`. Greedy decoding never reads the temperature; a beam search does, so
+/// `--temperature` is refused only without one.
+fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
+    [
+        ("--best-of", args.best_of.is_some()),
+        (
+            "--temperature without --beam-size",
+            args.beam_size <= 0 && args.temperature > 0.0,
+        ),
+        ("--temperature-inc", args.temperature_inc.is_some()),
+        ("--entropy-thold", args.entropy_thold.is_some()),
+        ("--logprob-thold", args.logprob_thold.is_some()),
+        ("--no-speech-thold", args.no_speech_thold.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+/// Refuse options that would be ignored, before any audio or model is loaded.
+///
+/// # Errors
+/// `InvalidArgument` naming every such option.
+#[provable_contracts_macros::contract(
+    "whisper-transcribe-options-v1",
+    equation = "no_silent_option"
+)]
+pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
+    let refused = unread_options(args);
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: transcribe has no effect for it yet (whisper-apr#154). \
+         Remove the option(s); the transcript is the same without them.",
+        refused.join(", ")
+    )))
+}
+
+/// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one
+/// that runs past the end, means "to the end".
+///
+/// # Errors
+/// `InvalidArgument` when the offset is at or after the end of the audio.
+pub(crate) fn select_range(samples: &[f32], offset_ms: u32, duration_ms: u32) -> CliResult<&[f32]> {
+    let start = (offset_ms as usize).saturating_mul(SAMPLES_PER_MS);
+    if offset_ms > 0 && start >= samples.len() {
+        return Err(CliError::InvalidArgument(format!(
+            "--offset-t {offset_ms} is at or after the end of the audio ({} ms)",
+            samples.len() / SAMPLES_PER_MS
+        )));
+    }
+    let end = match duration_ms {
+        0 => samples.len(),
+        ms => start
+            .saturating_add((ms as usize).saturating_mul(SAMPLES_PER_MS))
+            .min(samples.len()),
+    };
+    Ok(&samples[start..end])
+}
+
+/// Decode the selected range and put the cues back on the time line of the file.
+///
+/// # Errors
+/// The error of `select_range` or of `decode`.
+#[provable_contracts_macros::contract(
+    "whisper-transcribe-options-v1",
+    equation = "range_on_file_timeline"
+)]
+pub(crate) fn transcribe_range(
+    samples: &[f32],
+    offset_ms: u32,
+    duration_ms: u32,
+    decode: impl FnOnce(&[f32]) -> CliResult<TranscriptionResult>,
+) -> CliResult<TranscriptionResult> {
+    let mut result = decode(select_range(samples, offset_ms, duration_ms)?)?;
+    let shift = offset_ms as f32 / 1000.0;
+    for segment in &mut result.segments {
+        segment.start += shift;
+        segment.end += shift;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+#[path = "transcribe_options_tests.rs"]
+mod tests;
