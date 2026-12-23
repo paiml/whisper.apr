@@ -157,7 +157,9 @@ jobs:
   build-binaries:
     needs: [create-release, publish]
     if: needs.create-release.outputs.has_binaries == 'true'
-    runs-on: [self-hosted, clean-room]
+    # X64: downloads the x86_64 build of cross, and builds and strips the
+    # x86_64 targets with the host toolchain.
+    runs-on: [self-hosted, clean-room, X64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
