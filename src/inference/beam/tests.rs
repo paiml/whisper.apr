@@ -589,3 +589,39 @@ fn beam_size_one_is_greedy() {
         assert_eq!(result, greedy.expect("greedy"));
     }
 }
+
+// =========================================================================
+// When the search stops, and what it compares (#197)
+// =========================================================================
+
+#[test]
+fn an_unlikely_early_end_does_not_cut_the_result() {
+    let (result, _) = pinned(2, early_end);
+    assert_eq!(result, [9, 1, 1, 1, 0]);
+}
+
+/// Ending at once (0.4) is worse per token than saying 1 first (0.6, then 0.5).
+#[test]
+fn the_length_of_the_prompt_does_not_change_the_winner() {
+    for prompt in [0, 100] {
+        let mut start = vec![7; prompt];
+        start.push(9);
+        let logits_fn = |tokens: &[u32]| {
+            let p: [f32; 4] = match tokens.len() - prompt {
+                1 => [0.4, 0.6, 0.0, 0.0],
+                _ => [0.5, 0.25, 0.25, 0.0],
+            };
+            Ok(p.map(f32::ln).to_vec())
+        };
+        let result = BeamSearchDecoder::new(2, prompt + 3).decode(logits_fn, &start, 0);
+        let result = result.expect("decode");
+        assert_eq!(result[prompt..], [9, 1, 0], "prompt of {prompt}");
+    }
+}
+
+#[test]
+fn at_the_token_limit_the_best_live_hypothesis_is_returned() {
+    let never: Table = |_| [0.0, 0.7, 0.3, 0.0];
+    let (result, _) = pinned(2, never);
+    assert_eq!(result, [9, 1, 1, 1, 1, 1, 1, 1]);
+}
