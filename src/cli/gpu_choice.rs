@@ -1,6 +1,6 @@
 //! Decide whether `transcribe` runs on the graphics card or the CPU.
 
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(not(any(test, feature = "realizar-gpu")), allow(dead_code))]
 
 use super::gpu_fit::gpu_fit_refusal;
 
@@ -8,6 +8,8 @@ const NO_DEV: &str = "using the CPU: no CUDA device";
 const MOON: &str = "using the CPU: the GPU cannot run this model";
 const MODEL: &str =
     "using the CPU: the GPU is not the default for this model yet; --gpu turns it on";
+const DISCRETE: &str =
+    "using the CPU: the GPU is not the default on cards with their own memory yet; --gpu turns it on";
 const OPT: &str =
     "using the CPU: the GPU is not the default with these options yet; --gpu turns it on";
 
@@ -15,11 +17,11 @@ const OPT: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Model {
     /// Whisper tiny.
-    #[default]
     Tiny,
     /// Whisper large-v3-turbo.
     Turbo,
     /// Any other Whisper model size.
+    #[default]
     OtherWhisper,
     /// Moonshine model (CPU only).
     Moonshine,
@@ -57,6 +59,10 @@ pub(crate) struct Facts {
     pub(crate) language: bool,
     /// `--hotwords` was given.
     pub(crate) hotwords: bool,
+    /// Output format is timed (`--format` is not `txt`).
+    pub(crate) timed_output: bool,
+    /// Another decoding or range option differs from its default.
+    pub(crate) other_options: bool,
 }
 
 /// Outcome of the GPU selection decision.
@@ -101,13 +107,15 @@ fn default(f: &Facts) -> Choice {
         (!f.device, NO_DEV),
         (f.model == Model::Moonshine, MOON),
         (f.model == Model::OtherWhisper, MODEL),
-        (!f.unified, MODEL),
+        (!f.unified, DISCRETE),
         (!f.greedy, OPT),
         (f.translate, OPT),
         (f.prompt, OPT),
         (f.profile, OPT),
         (f.language, OPT),
         (f.hotwords, OPT),
+        (f.timed_output, OPT),
+        (f.other_options, OPT),
     ]
     .into_iter()
     .find_map(|(hit, msg)| hit.then(|| String::from(msg)))
@@ -135,6 +143,7 @@ mod tests {
             unified: true,
             need_bytes: 6_500_000_000,
             free_bytes: Some(8_000_000_000),
+            model: Model::Tiny,
             greedy: true,
             ..Facts::default()
         };
@@ -166,13 +175,15 @@ mod tests {
         assert_eq!(at(false, |f| f.model = Model::Turbo), Choice::Card);
         soft(|f| f.free_bytes = None, Choice::Card);
         soft(|f| f.model = Model::OtherWhisper, cpu(MODEL));
-        soft(|f| f.unified = false, cpu(MODEL));
+        soft(|f| f.unified = false, cpu(DISCRETE));
         soft(|f| f.greedy = false, cpu(OPT));
         soft(|f| f.translate = true, cpu(OPT));
         soft(|f| f.prompt = true, cpu(OPT));
         soft(|f| f.profile = true, cpu(OPT));
         soft(|f| f.language = true, cpu(OPT));
         soft(|f| f.hotwords = true, cpu(OPT));
+        soft(|f| f.timed_output = true, cpu(OPT));
+        soft(|f| f.other_options = true, cpu(OPT));
         let oom = at(false, |f| f.free_bytes = LOW);
         let ok = matches!(&oom, Choice::Cpu(Some(m)) if !m.contains('\n')
             && !m.contains("Run without --gpu")
@@ -187,7 +198,18 @@ mod tests {
         assert_eq!(r, Choice::Cpu(None));
         c(|f| (f.device, f.model) = (false, Model::Moonshine), NO_DEV);
         c(|f| (f.model, f.unified) = (Model::Moonshine, false), MOON);
-        c(|f| (f.unified, f.prompt) = (false, true), MODEL);
+        c(|f| (f.model, f.unified) = (Model::default(), false), MODEL);
+        c(|f| (f.unified, f.prompt) = (false, true), DISCRETE);
         c(|f| (f.prompt, f.free_bytes) = (true, LOW), OPT);
+    }
+
+    #[test]
+    fn default_facts_never_pick_card() {
+        assert_eq!(choose(&Facts::default()), Choice::Cpu(None));
+        let with_gpu = Facts {
+            gpu: true,
+            ..Facts::default()
+        };
+        assert_ne!(choose(&with_gpu), Choice::Card);
     }
 }

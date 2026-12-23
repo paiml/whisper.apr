@@ -27,6 +27,7 @@ pub mod apr_commands;
 pub mod args;
 pub mod commands;
 pub(crate) mod gpu_choice;
+pub(crate) mod gpu_facts;
 pub mod gpu_fit;
 pub mod model_loader;
 pub mod output;

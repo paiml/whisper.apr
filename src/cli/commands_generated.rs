@@ -484,19 +484,6 @@ fn run_gpu_transcription(
     options: TranscribeOptions,
     global: &Args,
 ) -> CliResult<crate::TranscriptionResult> {
-    // whisper.apr#145: on a shared-memory (Jetson) device, refuse before the upload,
-    // naming the memory it needs. Discrete GPUs keep weights in VRAM: no host check.
-    if crate::cli::gpu_fit::is_shared_memory_device() {
-        let need =
-            crate::cli::gpu_fit::gpu_upload_bytes_needed(whisper.config().parameter_count() as u64);
-        if let Some(msg) = crate::cli::gpu_fit::gpu_fit_refusal(
-            need,
-            crate::cli::gpu_fit::available_memory_bytes(),
-        ) {
-            return Err(CliError::InvalidArgument(msg));
-        }
-    }
-
     let mut cuda_model = whisper
         .into_cuda(0)
         .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
@@ -569,6 +556,21 @@ fn finalize_transcription(
     Ok(rtf)
 }
 
+/// Run GPU selection for `transcribe` after the model is loaded.
+#[cfg(feature = "realizar-gpu")]
+fn decide_gpu(args: &TranscribeArgs, whisper: &WhisperApr, global: &Args) -> CliResult<bool> {
+    use crate::cli::gpu_choice::{choose, Choice};
+    match choose(&crate::cli::gpu_facts::collect(args, whisper)) {
+        Choice::Card => Ok(args.gpu),
+        Choice::Cpu(Some(line)) if global.verbose => {
+            eprintln!("{line}");
+            Ok(false)
+        }
+        Choice::Cpu(_) => Ok(false),
+        Choice::Refuse(msg) => Err(CliError::InvalidArgument(msg)),
+    }
+}
+
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
@@ -598,6 +600,9 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         load_model_with_timing(args.model, args.model_path.as_deref(), global.verbose)?;
     timings.model_load_ms = model_load_ms;
     reject_model_options(&args, &whisper)?;
+
+    #[cfg(feature = "realizar-gpu")]
+    let use_gpu = decide_gpu(&args, &whisper, global)?;
 
     // Transcribe
     let transcribe_start = Instant::now();

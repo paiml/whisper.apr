@@ -317,6 +317,8 @@ pub struct WhisperApr {
     resampler: Option<audio::SincResampler>,
     /// Whether trained weights have been loaded
     weights_loaded: bool,
+    /// Stored dtype of the first weight tensor, when loaded from APR.
+    weight_dtype: Option<format::TensorDType>,
 }
 
 impl WhisperApr {
@@ -360,6 +362,7 @@ impl WhisperApr {
             conv_stem,
             resampler: None,
             weights_loaded: false,
+            weight_dtype: None,
         }
     }
 
@@ -415,6 +418,12 @@ impl WhisperApr {
     #[must_use]
     pub const fn model_type(&self) -> ModelType {
         self.config.model_type
+    }
+
+    /// Stored weight tensor dtype recorded on APR load, if known.
+    #[must_use]
+    pub const fn weight_dtype(&self) -> Option<format::TensorDType> {
+        self.weight_dtype
     }
 
     /// Chunk size for long audio processing (30 seconds at 16kHz)
@@ -1775,12 +1784,13 @@ impl WhisperApr {
         let config = format::metadata_to_model_config(reader.metadata());
         tracker.next_phase();
 
-        let is_f16 = reader
+        let weight_dtype = reader
             .tensor_names()
             .iter()
             .find(|n| n.ends_with(".weight") && !n.starts_with("__"))
             .and_then(|n| reader.get_tensor(n))
-            .map_or(false, |t| t.dtype == format::TensorDType::F16);
+            .map(|t| t.dtype);
+        let is_f16 = weight_dtype == Some(format::TensorDType::F16);
 
         // Phase 2: Loading encoder
         callback(&tracker.to_progress());
@@ -1850,6 +1860,7 @@ impl WhisperApr {
             conv_stem,
             resampler: None,
             weights_loaded: true,
+            weight_dtype,
         })
     }
 
@@ -3893,6 +3904,7 @@ mod tests {
 
         let whisper = result.expect("should load");
         assert_eq!(whisper.model_type(), ModelType::Tiny);
+        assert_eq!(whisper.weight_dtype(), Some(format::TensorDType::F32));
     }
 
     #[test]
