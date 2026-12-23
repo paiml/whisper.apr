@@ -41,6 +41,7 @@ use crate::cli::args::{
 };
 
 use crate::cli::output::{format_output, OutputFormat};
+use crate::cli::transcribe_options::{reject_unread_options, select_range, transcribe_range};
 
 /// CLI error type
 #[derive(Debug, thiserror::Error)]
@@ -172,9 +173,13 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Export(e) => run_export(e.clone(), &args),
         Command::Apr(a) => crate::cli::apr_commands::run_apr(a, &args),
         Command::Selftest(s) => run_selftest(s.clone(), &args),
+        Command::Score(s) if s.set.is_some() => crate::cli::scoreboard::run_set(s, &args),
         Command::Score(s) if s.reference.is_some() => {
             crate::cli::scoreboard::run_reference(s, &args)
         }
+        Command::Score(s) if s.reference_kind.is_some() => Err(CliError::InvalidArgument(
+            "--reference-kind needs --reference or --set".into(),
+        )),
         Command::Score(s) => run_score(s.clone(), &args),
     }
 }
@@ -400,12 +405,10 @@ fn write_transcription_output(
     Ok(())
 }
 
-/// Loaded audio data with timing and duration metadata.
+/// Loaded audio data with timing metadata.
 struct LoadedAudio {
     /// Resampled audio samples at 16kHz
     samples: Vec<f32>,
-    /// Audio duration in seconds
-    duration_secs: f64,
     /// Time spent loading audio in milliseconds
     load_ms: f64,
 }
@@ -466,11 +469,7 @@ fn load_audio_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<Loa
         );
     }
 
-    Ok(LoadedAudio {
-        samples,
-        duration_secs,
-        load_ms,
-    })
+    Ok(LoadedAudio { samples, load_ms })
 }
 
 /// Run GPU-accelerated transcription via CUDA backend.
@@ -567,6 +566,7 @@ fn finalize_transcription(
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
+    reject_unread_options(&args)?;
     let start = Instant::now();
     let mut timings = Timings::default();
     let use_gpu = resolve_gpu_backend(args.gpu, global)?;
@@ -578,32 +578,33 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         return Err(CliError::FileNotFound(args.input.display().to_string()));
     }
 
+    // Audio first: a range outside the audio is refused before the slow model load
+    let audio = load_audio_with_timing(&args, global)?;
+    timings.audio_load_ms = audio.load_ms;
+    let range_secs =
+        select_range(&audio.samples, args.offset_t, args.duration)?.len() as f64 / 16000.0;
+
     // Load model
     let (whisper, model_load_ms) = load_model_with_timing(&args, global)?;
     timings.model_load_ms = model_load_ms;
-
-    // Load and parse audio
-    let audio = load_audio_with_timing(&args, global)?;
-    timings.audio_load_ms = audio.load_ms;
 
     // Transcribe
     let transcribe_start = Instant::now();
     let options = build_transcribe_options(&args, global.verbose);
 
-    #[cfg(feature = "realizar-gpu")]
-    let result = if use_gpu {
-        run_gpu_transcription(whisper, &audio.samples, options, global)?
-    } else {
-        whisper.transcribe(&audio.samples, options)?
+    let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
+        #[cfg(feature = "realizar-gpu")]
+        if use_gpu {
+            return run_gpu_transcription(whisper, samples, options, global);
+        }
+        Ok(whisper.transcribe(samples, options)?)
     };
-
-    #[cfg(not(feature = "realizar-gpu"))]
-    let result = whisper.transcribe(&audio.samples, options)?;
+    let result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
 
     timings.decode_ms = transcribe_start.elapsed().as_secs_f64() * 1000.0;
     timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let rtf = finalize_transcription(&result, &args, global, &timings, audio.duration_secs)?;
+    let rtf = finalize_transcription(&result, &args, global, &timings, range_secs)?;
 
     Ok(CommandResult::success(result.text)
         .with_timings(timings)
@@ -1358,10 +1359,10 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         max_context: -1,
         max_len: 0,
         audio_ctx: 0,
-        best_of: 2,
+        best_of: None,
         beam_size: -1,
         temperature: 0.0,
-        temperature_inc: 0.2,
+        temperature_inc: None,
         no_fallback: false,
         split_on_word: false,
         word_thold: None,
@@ -1369,9 +1370,9 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         repetition_penalty: false,
         timestamps: false,
         no_timestamps: false,
-        entropy_thold: 2.40,
-        logprob_thold: -1.0,
-        no_speech_thold: 0.6,
+        entropy_thold: None,
+        logprob_thold: None,
+        no_speech_thold: None,
         prompt: String::new(),
         hotwords: Vec::new(),
         suppress_regex: String::new(),
@@ -3197,11 +3198,14 @@ pub fn run_validate(args: ValidateArgs, global: &Args) -> CliResult<CommandResul
 /// Pure SRT parsing — no model loading required.
 /// Computes word count, TTR, silence ratio, and composite score.
 pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
-    if !args.input.exists() {
-        return Err(CliError::FileNotFound(args.input.display().to_string()));
+    let Some(input) = args.input.as_ref() else {
+        return Err(CliError::InvalidArgument("-f or --set is required".into()));
+    };
+    if !input.exists() {
+        return Err(CliError::FileNotFound(input.display().to_string()));
     }
 
-    let content = fs::read_to_string(&args.input)?;
+    let content = fs::read_to_string(input)?;
     let entries = parse_srt_entries(&content);
 
     if entries.is_empty() {
@@ -3264,7 +3268,7 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
             .unwrap_or_default();
         let json = format!(
             "{{\n  \"file\": \"{}\",\n  \"word_count\": {word_count},\n  \"unique_words\": {unique_count},\n  \"type_token_ratio\": {ttr:.2},\n  \"segment_count\": {segment_count},\n  \"avg_segment_words\": {avg_segment_words:.1},\n  \"total_speech_secs\": {total_speech_secs:.1},\n  {silence_field}\"score\": {score},\n  \"pass\": {pass}\n}}",
-            args.input.display()
+            input.display()
         );
         println!("{json}");
     } else {
@@ -3274,7 +3278,7 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         let status = if pass { "PASS" } else { "FAIL" };
         println!(
             "{}: score={score}/100 ({status}) words={word_count} unique={unique_count} TTR={ttr:.2} segments={segment_count}{silence_str}",
-            args.input.display()
+            input.display()
         );
     }
 
@@ -4428,10 +4432,10 @@ mod tests {
             max_context: -1,
             max_len: 0,
             audio_ctx: 0,
-            best_of: 2,
+            best_of: None,
             beam_size: -1,
             temperature: 0.0,
-            temperature_inc: 0.2,
+            temperature_inc: None,
             no_fallback: false,
             split_on_word: false,
             word_thold: None,
@@ -4439,9 +4443,9 @@ mod tests {
             repetition_penalty: false,
             timestamps: false,
             no_timestamps: false,
-            entropy_thold: 2.40,
-            logprob_thold: -1.0,
-            no_speech_thold: 0.6,
+            entropy_thold: None,
+            logprob_thold: None,
+            no_speech_thold: None,
             prompt: String::new(),
             hotwords: Vec::new(),
             suppress_regex: String::new(),

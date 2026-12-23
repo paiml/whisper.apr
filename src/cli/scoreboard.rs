@@ -9,7 +9,6 @@ use clap::ValueEnum;
 
 use super::args::{Args, ScoreArgs};
 use super::commands::{parse_srt_timestamp_line, CliError, CliResult, CommandResult};
-use super::parity::levenshtein_distance;
 
 /// What the reference text is, stated in every report.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -87,14 +86,127 @@ fn srt_text(content: &str) -> Result<String, usize> {
     Ok(kept)
 }
 
-/// The one-line report: total word error rate, the reference kind and the error count
+/// Word errors of one alignment, split by kind
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WordErrors {
+    /// Reference words replaced by a different word in the scored text
+    pub substituted: usize,
+    /// Reference words missing from the scored text
+    pub lost: usize,
+    /// Scored words that are not in the reference
+    pub invented: usize,
+}
+
+impl WordErrors {
+    /// All word errors: substituted, lost and invented
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.substituted + self.lost + self.invented
+    }
+}
+
+impl std::ops::Add for WordErrors {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            substituted: self.substituted + other.substituted,
+            lost: self.lost + other.lost,
+            invented: self.invented + other.invented,
+        }
+    }
+}
+
+/// Counts the word errors of `scored` against `reference`. The alignment has the fewest
+/// errors and, among those, the fewest substitutions (most words matched), so the split
+/// does not depend on order: `lost - invented` always equals `reference.len() -
+/// scored.len()`. The total equals the Levenshtein distance of the two word lists.
 #[must_use]
-pub fn summary_line(kind: ReferenceKind, errors: usize, reference_words: usize) -> String {
+pub fn count_word_errors<T: PartialEq>(reference: &[T], scored: &[T]) -> WordErrors {
+    let mut prev: Vec<WordErrors> = (0..=scored.len())
+        .map(|invented| WordErrors {
+            invented,
+            ..WordErrors::default()
+        })
+        .collect();
+    for (i, r) in reference.iter().enumerate() {
+        let mut curr = vec![WordErrors {
+            lost: i + 1,
+            ..WordErrors::default()
+        }];
+        for (j, s) in scored.iter().enumerate() {
+            curr.push(cheapest_cell(prev[j], prev[j + 1], curr[j], r == s));
+        }
+        prev = curr;
+    }
+    prev.last().copied().unwrap_or_default()
+}
+
+/// Best alignment ending at one cell of the edit table. `diagonal` ends one reference word
+/// and one scored word earlier, `above` one reference word earlier (lost), `left` one scored
+/// word earlier (invented). A pair of equal words costs nothing on the diagonal.
+fn cheapest_cell(
+    diagonal: WordErrors,
+    above: WordErrors,
+    left: WordErrors,
+    same: bool,
+) -> WordErrors {
+    let diagonal = if same {
+        diagonal
+    } else {
+        WordErrors {
+            substituted: diagonal.substituted + 1,
+            ..diagonal
+        }
+    };
+    let lost = WordErrors {
+        lost: above.lost + 1,
+        ..above
+    };
+    let invented = WordErrors {
+        invented: left.invented + 1,
+        ..left
+    };
+    [diagonal, lost, invented]
+        .into_iter()
+        .min_by_key(|e| (e.total(), e.substituted))
+        .unwrap_or_default()
+}
+
+/// The one-line report: total word error rate, the reference kind and the error counts
+#[must_use]
+pub fn summary_line(kind: ReferenceKind, errors: WordErrors, reference_words: usize) -> String {
+    summary_with_range("WER", "", kind, errors, reference_words)
+}
+
+/// Word error rate in percent
+fn wer_percent(errors: usize, reference_words: usize) -> f64 {
+    errors as f64 / reference_words as f64 * 100.0
+}
+
+/// The summary line with `label` before the rate and `range` (text such as " (95% ...)")
+/// after it; an empty `range` gives the plain line of `summary_line`.
+fn summary_with_range(
+    label: &str,
+    range: &str,
+    kind: ReferenceKind,
+    errors: WordErrors,
+    reference_words: usize,
+) -> String {
     let kind_name = kind
         .to_possible_value()
         .map_or_else(String::new, |v| v.get_name().to_owned());
-    let wer = errors as f64 / reference_words as f64 * 100.0;
-    format!("WER {wer:.1}% against {kind_name} text ({errors} errors in {reference_words} words)")
+    let total = errors.total();
+    let wer = wer_percent(total, reference_words);
+    let WordErrors {
+        substituted,
+        lost,
+        invented,
+    } = errors;
+    format!(
+        "{label} {wer:.1}%{range} against {kind_name} text ({total} errors in {reference_words} \
+         words: {substituted} substituted, {lost} lost, {invented} invented)"
+    )
 }
 
 /// Words of a reference or hypothesis file; `.srt` by extension, anything else is plain text
@@ -118,6 +230,18 @@ fn read_words(path: &Path) -> CliResult<Vec<String>> {
     Ok(normalize_words(&text))
 }
 
+/// Words of a reference file; an error when there are none
+fn reference_file_words(path: &Path) -> CliResult<Vec<String>> {
+    let words = read_words(path)?;
+    if words.is_empty() {
+        return Err(CliError::InvalidArgument(format!(
+            "reference {} has no words after the word rules",
+            path.display()
+        )));
+    }
+    Ok(words)
+}
+
 /// Entry point of `score` when `--reference` is given.
 ///
 /// # Errors
@@ -136,19 +260,20 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
     let kind = args
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--reference needs --reference-kind".into()))?;
-    let reference = read_words(reference_path)?;
-    if reference.is_empty() {
-        return Err(CliError::InvalidArgument(format!(
-            "reference {} has no words after the word rules",
-            reference_path.display()
-        )));
-    }
-    let hypothesis = read_words(&args.input)?;
-    let errors = levenshtein_distance(&reference, &hypothesis);
+    let reference = reference_file_words(reference_path)?;
+    let input = args
+        .input
+        .as_deref()
+        .ok_or_else(|| CliError::InvalidArgument("-f is required with --reference".into()))?;
+    let hypothesis = read_words(input)?;
+    let errors = count_word_errors(&reference, &hypothesis);
     let line = summary_line(kind, errors, reference.len());
     println!("{line}");
     Ok(CommandResult::success(line))
 }
+
+mod set;
+pub use set::run_set;
 
 #[cfg(test)]
 mod tests;
