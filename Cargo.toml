@@ -324,7 +324,7 @@ harness = false
 unsafe_op_in_unsafe_fn = "warn"
 missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
-unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("realizar-gpu", "realizar-inference", "probar-experimental", "benchmark-tui"))'] }
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(kani)', 'cfg(feature, values("realizar-gpu", "realizar-inference", "probar-experimental", "benchmark-tui"))'] }
 
 [lints.clippy]
 # Correctness (critical)
