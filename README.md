@@ -38,20 +38,6 @@ contract_count: 15
 
 **whisper.apr** is a pure Rust implementation of OpenAI's Whisper speech recognition model, engineered from the ground up for WebAssembly (WASM) deployment. It features a custom `.apr` model format optimized for browser streaming, SIMD acceleration via trueno, and int4/int8 quantization for efficient edge inference. Also supports Moonshine ASR models and direct GGUF model loading.
 
-### Key Differentiators
-
-| Feature | whisper.apr | whisper.cpp | whisper-web |
-|---------|-------------|-------------|-------------|
-| **Pure Rust** | Yes | C++ | JavaScript |
-| **WASM-First** | Yes | Ported | Native |
-| **Int4 Quantization** | Yes | Int8 only | No |
-| **Streaming Inference** | Yes | Batch only | Limited |
-| **Zero-Copy Loading** | Yes | No | No |
-| **Custom Format (.apr)** | Yes | GGML | ONNX |
-| **GGUF Loading** | Yes | Native | No |
-| **Moonshine Support** | Yes | No | No |
-| **Browser-Native** | Yes | Emscripten | Yes |
-
 ---
 
 ## Table of Contents
@@ -88,10 +74,10 @@ contract_count: 15
 ### Optimization Features
 
 - **WASM SIMD**: Hardware-accelerated vector operations in browser
-- **Int4/Int8 Quantization**: 4x-8x model size reduction with minimal accuracy loss
+- **Int4/Int8 Quantization**: smaller model files, at some cost in accuracy
 - **Mixed-Precision Inference**: Int4 weights with FP32 activations
 - **KV-Cache Optimization**: Efficient autoregressive decoding
-- **Tiled MatVec**: 3.5x single-token decoding speedup
+- **Tiled MatVec**: fast path for single-token decoding
 - **Memory Pooling**: Zero-allocation inference after warmup
 
 ### Model Support
@@ -332,27 +318,9 @@ whisper-apr transcribe -f audio.wav --model-path whisper-tiny.gguf
 
 The `.apr` (Aprender) format is optimized for streaming and browser deployment:
 
-```
-┌────────────────────────────────────────┐
-│           APR File Structure            │
-├────────────────────────────────────────┤
-│ Magic: "APR\0" (4 bytes)               │
-│ Version: u32 (4 bytes)                 │
-│ Header Size: u32 (4 bytes)             │
-├────────────────────────────────────────┤
-│ Model Config (JSON, compressed)        │
-│ • n_vocab, n_audio_ctx, n_audio_state  │
-│ • n_audio_head, n_audio_layer          │
-│ • n_text_ctx, n_text_state, ...        │
-├────────────────────────────────────────┤
-│ Vocabulary (BPE tokens, compressed)    │
-├────────────────────────────────────────┤
-│ Tensor Blocks (streaming-ready)        │
-│ • Block header (name, shape, dtype)    │
-│ • Compressed tensor data (zstd)        │
-│ • Quantization scales (if int4/int8)   │
-└────────────────────────────────────────┘
-```
+The container is APR v2, from the `aprender` crates: a 64-byte header (magic `APR\0`), JSON metadata,
+a tensor index, then 64-byte aligned tensor data. Int8 scales are stored with the tensors. The format
+allows LZ4 compression; `whisper-convert` does not turn it on.
 
 ### GGUF Format (Direct Loading)
 
@@ -371,28 +339,13 @@ whisper.apr can load pre-quantized GGUF models from HuggingFace directly:
 | Browser-optimized | Yes | No | No |
 | Pre-quantized | Yes | Yes | No |
 | Direct loading | Yes | Yes | Convert needed |
-| Compression | Zstd | None | None |
+| Compression | LZ4 optional | None | None |
 
 ---
 
 ## Performance
 
-### Runtime Benchmarks (whisper-tiny on 30s audio)
-
-| Platform | Time | Memory | RTF |
-|----------|------|--------|-----|
-| Native (M1 Mac) | 9.2s | 180 MB | 0.31x |
-| Native (x86 AVX2) | 12.1s | 180 MB | 0.40x |
-| WASM (Chrome) | 18.5s | 220 MB | 0.62x |
-| WASM (Firefox) | 21.3s | 225 MB | 0.71x |
-
-### Key Optimizations
-
-1. **Tiled MatVec**: 3.5x speedup for single-token decoding via fast path in matmul_raw
-2. **SIMD Vectorization**: 4x speedup on supported operations via trueno
-3. **KV-Cache Reuse**: 60% reduction in decoder compute
-4. **Quantized MatMul**: Int4 compute with FP32 accumulation
-5. **Memory Pooling**: Eliminates allocation overhead after warmup
+No end-to-end benchmark of this version is published here. The targets below are goals, not results.
 
 ### Performance Targets
 
@@ -412,7 +365,6 @@ The full reference is on [docs.rs](https://docs.rs/whisper-apr). The main names:
   `TranscribeOptions`, `TranscriptionResult` (`text`, `language`, `segments`).
 - Browser bindings: `WhisperAprWasm` (`fromAprBytes`, `transcribe`, `detectLanguage`),
   `TranscribeOptionsWasm` (`setLanguage`, `setTask`, `setBeamSize`, `setTemperature`).
-
 
 ---
 
@@ -535,44 +487,18 @@ wasm-pack test --headless --chrome
 
 ## Quality Metrics
 
-whisper.apr follows **Extreme TDD** methodology with comprehensive quality gates.
+`cargo test --lib` with default features, at 85927bd (aarch64 Linux): 2,999 passed, 0 failed, 283 ignored.
 
-### Current Scores (v0.2.4)
-
-| Metric | Score | Grade |
-|--------|-------|-------|
-| **TDG (Technical Debt Grade)** | 99.5/100 | A+ |
-| **Test Coverage** | 96%+ | Above 95% target |
-| **Unit Tests** | 2,885 | 0 failures |
-| **pmat Compliance** | COMPLIANT | All gates passing |
-| **Quality Gate** | PASSED | 0 violations |
-| **GitHub Issues** | 0 open | All 15 closed |
+The thresholds the project checks against are in [.pmat-metrics.toml](.pmat-metrics.toml);
+`make coverage` asks for 95 % line coverage.
 
 ### Dependencies
 
 | Crate | Version | Purpose |
 |-------|---------|---------|
-| trueno | 0.16 | SIMD-accelerated tensor operations |
-| aprender | 0.27 | .apr model format and GGUF parsing |
-| realizar | 0.8 | Inference primitives (attention, quantization) |
-
-### Quality Gate Configuration
-
-```toml
-# From .pmat-metrics.toml
-[quality_gates]
-min_coverage_pct = 95.0
-min_mutation_score_pct = 85.0
-max_cyclomatic_complexity = 40
-min_tdg_grade = "A+"
-max_unwrap_calls = 0              # Zero tolerance
-
-[performance]
-max_rtf_tiny = 2.0                # Real-time factor target
-max_rtf_base = 2.5
-max_memory_tiny_mb = 150          # Peak memory target
-max_memory_base_mb = 350
-```
+| aprender-compute (imported as `trueno`) | 0.82 | SIMD tensor operations |
+| aprender-core (imported as `aprender`) | 0.82 | .apr model format and GGUF parsing |
+| aprender-serve (imported as `realizar`, optional) | 0.82 | Inference primitives |
 
 ---
 
@@ -583,7 +509,7 @@ Contributions are welcome! Please follow these guidelines:
 ### Development Workflow
 
 1. Fork the repository
-2. Make your changes on `main`
+2. Make your changes on a branch
 3. Run quality gates: `make lint && make test && make coverage`
 4. Ensure coverage remains above 95%
 5. Submit a pull request
@@ -609,28 +535,11 @@ pmat quality-gate  # Must pass
 
 ## Roadmap
 
-### v0.2.4 (Current Release)
+Released versions are listed in [CHANGELOG.md](CHANGELOG.md); open work is in the
+[issues](https://github.com/paiml/whisper.apr/issues). Not built yet:
 
-- [x] Full Whisper architecture (encoder-decoder transformer)
-- [x] Moonshine ASR model support (GQA decoder, ConvStem encoder)
-- [x] GGUF model loading (pre-quantized from HuggingFace)
-- [x] Large v3 Turbo model support (809M params)
-- [x] Int4/Int8 quantization with .apr format
-- [x] WASM SIMD acceleration via trueno
-- [x] Streaming transcription
-- [x] 99 language support with auto-detection
-- [x] Multi-format audio (MP3, FLAC, OGG, AAC, M4A)
-- [x] Greedy and beam search decoding
-- [x] 3.5x single-token decoding speedup (tiled_matvec)
-- [x] CLI with transcribe, probe, parity, config-check, selftest
-- [x] 2,885 tests, 96%+ coverage, TDG 99.5/100 A+
-
-### v0.3.0 (Planned)
-
-- [ ] WebGPU acceleration
-- [ ] Word-level timestamps
+- [ ] Word-level timestamps (the CLI options are refused)
 - [ ] Distil-Whisper model support
-- [ ] Whisper v4 model support (when released)
 
 ---
 
@@ -646,7 +555,7 @@ grades a fence by its info string, never by its content.
 is a single `uses:` call into the reusable workflow `paiml/.github/.github/workflows/sovereign-ci.yml@main`;
 `pv-readme`'s resolver only reads `run:` steps declared directly in this repo's own workflow files and cannot
 see into a called reusable workflow, so no literal command can resolve honestly without either adding a job
-to the pull_request trigger (a banned third state on the PR path, C324 s6) or editing the shared gate itself
+to the pull_request trigger (a third state on that path, which the project does not allow) or editing the shared gate itself
 (a one-way-door change out of this ticket's scope). `readme:verifiedCommand` is relaxed to `minCount: 0` for
 that reason — see `contracts/readme-root.yaml` for the full account.
 

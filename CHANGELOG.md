@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Needs Rust 1.91; `rust-version` wrongly said 1.75. The `aprender` 0.82 crates require 1.91.
 - README: commands and code that failed are corrected (examples, browser and streaming snippets,
   `probe`, `config-check`, `make wasm`, the API names) (Refs #133).
+- README: comparison table, benchmark numbers, old quality scores, dependency versions and the
+  `.apr` layout are removed or corrected (Refs #133).
 - **BREAKING (build-only): `cli` is now in default features.** `cargo install whisper-apr` (and
   `cargo install --path .` from a checkout) lands the `whisper-apr` binary on PATH without
   requiring `--features cli`. Library-only consumers (e.g. WASM targets) should opt out with
