@@ -461,6 +461,16 @@ fn set_row_names_are_the_paths_as_written() {
 }
 
 #[test]
+fn set_comments_and_blank_lines_are_ignored() {
+    let dir = set_dir("comments");
+    write_file(&dir, "a.txt", "one two three");
+    write_file(&dir, "b.txt", "four five");
+    let list = "# header\n\na.txt\ta.txt\n   \n# note\nb.txt\tb.txt\n";
+    let result = run_set_list(&dir, list).expect("run");
+    assert!(result.message.contains("2 files"), "{}", result.message);
+}
+
+#[test]
 fn set_bad_line_names_its_line_number() {
     let dir = set_dir("columns");
     let err = run_set_list(&dir, "a.txt\tb.txt\textra\n").expect_err("error");
