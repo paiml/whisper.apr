@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the default lint config (#55).
 - `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
   the audio to transcribe, and cue times stay times in the input file (#154).
+- The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
