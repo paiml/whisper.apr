@@ -1,14 +1,24 @@
 //! Scoring many files in one run (`score --set`): one row per file, then a pooled total.
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::cli::args::{Args, ScoreArgs};
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 
 use super::{
-    count_word_errors, read_words, reference_file_words, summary_line, summary_with_range,
-    WordErrors,
+    count_word_errors, read_words, reference_file_words, report, summary_line, summary_with_range,
+    wer_percent, WordErrors,
 };
+
+/// Resamples drawn for the 95% range
+const DRAWS: usize = 10_000;
+/// Seed of the resampling; fixed, so the same list always prints the same range
+const SEED: u64 = 0x5EED_0182;
+/// Position of the 2.5th percentile among the sorted draws
+const LOW_RANK: usize = DRAWS * 25 / 1000 - 1;
+/// Position of the 97.5th percentile among the sorted draws
+const HIGH_RANK: usize = DRAWS * 975 / 1000 - 1;
 
 /// One scored file of a set
 pub(super) struct Scored {
@@ -20,14 +30,18 @@ pub(super) struct Scored {
 /// Entry point of `score --set`.
 ///
 /// # Errors
-/// Returns an error for `--json` (not supported yet), a list without files, a row without
-/// exactly two columns, a missing file or an empty reference. No row is skipped.
+/// Returns an error for a list without files, a row without exactly two columns, a missing
+/// file, an empty reference or a failed write. No row is skipped.
 pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
-    if global.json {
-        return Err(CliError::InvalidArgument(
-            "--json is not supported with --set yet".into(),
-        ));
-    }
+    run_set_to(args, global, &mut std::io::stdout().lock())
+}
+
+/// `run_set` with the writer that gets the printed lines.
+pub(super) fn run_set_to(
+    args: &ScoreArgs,
+    global: &Args,
+    out: &mut dyn Write,
+) -> CliResult<CommandResult> {
     let list = args
         .set
         .as_deref()
@@ -36,21 +50,41 @@ pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
     let rows = score_list(list)?;
-    let pooled = rows
-        .iter()
-        .fold(WordErrors::default(), |sum, r| sum + r.errors);
-    let words: usize = rows.iter().map(|r| r.words).sum();
+    if global.json {
+        let report = report::set_report(kind, &rows)?;
+        writeln!(out, "{report}")?;
+        return Ok(CommandResult::success(report));
+    }
+    let (errors, words) = pooled(&rows);
+    let run_in = run_file(&rows, errors.longest_lost_run)
+        .map_or_else(String::new, |name| format!(" in {name}"));
     for row in &rows {
-        println!(
+        writeln!(
+            out,
             "{}: {}",
             row.name,
             summary_line(kind, row.errors, row.words)
-        );
+        )?;
     }
-    let files = format!(", {} files,", rows.len());
-    let line = summary_with_range("TOTAL WER", &files, kind, pooled, words);
-    println!("{line}");
+    let range = range_text(&rows);
+    let line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
+    writeln!(out, "{line}")?;
     Ok(CommandResult::success(line))
+}
+
+/// The errors and reference words of all rows together
+pub(super) fn pooled(rows: &[Scored]) -> (WordErrors, usize) {
+    let errors = rows
+        .iter()
+        .fold(WordErrors::default(), |sum, r| sum + r.errors);
+    (errors, rows.iter().map(|r| r.words).sum())
+}
+
+/// The first file with the longest lost run; None when no word was lost
+pub(super) fn run_file(rows: &[Scored], run: usize) -> Option<&str> {
+    rows.iter()
+        .find(|r| run > 0 && r.errors.longest_lost_run == run)
+        .map(|r| r.name.as_str())
 }
 
 /// Scores every row of the list, in order. Any error stops the run before a line is printed.
@@ -60,7 +94,11 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
     }
     let dir = list.parent().unwrap_or_else(|| Path::new(""));
     let mut rows = Vec::new();
-    for (number, line) in std::fs::read_to_string(list)?.lines().enumerate() {
+    let text = std::fs::read_to_string(list)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", list.display())))?;
+    // Some editors start a UTF-8 file with a byte order mark; it is not part of row 1
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for (number, line) in text.lines().enumerate() {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
@@ -71,7 +109,8 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
                 number + 1
             ))
         })?;
-        rows.push(score_pair(dir, scored, reference)?);
+        let row = format!("{} line {}", list.display(), number + 1);
+        rows.push(score_pair(dir, scored, reference, &row)?);
     }
     if rows.is_empty() {
         return Err(CliError::InvalidArgument(format!(
@@ -93,14 +132,76 @@ fn two_columns(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Adds the list row to a file error, and the file where the error lacks it; the kind stays
+fn in_row<T>(result: CliResult<T>, path: &Path, row: &str) -> CliResult<T> {
+    result.map_err(|error| match error {
+        CliError::FileNotFound(_) => CliError::FileNotFound(format!("{} ({row})", path.display())),
+        CliError::Io(e) => CliError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{} ({row}): {e}", path.display()),
+        )),
+        // An empty reference or a broken SRT cue: the message already names the file
+        CliError::InvalidArgument(m) => CliError::InvalidArgument(format!("{row}: {m}")),
+        other => other,
+    })
+}
+
 /// Scores one scored file against its reference. Relative paths are taken from the list
 /// folder; the row name is the scored path exactly as the list wrote it.
-fn score_pair(dir: &Path, scored: &str, reference: &str) -> CliResult<Scored> {
-    let reference_words = reference_file_words(&dir.join(reference))?;
-    let hypothesis = read_words(&dir.join(scored))?;
+fn score_pair(dir: &Path, scored: &str, reference: &str, row: &str) -> CliResult<Scored> {
+    let path = dir.join(reference);
+    let reference_words = in_row(reference_file_words(&path), &path, row)?;
+    let path = dir.join(scored);
+    let hypothesis = in_row(read_words(&path), &path, row)?;
     Ok(Scored {
         name: scored.to_owned(),
         errors: count_word_errors(&reference_words, &hypothesis),
         words: reference_words.len(),
     })
+}
+
+/// The 95% range of the pooled rate: `DRAWS` draws of as many whole files as there are,
+/// with replacement. None with fewer than two files, which have no spread to measure.
+pub(super) fn pooled_range(rows: &[Scored]) -> Option<(f64, f64)> {
+    if rows.len() < 2 {
+        return None;
+    }
+    let mut rng = SplitMix64(SEED);
+    let mut rates: Vec<f64> = (0..DRAWS)
+        .map(|_| {
+            let (errors, words) = (0..rows.len()).fold((0, 0), |(e, w), _| {
+                let row = &rows[rng.index(rows.len())];
+                (e + row.errors.total(), w + row.words)
+            });
+            wer_percent(errors, words)
+        })
+        .collect();
+    rates.sort_by(f64::total_cmp);
+    Some((rates[LOW_RANK], rates[HIGH_RANK]))
+}
+
+/// The range part of the TOTAL line, with a leading space
+fn range_text(rows: &[Scored]) -> String {
+    match pooled_range(rows) {
+        Some((low, high)) => format!(" (95% range {low:.1}% to {high:.1}%, {} files)", rows.len()),
+        None => " (95% range not measured (1 file))".to_owned(),
+    }
+}
+
+/// splitmix64: a small generator for picking files, so no dependency is needed
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// An index below `n` (`n` > 0), by multiply-shift
+    fn index(&mut self, n: usize) -> usize {
+        ((u128::from(self.next_u64()) * n as u128) >> 64) as usize
+    }
 }
