@@ -41,6 +41,7 @@ use crate::cli::args::{
 };
 
 use crate::cli::output::{format_output, OutputFormat};
+use crate::cli::transcribe_options::{select_range, transcribe_range};
 
 /// CLI error type
 #[derive(Debug, thiserror::Error)]
@@ -399,12 +400,10 @@ fn write_transcription_output(
     Ok(())
 }
 
-/// Loaded audio data with timing and duration metadata.
+/// Loaded audio data with timing metadata.
 struct LoadedAudio {
     /// Resampled audio samples at 16kHz
     samples: Vec<f32>,
-    /// Audio duration in seconds
-    duration_secs: f64,
     /// Time spent loading audio in milliseconds
     load_ms: f64,
 }
@@ -465,11 +464,7 @@ fn load_audio_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<Loa
         );
     }
 
-    Ok(LoadedAudio {
-        samples,
-        duration_secs,
-        load_ms,
-    })
+    Ok(LoadedAudio { samples, load_ms })
 }
 
 /// Run GPU-accelerated transcription via CUDA backend.
@@ -577,32 +572,33 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         return Err(CliError::FileNotFound(args.input.display().to_string()));
     }
 
+    // Audio first: a range outside the audio is refused before the slow model load
+    let audio = load_audio_with_timing(&args, global)?;
+    timings.audio_load_ms = audio.load_ms;
+    let range_secs =
+        select_range(&audio.samples, args.offset_t, args.duration)?.len() as f64 / 16000.0;
+
     // Load model
     let (whisper, model_load_ms) = load_model_with_timing(&args, global)?;
     timings.model_load_ms = model_load_ms;
-
-    // Load and parse audio
-    let audio = load_audio_with_timing(&args, global)?;
-    timings.audio_load_ms = audio.load_ms;
 
     // Transcribe
     let transcribe_start = Instant::now();
     let options = build_transcribe_options(&args, global.verbose);
 
-    #[cfg(feature = "realizar-gpu")]
-    let result = if use_gpu {
-        run_gpu_transcription(whisper, &audio.samples, options, global)?
-    } else {
-        whisper.transcribe(&audio.samples, options)?
+    let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
+        #[cfg(feature = "realizar-gpu")]
+        if use_gpu {
+            return run_gpu_transcription(whisper, samples, options, global);
+        }
+        Ok(whisper.transcribe(samples, options)?)
     };
-
-    #[cfg(not(feature = "realizar-gpu"))]
-    let result = whisper.transcribe(&audio.samples, options)?;
+    let result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
 
     timings.decode_ms = transcribe_start.elapsed().as_secs_f64() * 1000.0;
     timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let rtf = finalize_transcription(&result, &args, global, &timings, audio.duration_secs)?;
+    let rtf = finalize_transcription(&result, &args, global, &timings, range_secs)?;
 
     Ok(CommandResult::success(result.text)
         .with_timings(timings)

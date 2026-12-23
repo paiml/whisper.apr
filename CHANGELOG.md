@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it masked the structural error variants the test suite asserts on. Three latent
   `test_load_audio_*` tests (no_extension / unsupported_format / unknown_extension) now pass
   under the default lint config (#55).
+- `transcribe --offset-t` and `--duration` were accepted and ignored. They now select the part of
+  the audio to transcribe, and cue times stay times in the input file (#154).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
@@ -33,8 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hallucination risk of `--prompt`. Safe with all model sizes including tiny/base. The existing
   `HotwordBooster` engine applies logit biasing during decoding — this flag exposes it to CLI users.
 - `whisper-apr score --reference <text|srt> --reference-kind <human-checked|agent-corrected|script|other-engine>`
-  reports the total word error rate of `-f` against a reference, with the word rules in the help. Without
-  `--reference` the output is unchanged; `--json` with `--reference` is refused for now (#182).
+  reports the total word error rate of `-f` against a reference, with the word rules in the help. The
+  line also splits the errors into substituted, lost (in the reference only) and invented (in the scored
+  text only). Without `--reference` the output is unchanged; `--json` with `--reference` is refused for
+  now (#182).
 
 ### Changed
 - `--prompt` flag now includes warning about hallucination risk with tiny/base models (<100M params).
