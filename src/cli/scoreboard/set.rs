@@ -1,5 +1,6 @@
 //! Scoring many files in one run (`score --set`): one row per file, then a pooled total.
 
+use std::io::Write;
 use std::path::Path;
 
 use crate::cli::args::{Args, ScoreArgs};
@@ -21,8 +22,17 @@ pub(super) struct Scored {
 ///
 /// # Errors
 /// Returns an error for `--json` (not supported yet), a list without files, a row without
-/// exactly two columns, a missing file or an empty reference. No row is skipped.
+/// exactly two columns, a missing file, an empty reference or a failed write. No row is skipped.
 pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
+    run_set_to(args, global, &mut std::io::stdout().lock())
+}
+
+/// `run_set` with the writer that gets the printed lines.
+pub(super) fn run_set_to(
+    args: &ScoreArgs,
+    global: &Args,
+    out: &mut dyn Write,
+) -> CliResult<CommandResult> {
     if global.json {
         return Err(CliError::InvalidArgument(
             "--json is not supported with --set yet".into(),
@@ -41,11 +51,12 @@ pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         .fold(WordErrors::default(), |sum, r| sum + r.errors);
     let words: usize = rows.iter().map(|r| r.words).sum();
     for row in &rows {
-        println!(
+        writeln!(
+            out,
             "{}: {}",
             row.name,
             summary_line(kind, row.errors, row.words)
-        );
+        )?;
     }
     let files = if rows.len() == 1 {
         ", 1 file,".to_owned()
@@ -53,7 +64,7 @@ pub fn run_set(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         format!(", {} files,", rows.len())
     };
     let line = summary_with_range("TOTAL WER", &files, kind, pooled, words);
-    println!("{line}");
+    writeln!(out, "{line}")?;
     Ok(CommandResult::success(line))
 }
 
@@ -64,7 +75,11 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
     }
     let dir = list.parent().unwrap_or_else(|| Path::new(""));
     let mut rows = Vec::new();
-    for (number, line) in std::fs::read_to_string(list)?.lines().enumerate() {
+    let text = std::fs::read_to_string(list)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", list.display())))?;
+    // Some editors start a UTF-8 file with a byte order mark; it is not part of row 1
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for (number, line) in text.lines().enumerate() {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
@@ -75,7 +90,8 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
                 number + 1
             ))
         })?;
-        rows.push(score_pair(dir, scored, reference)?);
+        let row = format!("{} line {}", list.display(), number + 1);
+        rows.push(score_pair(dir, scored, reference, &row)?);
     }
     if rows.is_empty() {
         return Err(CliError::InvalidArgument(format!(
@@ -97,11 +113,27 @@ fn two_columns(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Adds the list row to a file error, and the file where the error lacks it; the kind stays
+fn in_row<T>(result: CliResult<T>, path: &Path, row: &str) -> CliResult<T> {
+    result.map_err(|error| match error {
+        CliError::FileNotFound(_) => CliError::FileNotFound(format!("{} ({row})", path.display())),
+        CliError::Io(e) => CliError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{} ({row}): {e}", path.display()),
+        )),
+        // An empty reference or a broken SRT cue: the message already names the file
+        CliError::InvalidArgument(m) => CliError::InvalidArgument(format!("{row}: {m}")),
+        other => other,
+    })
+}
+
 /// Scores one scored file against its reference. Relative paths are taken from the list
 /// folder; the row name is the scored path exactly as the list wrote it.
-fn score_pair(dir: &Path, scored: &str, reference: &str) -> CliResult<Scored> {
-    let reference_words = reference_file_words(&dir.join(reference))?;
-    let hypothesis = read_words(&dir.join(scored))?;
+fn score_pair(dir: &Path, scored: &str, reference: &str, row: &str) -> CliResult<Scored> {
+    let path = dir.join(reference);
+    let reference_words = in_row(reference_file_words(&path), &path, row)?;
+    let path = dir.join(scored);
+    let hypothesis = in_row(read_words(&path), &path, row)?;
     Ok(Scored {
         name: scored.to_owned(),
         errors: count_word_errors(&reference_words, &hypothesis),
