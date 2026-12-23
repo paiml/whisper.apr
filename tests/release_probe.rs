@@ -127,7 +127,6 @@ fn version_is_the_one_in_cargo_toml() {
 }
 
 #[test]
-#[ignore = "needs no model; red until the error names the file, so only the probe runs it"]
 fn a_missing_model_is_an_error_that_names_it() {
     let model = "no-such-model.apr";
     let out = run(&["transcribe", "-f", SHORT_CLIP, "--model-path", model]);
