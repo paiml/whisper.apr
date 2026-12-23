@@ -589,3 +589,31 @@ fn beam_size_one_is_greedy() {
         assert_eq!(result, greedy.expect("greedy"));
     }
 }
+
+/// A state that counts how often it is copied.
+struct Copied<'a>(&'a std::cell::Cell<usize>);
+
+impl Clone for Copied<'_> {
+    fn clone(&self) -> Self {
+        self.0.set(self.0.get() + 1);
+        Self(self.0)
+    }
+}
+
+/// The copies made while decoding the garden path.
+fn copies(beam: usize) -> usize {
+    let count = std::cell::Cell::new(0);
+    let logits_fn = |_: &mut Copied<'_>, t: &[u32]| Ok(garden_path(t).map(f32::ln).to_vec());
+    let decoder = BeamSearchDecoder::new(beam, 8);
+    let result = decoder.decode_with_state(Copied(&count), logits_fn, &[9], 0);
+    result.expect("decode");
+    count.get()
+}
+
+#[test]
+fn a_state_is_copied_only_when_a_hypothesis_branches() {
+    assert_eq!(copies(1), 0);
+    // From [9] two live children, one copy. Then [9, 1] has two, one copy. In
+    // the last step one more, for a child of probability zero.
+    assert_eq!(copies(3), 3);
+}
