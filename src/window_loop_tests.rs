@@ -1,5 +1,6 @@
-//! The window loop is shared by every backend (contract
-//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-007..012).
+//! The window loop `transcribe_windows`, which `WhisperApr::transcribe` calls (contract
+//! `whisper-chunk-advance-v1`, FALSIFY-CHUNKGAP-002, 007, 009 and 012).
+//! The CUDA pipeline still has its own loop.
 //!
 //! No model is loaded. The audio carries its own sample index, so the stand-in
 //! decoder below knows which window it was handed and can answer the way
@@ -121,7 +122,7 @@ fn assert_every_second_once(out: &TranscriptionResult, secs: usize) {
     }
 }
 
-/// FALSIFY-CHUNKGAP-011, with timestamps: one cue that runs to the window edge is
+/// With timestamps: one cue that runs to the window edge is
 /// kept, so none of it may be decoded again.
 #[test]
 fn a_cue_kept_to_the_window_edge_is_said_once() {

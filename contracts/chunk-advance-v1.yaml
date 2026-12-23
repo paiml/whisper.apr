@@ -27,7 +27,7 @@ equations:
       - "covered(S, w) <= w — a hallucinated over-long segment cannot inflate the advance past its own window"
   timeline_coverage:
     formula: "union over windows i of [offset_i, offset_i + covered_i] = [0, audio_len]"
-    domain: "transcribe_windows, for every backend, over any audio longer than CHUNK_SAMPLES"
+    domain: "the callers of transcribe_windows, over any audio longer than CHUNK_SAMPLES"
     invariants:
       - "offset_{i+1} <= offset_i + covered_i — the emitted timeline has no hole"
       - "the last window's decoded span reaches audio_len (up to the 0.5s tail guard)"
@@ -114,7 +114,7 @@ falsification_tests:
     rule: "Every sentence is emitted once"
     test: "no_sentence_is_lost_at_a_window_edge"
     prediction: "verified"
-    if_fails: "A loop with a constant 30 s stride never decodes the sentence that runs across the window edge; the CUDA pipeline did this until the loops were merged"
+    if_fails: "A loop with a constant 30 s stride never decodes the sentence that runs across the window edge; the CUDA pipeline still has its own loop with a constant 30 s step and does not call transcribe_windows"
   - id: FALSIFY-CHUNKGAP-009
     rule: "A failed window fails the run"
     test: "a_failed_window_fails_the_run"
@@ -145,6 +145,7 @@ qa_gate:
     - a_cue_kept_to_the_window_edge_is_said_once
     - a_silent_short_tail_ends_the_loop
     - a_failed_window_fails_the_run
+    - every_window_gets_the_options_and_fits_the_encoder
 
 kani_harnesses:
   - id: chunk-advance-kani-001
