@@ -28,6 +28,18 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ("--entropy-thold", args.entropy_thold.is_some()),
         ("--logprob-thold", args.logprob_thold.is_some()),
         ("--no-speech-thold", args.no_speech_thold.is_some()),
+        ("--suppress-regex", !args.suppress_regex.is_empty()),
+        ("--grammar", !args.grammar.is_empty()),
+        ("--grammar-rule", !args.grammar_rule.is_empty()),
+        ("--grammar-penalty", args.grammar_penalty.is_some()),
+        ("--vad", args.vad),
+        ("--vad-model", args.vad_model.is_some()),
+        ("--vad-threshold", args.vad_threshold.is_some()),
+        ("--vad-min-speech-ms", args.vad_min_speech_ms.is_some()),
+        ("--vad-min-silence-ms", args.vad_min_silence_ms.is_some()),
+        ("--vad-max-speech-s", args.vad_max_speech_s.is_some()),
+        ("--vad-pad-ms", args.vad_pad_ms.is_some()),
+        ("--vad-overlap", args.vad_overlap.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
