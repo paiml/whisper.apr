@@ -120,10 +120,14 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
     )))
 }
 
+/// Reason `large-v3-turbo` is refused for translation (openai/whisper README).
+const TURBO_NO_TRANSLATE: &str = "this model was not trained to translate, use tiny to large-v3";
+
 /// Kind of model for checking which options it can act on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModelKind {
     MultilingualWhisper,
+    LargeV3Turbo,
     EnglishOnly,
     Moonshine,
     Other,
@@ -133,8 +137,10 @@ impl ModelKind {
     fn of(model: &WhisperApr) -> Self {
         let cfg = model.config();
         let specials = SpecialTokens::from_vocab_size(cfg.n_vocab as usize);
+        let is_turbo = (cfg.n_vocab, cfg.n_audio_layer, cfg.n_text_layer) == (51866, 32, 4);
         match (cfg.model_family, specials) {
             (ModelFamily::Moonshine, _) => Self::Moonshine,
+            (ModelFamily::Whisper, _) if is_turbo => Self::LargeV3Turbo,
             (ModelFamily::Whisper, Some(s)) if s.is_multilingual => Self::MultilingualWhisper,
             (ModelFamily::Whisper, Some(_)) => Self::EnglishOnly,
             _ => Self::Other,
@@ -145,6 +151,7 @@ impl ModelKind {
         match self {
             Self::Moonshine => "a Moonshine model",
             Self::EnglishOnly => "an English-only Whisper model",
+            Self::LargeV3Turbo => "large-v3-turbo",
             Self::MultilingualWhisper | Self::Other => "this model",
         }
     }
@@ -169,12 +176,14 @@ pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) ->
         ("--translate", args.translate),
         ("--language", other_language),
     ];
+    let turbo = [("--translate", args.translate)];
     let (reason, table): (&'static str, &[(&'static str, bool)]) = match kind {
         ModelKind::Moonshine => (
             "it decodes from a single start token and has no Whisper special tokens",
             &moonshine,
         ),
         ModelKind::EnglishOnly => ("it has no language or task tokens", &english),
+        ModelKind::LargeV3Turbo => (TURBO_NO_TRANSLATE, &turbo),
         ModelKind::MultilingualWhisper | ModelKind::Other => return Ok(()),
     };
     let refused: Vec<_> = table
@@ -210,16 +219,18 @@ pub(crate) fn reject_translate_options(args: &TranslateArgs) -> CliResult<()> {
 /// Refuse a model that cannot translate.
 ///
 /// # Errors
-/// `InvalidArgument` when the model has no translation task.
+/// `InvalidArgument` when the model cannot translate.
 pub(crate) fn require_translation(model: &WhisperApr) -> CliResult<()> {
     let kind = ModelKind::of(model);
-    if kind == ModelKind::MultilingualWhisper {
-        return Ok(());
-    }
-    Err(CliError::InvalidArgument(format!(
-        "{} cannot translate: it has no translation task. Use a multilingual Whisper model.",
-        kind.name()
-    )))
+    let reason = match kind {
+        ModelKind::MultilingualWhisper => return Ok(()),
+        ModelKind::LargeV3Turbo => TURBO_NO_TRANSLATE,
+        ModelKind::EnglishOnly | ModelKind::Moonshine | ModelKind::Other => {
+            "it has no translation task. Use a multilingual Whisper model"
+        }
+    };
+    let msg = format!("{} cannot translate: {reason}.", kind.name());
+    Err(CliError::InvalidArgument(msg))
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one

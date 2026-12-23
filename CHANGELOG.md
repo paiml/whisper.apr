@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `translate` and `transcribe --translate` now refuse `large-v3-turbo` (accepted before, though it
+  was not trained to translate and returned the original language). Use `tiny` to `large-v3`. (#222)
 - Needs Rust 1.91; `rust-version` wrongly said 1.75. The `aprender` 0.82 crates require 1.91.
 - README: commands and code that failed are corrected (examples, browser and streaming snippets,
   `probe`, `config-check`, `make wasm`, the API names) (Refs #133).

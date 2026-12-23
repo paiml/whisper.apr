@@ -119,7 +119,8 @@ pub enum Command {
     /// Transcribe audio/video to text
     Transcribe(TranscribeArgs),
 
-    /// Translate speech to English
+    /// Translate speech to English. Refuses large-v3-turbo, which was not
+    /// trained to translate (use tiny to large-v3).
     Translate(TranslateArgs),
 
     /// Summarize transcript using LFM2 model (WAPR-LFM2-001)
@@ -457,7 +458,8 @@ pub struct TranscribeArgs {
     // -------------------------------------------------------------------------
     // Other
     // -------------------------------------------------------------------------
-    /// Translate to English (whisper.cpp: -tr)
+    /// Translate to English (whisper.cpp: -tr). Refused on large-v3-turbo,
+    /// which was not trained to translate (use tiny to large-v3).
     #[arg(long = "translate")]
     pub translate: bool,
 

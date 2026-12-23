@@ -68,7 +68,7 @@ contract_count: 15
 - **Moonshine ASR**: Lightweight alternative with GQA decoder and ConvStem encoder
 - **Multi-Language Support**: 99 languages with automatic language detection
 - **Streaming Transcription**: Real-time audio processing with chunked inference
-- **Translation Mode**: Speech-to-English translation for all supported languages
+- **Translation Mode**: Speech-to-English translation for all supported languages. `large-v3-turbo` was not trained to translate and is refused by `translate` and `transcribe --translate` (use `tiny` to `large-v3`).
 - **Multi-Format Audio**: MP3, FLAC, OGG, AAC, M4A, WAV via symphonia
 
 ### Optimization Features
