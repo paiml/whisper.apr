@@ -59,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transcribe --no-prints` was accepted and ignored. It now hides the messages `--quiet` hides;
   the transcript is still printed (#154).
 - The GPU feature set (`cli,realizar-gpu`) did not compile; the aprender crates move to 0.82 (#201).
+- Subtitle cues and untimed transcripts no longer cut inside numbers, domains, or abbreviations
+  (such as `3.5` or `example.com`). A full stop, exclamation mark, or question mark now ends a
+  sentence only when whitespace or the end of the text follows, with any closing quotes or
+  brackets kept on that sentence (#183).
 
 ### Added
 - `--hotwords` CLI flag for comma-separated logit biasing during decoding (WAPR-170). Boosts
