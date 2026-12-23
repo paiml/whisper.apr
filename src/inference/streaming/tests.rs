@@ -1353,11 +1353,8 @@ fn test_create_partial_result_chunk_index_after_two_full_chunks() {
         "should have processed at least 2 chunks"
     );
 
-    // Now push partial audio
-    let partial_audio = vec![0.1f32; 2000];
-    transcriber.push_audio(&partial_audio);
-
     let result = transcriber.process().expect("process should succeed");
+    assert!(result.is_some(), "buffered audio must yield a partial");
     if let Some(partial) = result {
         assert_eq!(
             partial.chunk_index, current_index,
@@ -1367,6 +1364,9 @@ fn test_create_partial_result_chunk_index_after_two_full_chunks() {
         assert!(!partial.is_final);
         assert_eq!(partial.text, "[listening...]");
     }
+    transcriber.push_audio(&[0.1f32; 2000]);
+    let third = transcriber.process().expect("process").expect("chunk 2");
+    assert!(third.is_final && transcriber.chunk_index() == current_index + 1);
 }
 
 /// Verify that create_partial_result with very high progress (~96%)

@@ -694,7 +694,7 @@ impl StreamingProcessor {
         let frame_size = (0.030 * self.config.input_sample_rate as f32) as usize;
         let mut input_frame = vec![0.0; frame_size];
 
-        while self.input_buffer.available_read() >= frame_size {
+        while !self.has_chunk() && self.input_buffer.available_read() >= frame_size {
             let read = self.input_buffer.read(&mut input_frame);
             if read < frame_size {
                 break;

@@ -1019,7 +1019,7 @@ mod tests {
 // =============================================================================
 
 use crate::audio::{ProcessorState, StreamingConfig, StreamingEvent, StreamingProcessor};
-use crate::core_generated::{push_streaming_audio, StreamingPushState};
+use crate::core_generated::{drain_streaming, push_streaming_audio, StreamingPushState};
 use crate::PartialTranscriptionResult;
 
 /// WASM-friendly streaming configuration
@@ -1825,16 +1825,10 @@ impl StreamingSessionWasm {
     /// Flush any remaining audio and get final result
     #[wasm_bindgen]
     pub fn flush(&mut self) -> Option<PartialTranscriptionResultWasm> {
-        if let Some(chunk) = self.processor.flush() {
-            if let Ok(result) = self
-                .whisper
-                .transcribe_partial(&chunk, self.options.clone(), true)
-            {
-                self.push_state.last_partial_text.clear();
-                return Some(result.into());
-            }
-        }
-        None
+        let (w, o) = (&self.whisper, &self.options);
+        let f = |c: &[f32], fin| w.transcribe_partial(c, o.clone(), fin);
+        let r = drain_streaming(&mut self.processor, &mut self.push_state, &[], true, f);
+        r.ok().flatten().map(Into::into)
     }
 
     /// Reset the session

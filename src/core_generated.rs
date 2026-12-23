@@ -3396,6 +3396,46 @@ pub(crate) struct StreamingPushState {
     pub(crate) last_partial_text: String,
 }
 
+pub(crate) fn drain_streaming(
+    proc: &mut audio::StreamingProcessor,
+    state: &mut StreamingPushState,
+    mut audio: &[f32],
+    flush: bool,
+    mut transcribe: impl FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+) -> WhisperResult<Option<PartialTranscriptionResult>> {
+    let mut out = None;
+    loop {
+        proc.process();
+        let next = proc
+            .get_chunk()
+            .or_else(|| (flush && audio.is_empty()).then(|| proc.flush())?);
+        let Some(chunk) = next else {
+            if audio.is_empty() {
+                return Ok(out);
+            }
+            let s = proc.stats();
+            let free = s.buffer_capacity.saturating_sub(s.buffer_available + 1);
+            let (head, tail) = audio.split_at(audio.len().min(free.max(1)));
+            proc.push_audio(head);
+            audio = tail;
+            continue;
+        };
+        state.last_partial_text.clear();
+        let mut r = transcribe(&chunk, true)?;
+        r.is_final = true;
+        if let Some(p) = &mut out {
+            if !p.text.is_empty() && !r.text.is_empty() {
+                p.text.push(' ');
+            }
+            p.text.push_str(&r.text);
+            p.duration_secs += r.duration_secs;
+            p.processing_time_secs += r.processing_time_secs;
+        } else {
+            out = Some(r);
+        }
+    }
+}
+
 /// Shared push body for `StreamingSession` and `StreamingSessionWasm`.
 pub(crate) fn push_streaming_audio(
     processor: &mut audio::StreamingProcessor,
@@ -3403,8 +3443,9 @@ pub(crate) fn push_streaming_audio(
     audio: &[f32],
     mut transcribe: impl FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
 ) -> WhisperResult<Option<PartialTranscriptionResult>> {
-    processor.push_audio(audio);
-    processor.process();
+    if let Some(done) = drain_streaming(processor, state, audio, false, &mut transcribe)? {
+        return Ok(Some(done));
+    }
     if let Some(partial_audio) = processor.get_partial() {
         let result = transcribe(&partial_audio, false)?;
         if result.text != state.last_partial_text {
@@ -3495,15 +3536,9 @@ impl StreamingSession<'_> {
     /// # Errors
     /// Returns error if transcription fails
     pub fn flush(&mut self) -> WhisperResult<Option<PartialTranscriptionResult>> {
-        if let Some(chunk) = self.processor.flush() {
-            let result = self
-                .whisper
-                .transcribe_partial(&chunk, self.options.clone(), true)?;
-            self.push_state.last_partial_text.clear();
-            Ok(Some(result))
-        } else {
-            Ok(None)
-        }
+        let (w, o) = (self.whisper, &self.options);
+        let f = |c: &[f32], fin| w.transcribe_partial(c, o.clone(), fin);
+        drain_streaming(&mut self.processor, &mut self.push_state, &[], true, f)
     }
 
     /// Reset the session state
