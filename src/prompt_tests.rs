@@ -127,3 +127,43 @@ fn a_prompt_changes_neither_the_tokens_nor_the_numbers() {
     let prompted = decode(&prompted_start(), DecodingStrategy::Greedy);
     assert_eq!(prompted, decode(&plain_start(), DecodingStrategy::Greedy));
 }
+
+/// A decoder whose next token depends on the last one, so the suppress lists
+/// and the timestamp rules have something to act on at every step (#197).
+#[test]
+fn beam_size_one_is_greedy_token_by_token_with_a_prompt() {
+    let config = ModelConfig {
+        n_text_ctx: 40,
+        n_text_state: 4,
+        n_text_head: 1,
+        n_text_layer: 0,
+        ..ModelConfig::tiny()
+    };
+    let mut decoder = Decoder::new(&config);
+    for (i, weight) in decoder.token_embedding_mut().iter_mut().enumerate() {
+        *weight = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5;
+    }
+    decoder.finalize_weights();
+    let sp = SpecialTokens::multilingual();
+    let start = [sp.prev, 1, 2, sp.sot, sp.lang_base, sp.transcribe];
+    let run = |strategy| {
+        let options = TranscribeOptions {
+            strategy,
+            ..TranscribeOptions::default()
+        };
+        let word = |_: &str| None;
+        WhisperApr::decode_features(&decoder, &config, sp.eot, word, &[], &start, &options)
+            .expect("decode")
+    };
+
+    let (greedy, stats) = run(DecodingStrategy::Greedy);
+    let (beam, beam_stats) = run(DecodingStrategy::BeamSearch {
+        beam_size: 1,
+        temperature: 0.0,
+        patience: 1.0,
+    });
+
+    assert!(greedy.len() > 3, "too short to tell: {greedy:?}");
+    assert_eq!(beam, greedy);
+    assert_eq!(beam_stats.no_speech_prob, stats.no_speech_prob);
+}
