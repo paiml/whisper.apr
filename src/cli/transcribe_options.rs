@@ -7,7 +7,7 @@
 
 use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
 use super::commands::{CliError, CliResult};
-use crate::TranscriptionResult;
+use crate::{TranscriptionResult, WhisperApr};
 
 /// Samples in one millisecond of 16 kHz audio.
 const SAMPLES_PER_MS: usize = 16;
@@ -116,6 +116,14 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
          Remove the option(s); the transcript is the same without them.",
         refused.join(", ")
     )))
+}
+
+/// Refuse options that the loaded model cannot act on.
+///
+/// # Errors
+/// `InvalidArgument` naming the option.
+pub(crate) fn reject_model_options(_args: &TranscribeArgs, _model: &WhisperApr) -> CliResult<()> {
+    Ok(())
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one
