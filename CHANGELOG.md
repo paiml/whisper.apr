@@ -78,7 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--hotwords` for domain vocabulary biasing.
 - `make install` builds with `--locked`, so it uses the dependency versions in `Cargo.lock`. It no
   longer deletes other `whisper-apr` files in your `PATH`; it prints each path and the command to
-  remove it, and it still exits non-zero if duplicates are found, as before (#201).
+  remove it, and it still exits non-zero if duplicates are found, as before. It stops when
+  `cargo install` fails, and it takes the bin folder from cargo, so a `CARGO_HOME` or install root
+  elsewhere is not reported as another copy (#201).
 
 ## [0.3.2] - 2026-07-05
 
