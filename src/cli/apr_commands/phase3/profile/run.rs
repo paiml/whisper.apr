@@ -126,7 +126,7 @@ fn collect_runs(
             .as_ref()
             .and_then(|prof| extract_brick_detail(prof, hw));
 
-        let token_count: usize = result.segments.iter().map(|s| s.tokens.len()).sum();
+        let token_count = counted_tokens(&result.segments);
 
         if !is_warmup {
             run_results.push(ProfileRun {
@@ -162,8 +162,8 @@ fn summarize<'a>(
     let avg_dec = run_results.iter().map(|r| r.decode_ms).sum::<f64>() / n;
     let avg_total = run_results.iter().map(|r| r.total_ms).sum::<f64>() / n;
     let avg_rtf = run_results.iter().map(|r| r.rtf).sum::<f64>() / n;
-    let avg_tokens =
-        run_results.iter().map(|r| r.token_count).sum::<usize>() / run_results.len().max(1);
+    let sum: Option<usize> = run_results.iter().map(|r| r.token_count).sum();
+    let avg_tokens = sum.map(|s| s / run_results.len().max(1));
     OwnedSummary {
         load_ms,
         avg_mel,
@@ -194,7 +194,7 @@ struct OwnedSummary {
     avg_dec: f64,
     avg_total: f64,
     avg_rtf: f64,
-    avg_tokens: usize,
+    avg_tokens: Option<usize>,
     text: String,
     audio_duration_s: f64,
     avg_brick_detail: Option<AvgBrickDetail>,
@@ -358,8 +358,9 @@ fn compute_avg_brick_detail(runs: &[ProfileRun]) -> Option<AvgBrickDetail> {
 
 /// Sum cue token counts, or `None` if any non-blank cue lacks tokens.
 fn counted_tokens(segments: &[crate::Segment]) -> Option<usize> {
+    let ok = |s: &crate::Segment| s.text.trim().is_empty() || !s.tokens.is_empty();
     let sum = segments.iter().map(|s| s.tokens.len()).sum();
-    Some(sum)
+    segments.iter().all(ok).then_some(sum)
 }
 
 #[cfg(test)]
