@@ -1238,6 +1238,10 @@ pub struct ScoreArgs {
     /// (in the scored text only). The split comes from the alignment with the fewest
     /// errors and, among those, the fewest substitutions; so lost minus invented always
     /// equals reference words minus scored words.
+    ///
+    /// The longest lost run is the most lost words that are neighbours in the reference; a
+    /// matched or substituted word ends a run. It depends on the alignment: where several
+    /// alignments have the same counts, the longest run among them is reported.
     #[arg(long, requires = "reference_kind")]
     pub reference: Option<PathBuf>,
 

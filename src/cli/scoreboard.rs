@@ -95,6 +95,8 @@ pub struct WordErrors {
     pub lost: usize,
     /// Scored words that are not in the reference
     pub invented: usize,
+    /// Most lost words that are neighbours in the reference; not one more kind of error
+    pub longest_lost_run: usize,
 }
 
 impl WordErrors {
@@ -113,6 +115,39 @@ impl std::ops::Add for WordErrors {
             substituted: self.substituted + other.substituted,
             lost: self.lost + other.lost,
             invented: self.invented + other.invented,
+            longest_lost_run: self.longest_lost_run.max(other.longest_lost_run),
+        }
+    }
+}
+
+/// One cell of the edit table
+#[derive(Debug, Clone, Copy, Default)]
+struct Cell {
+    errors: WordErrors,
+    /// Lost words at the end of the alignment
+    run: usize,
+}
+
+impl Cell {
+    /// Fewer errors are better, then fewer substitutions
+    fn key(self) -> (usize, usize) {
+        (self.errors.total(), self.errors.substituted)
+    }
+
+    /// The better of two alignments; of two equally good ones, the longer runs of both
+    fn better(self, other: Self) -> Self {
+        match self.key().cmp(&other.key()) {
+            std::cmp::Ordering::Less => self,
+            std::cmp::Ordering::Greater => other,
+            std::cmp::Ordering::Equal => {
+                let mut both = self;
+                both.run = self.run.max(other.run);
+                both.errors.longest_lost_run = self
+                    .errors
+                    .longest_lost_run
+                    .max(other.errors.longest_lost_run);
+                both
+            }
         }
     }
 }
@@ -120,63 +155,57 @@ impl std::ops::Add for WordErrors {
 /// Counts the word errors of `scored` against `reference`. The alignment has the fewest
 /// errors and, among those, the fewest substitutions (most words matched), so the split
 /// does not depend on order: `lost - invented` always equals `reference.len() -
-/// scored.len()`. The total equals the Levenshtein distance of the two word lists.
+/// scored.len()`. The total equals the Levenshtein distance of the two word lists. The
+/// longest lost run is the largest one among all alignments that are equally good.
 #[must_use]
 pub fn count_word_errors<T: PartialEq>(reference: &[T], scored: &[T]) -> WordErrors {
-    let mut prev: Vec<WordErrors> = (0..=scored.len())
-        .map(|invented| WordErrors {
-            invented,
-            ..WordErrors::default()
+    let mut prev: Vec<Cell> = (0..=scored.len())
+        .map(|invented| {
+            let mut cell = Cell::default();
+            cell.errors.invented = invented;
+            cell
         })
         .collect();
     for (i, r) in reference.iter().enumerate() {
-        let mut curr = vec![WordErrors {
-            lost: i + 1,
-            ..WordErrors::default()
-        }];
+        let mut first = Cell {
+            run: i + 1,
+            ..Cell::default()
+        };
+        first.errors.lost = i + 1;
+        first.errors.longest_lost_run = i + 1;
+        let mut curr = vec![first];
         for (j, s) in scored.iter().enumerate() {
             curr.push(cheapest_cell(prev[j], prev[j + 1], curr[j], r == s));
         }
         prev = curr;
     }
-    prev.last().copied().unwrap_or_default()
+    prev.last().copied().unwrap_or_default().errors
 }
 
 /// Best alignment ending at one cell of the edit table. `diagonal` ends one reference word
 /// and one scored word earlier, `above` one reference word earlier (lost), `left` one scored
-/// word earlier (invented). A pair of equal words costs nothing on the diagonal.
-fn cheapest_cell(
-    diagonal: WordErrors,
-    above: WordErrors,
-    left: WordErrors,
-    same: bool,
-) -> WordErrors {
-    let diagonal = if same {
-        diagonal
-    } else {
-        WordErrors {
-            substituted: diagonal.substituted + 1,
-            ..diagonal
-        }
-    };
-    let lost = WordErrors {
-        lost: above.lost + 1,
+/// word earlier (invented). A pair of equal words costs nothing on the diagonal. Only a
+/// lost word lengthens the run of lost words; every other step ends it.
+fn cheapest_cell(diagonal: Cell, above: Cell, left: Cell, same: bool) -> Cell {
+    let mut pair = Cell { run: 0, ..diagonal };
+    if !same {
+        pair.errors.substituted += 1;
+    }
+    let mut lost = Cell {
+        run: above.run + 1,
         ..above
     };
-    let invented = WordErrors {
-        invented: left.invented + 1,
-        ..left
-    };
-    [diagonal, lost, invented]
-        .into_iter()
-        .min_by_key(|e| (e.total(), e.substituted))
-        .unwrap_or_default()
+    lost.errors.lost += 1;
+    lost.errors.longest_lost_run = lost.errors.longest_lost_run.max(lost.run);
+    let mut invented = Cell { run: 0, ..left };
+    invented.errors.invented += 1;
+    pair.better(lost).better(invented)
 }
 
 /// The one-line report: total word error rate, the reference kind and the error counts
 #[must_use]
 pub fn summary_line(kind: ReferenceKind, errors: WordErrors, reference_words: usize) -> String {
-    summary_with_range("WER", "", kind, errors, reference_words)
+    summary_with_range("WER", "", kind, errors, reference_words, "")
 }
 
 /// Word error rate in percent
@@ -185,13 +214,15 @@ fn wer_percent(errors: usize, reference_words: usize) -> f64 {
 }
 
 /// The summary line with `label` before the rate and `range` (text such as " (95% ...)")
-/// after it; an empty `range` gives the plain line of `summary_line`.
+/// after it, and `run_in` after the longest lost run; both empty give the line of
+/// `summary_line`.
 fn summary_with_range(
     label: &str,
     range: &str,
     kind: ReferenceKind,
     errors: WordErrors,
     reference_words: usize,
+    run_in: &str,
 ) -> String {
     let kind_name = kind
         .to_possible_value()
@@ -202,10 +233,12 @@ fn summary_with_range(
         substituted,
         lost,
         invented,
+        longest_lost_run,
     } = errors;
     format!(
         "{label} {wer:.1}%{range} against {kind_name} text ({total} errors in {reference_words} \
-         words: {substituted} substituted, {lost} lost, {invented} invented)"
+         words: {substituted} substituted, {lost} lost, {invented} invented; \
+         longest lost run {longest_lost_run}{run_in})"
     )
 }
 

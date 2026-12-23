@@ -54,7 +54,7 @@ fn empty_hypothesis_is_one_hundred_percent() {
     assert_eq!(errors(REF, ""), words);
     assert_eq!(
         summary_line(ReferenceKind::Script, errs(0, words, 0), words),
-        format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented)")
+        format!("WER 100.0% against script text ({words} errors in {words} words: 0 substituted, {words} lost, 0 invented; longest lost run {words})")
     );
 }
 
@@ -62,7 +62,7 @@ fn empty_hypothesis_is_one_hundred_percent() {
 fn summary_line_states_kind_rate_and_counts() {
     assert_eq!(
         summary_line(ReferenceKind::AgentCorrected, errs(1, 1, 0), 30),
-        "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented)"
+        "WER 6.7% against agent-corrected text (2 errors in 30 words: 1 substituted, 1 lost, 0 invented; longest lost run 1)"
     );
 }
 
@@ -71,6 +71,8 @@ fn errs(substituted: usize, lost: usize, invented: usize) -> WordErrors {
         substituted,
         lost,
         invented,
+        // In the cases that use this helper the lost words are neighbours
+        longest_lost_run: lost,
     }
 }
 
@@ -128,8 +130,49 @@ fn summary_line_with_split_is_printed_to_the_user() {
     let errors = split("one two three", "one four");
     assert_eq!(
         summary_line(ReferenceKind::HumanChecked, errors, 3),
-        "WER 66.7% against human-checked text (2 errors in 3 words: 1 substituted, 1 lost, 0 invented)"
+        "WER 66.7% against human-checked text (2 errors in 3 words: 1 substituted, 1 lost, 0 invented; longest lost run 1)"
     );
+}
+
+#[test]
+fn longest_lost_run_counts_lost_words_that_are_neighbours() {
+    let cases = [
+        ("deleted sentence", REF, SECOND, 9),
+        ("added sentence", FIRST, REF, 0),
+        (
+            "lost words apart",
+            "one two three four five",
+            "one three five",
+            1,
+        ),
+        ("a substitution ends a run", "a b c d e", "a x e", 2),
+        ("tied alignments give the longest run", "a x a y", "a", 3),
+        ("tied alignments, the other way round", "y a x a", "a", 3),
+    ];
+    for (name, reference, scored, run) in cases {
+        let line = summary_line(ReferenceKind::Script, split(reference, scored), 20);
+        assert!(
+            line.ends_with(&format!("; longest lost run {run})")),
+            "{name}: {line}"
+        );
+    }
+}
+
+#[test]
+fn set_total_names_the_first_file_with_the_longest_lost_run() {
+    let dir = set_dir("lost-run");
+    write_file(&dir, "a.txt", "one two three four");
+    write_file(&dir, "a-hyp.txt", "one four");
+    write_file(&dir, "b.txt", "red blue green gold pink");
+    write_file(&dir, "b-hyp.txt", "red pink");
+    let list = "a-hyp.txt\ta.txt\nb-hyp.txt\tb.txt\n./b-hyp.txt\tb.txt\n";
+    let total = run_set_list(&dir, list).expect("run").message;
+    assert!(
+        total.ends_with("; longest lost run 3 in b-hyp.txt)"),
+        "{total}"
+    );
+    let whole = run_set_list(&dir, "a.txt\ta.txt\n").expect("run").message;
+    assert!(whole.ends_with("; longest lost run 0)"), "{whole}");
 }
 
 #[test]
@@ -257,7 +300,7 @@ fn run_entry_with_reference_measures_and_succeeds() {
     assert!(result.success);
     assert_eq!(
         result.message,
-        "WER 52.9% against human-checked text (9 errors in 17 words: 0 substituted, 9 lost, 0 invented)"
+        "WER 52.9% against human-checked text (9 errors in 17 words: 0 substituted, 9 lost, 0 invented; longest lost run 9)"
     );
 }
 
@@ -297,7 +340,7 @@ fn score(hyp: (&str, &str), reference: (&str, &str)) -> Result<String, CliError>
 fn no_errors(words: usize) -> String {
     format!(
         "WER 0.0% against script text (0 errors in {words} words: \
-         0 substituted, 0 lost, 0 invented)"
+         0 substituted, 0 lost, 0 invented; longest lost run 0)"
     )
 }
 
@@ -552,6 +595,7 @@ fn row(errors: usize, words: usize) -> Scored {
             substituted: errors,
             lost: 0,
             invented: 0,
+            longest_lost_run: 0,
         },
         words,
     }
@@ -677,9 +721,10 @@ fn set_empty_scored_file_is_all_lost() {
     write_file(&dir, "silent.txt", "");
     let result = run_set_list(&dir, "silent.txt\tref.txt\n").expect("run");
     assert!(
-        result
-            .message
-            .ends_with("(3 errors in 3 words: 0 substituted, 3 lost, 0 invented)"),
+        result.message.ends_with(
+            "(3 errors in 3 words: 0 substituted, 3 lost, 0 invented; \
+             longest lost run 3 in silent.txt)"
+        ),
         "{}",
         result.message
     );
