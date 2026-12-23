@@ -2097,9 +2097,6 @@ fn test_full_system_integration_benchmark() {
         upload_time
     );
 
-    // Enable GPU decoder offload
-    std::env::set_var("WHISPER_GPU_DECODER_OFFLOAD", "1");
-
     // Run transcription with timing
     let _options = crate::TranscribeOptions::default();
 
@@ -3412,6 +3409,8 @@ fn test_warmup_method() {
     let enc_start = std::time::Instant::now();
     let enc_gpu = cuda_model.encode_gpu_resident(&mel).expect("Encode");
     let enc_time = enc_start.elapsed();
+    let d_model = cuda_model.config().n_audio_state as usize;
+    assert_eq!(enc_gpu.len(), 50 * d_model, "100 frames give 50 positions");
 
     eprintln!("\n[Results after warmup]");
     eprintln!("  Encoder:     {:?}", enc_time);
