@@ -766,9 +766,9 @@ impl WhisperApr {
                 break;
             }
             // The plan a fully-transcribed run produces: a window that decodes
-            // end to end advances by the step, which is where the overlap
-            // comes from. Shares `window_advance` with the real loop so the
-            // plan and the loop cannot drift apart.
+            // end to end is followed by the next one without overlap. Shares
+            // `window_advance` with the real loop so the plan and the loop cannot
+            // drift apart.
             offset += Self::window_advance(window, window);
         }
         out
@@ -792,11 +792,12 @@ impl WhisperApr {
     /// * `covered == 0` — the decode ran over the whole window and put nothing
     ///   on the timeline. That audio was examined and rejected, not skipped, so
     ///   the stride applies.
-    /// * otherwise — advance by the covered span, capped at the step (a window
-    ///   that decoded past the step keeps the declared overlap) and floored at
+    /// * otherwise — advance by the covered span: the next window starts where the
+    ///   last kept cue ends. A cap at the step made it start up to 5 s earlier, in
+    ///   the middle of a kept cue, and those words were emitted twice. Floored at
     ///   `MIN_ADVANCE_SAMPLES` so the loop cannot crawl.
     ///
-    /// Contract `window_advance`, FALSIFY-CHUNKGAP-001/002/003.
+    /// Contract `window_advance`, FALSIFY-CHUNKGAP-001/002/003/012.
     #[must_use]
     #[provable_contracts_macros::contract("whisper-chunk-advance-v1", equation = "window_advance")]
     pub fn window_advance(window_samples: usize, covered_samples: usize) -> usize {
@@ -805,7 +806,7 @@ impl WhisperApr {
             return step.min(window_samples);
         }
         let floor = Self::MIN_ADVANCE_SAMPLES.min(window_samples);
-        covered_samples.min(step).max(floor)
+        covered_samples.max(floor)
     }
 
     /// How much of a `window_samples`-long window these segments put on the
@@ -873,10 +874,8 @@ impl WhisperApr {
 
     /// Settle one window's segments onto the absolute timeline (#105).
     ///
-    /// Windows overlap by `OVERLAP_SAMPLES`, so the next window re-decodes
-    /// audio the previous one already emitted. Like the reference seek, the
-    /// timeline is only extended up to `decoded_until` (absolute seconds),
-    /// the end of the last closed segment:
+    /// Like the reference seek, the timeline is only extended from `decoded_until`
+    /// (absolute seconds), the end of the last closed segment:
     ///
     /// * segments that end at or before `decoded_until` are the same speech
     ///   again and are dropped;
@@ -5848,12 +5847,11 @@ mod tests {
         }
     }
 
-    /// The overlap the constant promises is actually delivered — it comes from
-    /// the step, not from a longer window. Without this the bug could be
-    /// "fixed" by dropping overlap entirely, which would break the text merge
-    /// that assumes overlap sits at each later chunk's start.
+    /// FALSIFY-CHUNKGAP-012 — a window that was decoded to its end is followed by the
+    /// next one: an overlap would decode, and emit, its last seconds twice. The old
+    /// text merge that needed an overlap is gone; the text is the words of the cues.
     #[test]
-    fn consecutive_windows_overlap_by_the_declared_amount() {
+    fn fully_decoded_windows_follow_each_other_without_overlap() {
         let windows = WhisperApr::chunk_windows(145 * 16_000);
         assert!(
             windows.len() >= 3,
@@ -5866,11 +5864,7 @@ mod tests {
             if prev_end == 145 * 16_000 {
                 continue; // final window is clamped
             }
-            assert_eq!(
-                prev_end - next_start,
-                WhisperApr::OVERLAP_SAMPLES,
-                "overlap between windows is not OVERLAP_SAMPLES"
-            );
+            assert_eq!(prev_end, next_start, "the windows overlap or leave a gap");
         }
     }
 
@@ -5888,7 +5882,7 @@ mod tests {
         );
         for pair in windows.windows(2) {
             assert!(
-                pair[1].0 < pair[0].1,
+                pair[1].0 <= pair[0].1,
                 "gap between windows: {:?} then {:?}",
                 pair[0],
                 pair[1]
@@ -5986,19 +5980,15 @@ mod tests {
         assert_eq!(short_rows, 5, "every row must be a short decode");
     }
 
-    /// FALSIFY-CHUNKGAP-002 — the declared overlap survives. A window that
-    /// decodes past the step still advances by the step, so the text merge
-    /// keeps something to trim. Without this the #84 fix could be "advance by
-    /// covered always", which silently deletes the overlap.
+    /// FALSIFY-CHUNKGAP-002 — a decode that goes past the step advances by all of it, a
+    /// decode with nothing in it by the step, and the loop always moves.
     #[test]
-    fn a_full_decode_still_advances_by_the_step() {
+    fn the_advance_is_the_decoded_span_and_never_zero() {
         let step = WhisperApr::CHUNK_SAMPLES - WhisperApr::OVERLAP_SAMPLES;
         let window = WhisperApr::CHUNK_SAMPLES;
-        assert_eq!(WhisperApr::window_advance(window, window), step);
-        assert_eq!(
-            WhisperApr::window_advance(window, (29.6 * 16_000.0) as usize),
-            step
-        );
+        assert_eq!(WhisperApr::window_advance(window, window), window);
+        let covered = (28.6 * 16_000.0) as usize;
+        assert_eq!(WhisperApr::window_advance(window, covered), covered);
         // A decode that produced nothing examined the whole window: stride.
         assert_eq!(WhisperApr::window_advance(window, 0), step);
         // ...but never past the end of a short final window.
