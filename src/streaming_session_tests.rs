@@ -388,3 +388,23 @@ fn continuous_stream_emits_each_sample_once_in_order() {
         "n={chunks} s={s}"
     );
 }
+
+#[test]
+fn flush_drops_nearly_silent_tail_under_one_second_after_cut() {
+    let cfg = StreamingConfig::with_sample_rate(RATE as u32)
+        .chunk_duration(4.5)
+        .chunk_overlap(1.5);
+    let mut proc = StreamingProcessor::new(cfg.min_speech_duration_ms(0).without_vad());
+    let loud = 130 * FRAME;
+    let mut audio = vec![0.5_f32; loud];
+    audio.extend(tone(5 * FRAME, 0.0005, 0.0005));
+    audio.extend(tone(15 * FRAME, 0.001, 0.001));
+    proc.push_audio(&audio);
+    proc.process();
+    let c1 = proc.get_chunk().expect("full chunk");
+    assert_eq!(c1.iter().filter(|&&s| s == 0.5).count(), loud);
+    assert!(
+        proc.flush().is_none(),
+        "nearly silent tail under 1 s must not flush"
+    );
+}
