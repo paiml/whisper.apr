@@ -806,3 +806,24 @@ fn punctuation_before_a_space_still_ends_a_sentence() {
     let sentences = split_sentences("Wait... what?\nYes! Done.");
     assert_eq!(sentences, ["Wait...", "what?", "Yes!", "Done."]);
 }
+
+#[test]
+fn a_mark_before_a_chinese_or_japanese_letter_ends_a_sentence() {
+    for (text, first, second) in [
+        ("本当?そうです", "本当?", "そうです"),
+        ("すごい!カメラです", "すごい!", "カメラです"),
+        ("你好吗?我很好", "你好吗?", "我很好"),
+        ("终于好了.我们走", "终于好了.", "我们走"),
+        ("「本当?」それは", "「本当?」", "それは"),
+        (
+            "他说\u{201c}好吗?\u{201d}然后走了",
+            "他说\u{201c}好吗?\u{201d}",
+            "然后走了",
+        ),
+    ] {
+        assert_eq!(split_sentences(text), [first, second]);
+    }
+    for text in ["价格是3.5元", "请看example.com网站"] {
+        assert_eq!(split_sentences(text), [text]);
+    }
+}
