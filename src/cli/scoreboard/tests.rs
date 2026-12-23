@@ -171,7 +171,7 @@ fn missing_kind_is_refused_by_clap() {
         "--reference",
         "r.txt"
     ])
-    .is_err());
+    .is_err_and(|e| e.to_string().contains("--reference-kind")));
     assert!(parse(&[
         "whisper-apr",
         "score",
@@ -182,7 +182,7 @@ fn missing_kind_is_refused_by_clap() {
         "--reference-kind",
         "nope"
     ])
-    .is_err());
+    .is_err_and(|e| e.to_string().contains("--reference-kind")));
 }
 
 #[test]
