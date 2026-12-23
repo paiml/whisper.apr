@@ -766,3 +766,43 @@ fn test_segment_extractor_multiple_finalize() {
     // Only segments with actual text should be included
     assert_eq!(segments.len(), 2);
 }
+
+#[test]
+fn a_full_stop_inside_a_word_does_not_end_a_sentence() {
+    for text in [
+        "It costs 3.5 dollars.",
+        "See example.com today.",
+        "Pi is 3.14!",
+    ] {
+        assert_eq!(split_sentences(text), [text]);
+    }
+}
+
+#[test]
+fn closing_quotes_and_brackets_stay_with_their_sentence() {
+    for (text, first, second) in [
+        (
+            "He said 'stop.' Then he left.",
+            "He said 'stop.'",
+            "Then he left.",
+        ),
+        (
+            "It ran (twice.) It stopped.",
+            "It ran (twice.)",
+            "It stopped.",
+        ),
+        (
+            "\u{201c}Why?\u{201d} He asked.",
+            "\u{201c}Why?\u{201d}",
+            "He asked.",
+        ),
+    ] {
+        assert_eq!(split_sentences(text), [first, second]);
+    }
+}
+
+#[test]
+fn punctuation_before_a_space_still_ends_a_sentence() {
+    let sentences = split_sentences("Wait... what?\nYes! Done.");
+    assert_eq!(sentences, ["Wait...", "what?", "Yes!", "Done."]);
+}
