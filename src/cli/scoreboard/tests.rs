@@ -64,9 +64,12 @@ fn summary_line_states_kind_rate_and_counts() {
     );
 }
 
-#[rustfmt::skip]
 fn errs(substituted: usize, lost: usize, invented: usize) -> WordErrors {
-    WordErrors { substituted, lost, invented }
+    WordErrors {
+        substituted,
+        lost,
+        invented,
+    }
 }
 
 fn split(reference: &str, scored: &str) -> WordErrors {
@@ -118,7 +121,6 @@ fn total_equals_levenshtein_and_split_keeps_word_counts() {
     }
 }
 
-#[test]
 #[test]
 fn summary_line_with_split_is_printed_to_the_user() {
     let errors = split("one two three", "one four");
