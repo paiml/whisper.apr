@@ -923,15 +923,19 @@ impl WhisperApr {
     ) -> WhisperResult<TranscriptionResult> {
         // Audio that fits one window is decoded as it is. The decoder can still
         // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
+        // The text stays as the model wrote it unless bounding drops a cue.
         if audio.len() <= Self::CHUNK_SAMPLES {
             let mut decoded = decode_window(audio, options)?;
             let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
+            let timed_cues = decoded.segments.len();
             decoded.segments = if decoded.segments.is_empty() {
                 Self::untimed_cues(&decoded.text, audio_secs, 0.0)
             } else {
                 Self::place_window_segments(decoded.segments, audio_secs, 0.0)
             };
-            decoded.text = Self::text_of(&decoded.segments);
+            if decoded.segments.len() < timed_cues {
+                decoded.text = Self::text_of(&decoded.segments);
+            }
             return Ok(decoded);
         }
 
