@@ -1,10 +1,10 @@
 # WAPR-2X-001 — whisper.apr at 2×: speed against whisper.cpp, and half the word errors for each author
 
-- Status: PROPOSED v0.2, for quorum · 2026-12-24 · owner: Noah Gift
+- Status: PROPOSED v0.3, for review · 2026-12-24 · owner: Noah Gift
 - Parents: #91 (speed, measured against whisper.cpp), #90 (parity), #182 (scoreboard). This spec adds no epic.
-- Drop at `docs/specifications/WAPR-2X-001-speed-and-per-author-accuracy.md`. Run: `Implement docs/specifications/WAPR-2X-001-speed-and-per-author-accuracy.md autonomously.`
+- Drop at `docs/specifications/WAPR-2X-001-speed-and-per-author-accuracy.md`. Run: `Implement docs/specifications/WAPR-2X-001-speed-and-per-author-accuracy.md`
 - Read at: whisper.apr `c40e7e9` (0.3.3) and aprender `844f1db0`, both on 2026-12-24. Sibling: aprender's `BEAT-2X-001`. This spec borrows its rules.
-- Marks: `[V]` read at the source named · `[C]` computed here · `[O]` operator's rule · `[X]` third party, never a claim · `[A]` estimate · `[U]` not measured; the row that measures it is named.
+- Marks: `[V]` read at the source named · `[C]` computed here · `[O]` owner's decision · `[X]` third party, never a claim · `[A]` estimate · `[U]` not measured; the row that measures it is named.
 
 ---
 
@@ -21,7 +21,7 @@
 
 **First step.** Two measurements and no engine code: whisper.cpp at its best on the ARM64 machine with a graphics card, and today's word errors for each author on a sealed set.
 
-**Where we stand.** No clean number exists on either side. Speed was measured on busy hosts. Accuracy was measured on public clips only. There is no Whisper trainer anywhere in the stack.
+**Where we stand.** No clean number exists on either side. Speed was measured on busy hosts. Accuracy was measured on public clips only. No Whisper trainer is merged on aprender's `main` yet. W4 here remains gated behind L0–L2 and takes a trainer's output only as an unmerged `.apr` sidecar adapter if errors remain.
 
 **What stops the line.** whisper.cpp past a kill line · a faster path that writes other words · a base that is already as clean as its truth · a row of one author in the other's set · a profile that hurts a public clip · private audio or text in this repo.
 
@@ -54,7 +54,7 @@
 6. **Authors.** Two profiles, `author-1` and `author-2`. The private store says who they are (I-14). Solo recordings only, until speaker labels carry voice information (#123).
 7. **Nothing was benchmarked for this spec.** Numbers come from the tickets named. Everything else is computed and marked.
 8. **Guide coverage.** The project guide holds no speech data. This spec is grounded in HEAD and in the open tickets.
-9. **Rulings of 2026-12-24** `[O]`. Speed is measured against whisper.cpp on the same host, parity first. The truth is booth scripts. No person checks by ear; unscripted speech is scored against a second local engine and labelled so. Tuning is terms and fixes first, and LoRA only if needed. The second author's yes to his profile is on record (D-1).
+9. **Decisions of 2026-12-24** `[O]`. Speed is measured against whisper.cpp on the same host, parity first. The truth is booth scripts. No person checks by ear; unscripted speech is scored against a second local engine and labelled so. Tuning is terms and fixes first, and LoRA only if needed. No Whisper trainer is merged on aprender's `main` yet. W4 takes a trainer's output only as an unmerged `.apr` sidecar adapter if L0–L2 leave UCB95 > 0.5 and over half of the errors left are class 3 (§1.5). The second author's yes to his profile is on record (D-1). The shared one-pass fix map lives in `whisper.apr` (public crate) and the separate tool (G12) calls it. Read-only `W2X-00` and `W2X-01` may start as soon as the ARM64 machine is free; all W1 and W3 code PRs wait until after `whisper.apr 0.4.0` is tagged (milestone due 28 December).
 10. **No Python** (`CLAUDE.md`), beyond the one-shot reference extraction it already allows.
 
 ---
@@ -105,7 +105,7 @@ We are 100 to 900 times under these ceilings. Parity with whisper.cpp is enginee
 1. Why so slow on a card? The card runs the encoder. The CPU loop writes the words (#206).
 2. Why the CPU? On purpose, since #103. The card's decoder path (`WHISPER_GPU_DECODER_OFFLOAD`) is experimental, and nobody has shown that it writes the same text.
 3. Why 24 s to load? `[U]`. W2X-01 splits it. At memory speed 1.61 GB of f16 weights read in 6.7 ms `[C]`.
-4. Why did nobody see it? No fleet host transcribes on the card (#162), and no receipt races whisper.cpp (#91 R1).
+4. Why did nobody see it? No project host transcribes on the card (#162), and no receipt races whisper.cpp (#91 R1).
 5. Why no receipt? The scoreboard cannot run both engines yet (#182, items 3 and 4).
 
 ### 1.4 Where word errors come from
@@ -145,11 +145,11 @@ About 30 minutes is enough only if today's error is 7% or more and the true rati
 | # | Fact `[V]` | Source |
 |---|---|---|
 | G1 | `--gpu` runs the encoder on the card and the decoder on the CPU. The program prints that this path may be slower than the CPU | #206 |
-| G2 | No fleet host transcribes on the card. The builds lack the GPU features and the batch script never passes `--gpu` | #162 |
+| G2 | No project host transcribes on the card. The builds lack the GPU features and the batch script never passes `--gpu` | #162 |
 | G3 | `whisper-apr score` counts word errors, split into substituted, lost and invented, and pools a set with a 95% range from resampling whole files. Running the engines, the whisper.cpp leg, timing error and the baseline gate are open | #182 |
 | G4 | The ground-truth tests skip themselves where the model is absent, CI included | #91 |
 | G5 | Both term aids fail by code reading. Nothing is measured | #213 |
-| G6 | There is no Whisper trainer. `pmat query` finds no speech training code in `aprender-train` or under `apr finetune`. The "domain adapter" here is a term list | `src/vocabulary/adapter/mod.rs` |
+| G6 | No Whisper trainer is merged on aprender's `main` yet. The "domain adapter" here is a term list | `src/vocabulary/adapter/mod.rs` |
 | G7 | `transcribe_batch` exists. Whether it batches on the card is `[U]` | `src/core_generated.rs:2708` |
 | G8 | Speaker labels carry no voice information | #123 |
 | G9 | The repo's rule: no private audio, text, names or ids here | #182 |
@@ -200,8 +200,8 @@ K̂ is in minutes `[A]`.
 
 | Row | Work | Done when | K̂ |
 |---|---|---|---|
-| **W2X-10** | **Write the words on the card.** This is #206. Repair the experimental path, or use the decoder parts of `aprender-serve` | #206's own bar: a 276 s recording in under 60 s on the card, load included, with the CPU decoder's text | 240 |
-| **W2X-11** | **Load once.** Find the 24 s (W2X-01), then cut it; keep the model warm between takes | a 60 s take, load included, takes no longer than whisper.cpp's winner | 120 |
+| **W2X-10** | **Write the words on the card.** This is #206. Decide between repairing `WHISPER_GPU_DECODER_OFFLOAD` or using `aprender-serve` decoder kernels after `W2X-01` profiles parity and wall split | #206's own bar: a 276 s recording in under 60 s on the card, load included, with the CPU decoder's text | 240 |
+| **W2X-11** | **Load once.** Find the 24 s (W2X-01), then cut it: target `mmap` + pre-packed `.apr` weights first before adding any warm daemon | a 60 s take, load included, takes no longer than whisper.cpp's winner | 120 |
 | **W2X-12** | **Batch the windows.** Cut at silences, decode many windows per step. I-6 decides whether a cut is allowed | the long set runs at twice the W2X-00 winner or better, with the same text as one window at a time | 240 |
 | **W2X-13** | **Speed receipt** | LCB95 ≥ 2.0 against whisper.cpp's best mode on the long set, and word errors no worse | 60 |
 
@@ -211,16 +211,16 @@ K̂ is in minutes `[A]`.
 
 | Row | Work | Done when | K̂ |
 |---|---|---|---|
-| **W2X-30** | **One switch.** `--profile <dir>` reads `terms.txt`, `prompt.txt`, `fixes.tsv` and a manifest: author id, base model hash, train manifest hash | a profile whose base hash differs is refused. With no profile the output is bit-equal to today's | 120 |
+| **W2X-30** | **One switch.** `--profile <dir>` reads `terms.txt`, `prompt.txt`, `fixes.tsv`, optional `.apr` LoRA sidecar adapter (pinned by `base_model_sha256`, unmerged per I-13; `.safetensors` import deferred), and a manifest: author id, base model hash, train manifest hash | a profile whose base hash differs is refused. With no profile the output is bit-equal to today's | 120 |
 | **W2X-31** | **Terms (L1).** Needs the five repairs of #213. The list is mined from the train scripts: identifiers, and words the base wrote wrong 3 times or more | K's ratio on dev, with its range. I-12 holds | 180 |
-| **W2X-32** | **Fixes (L2).** One map, one pass, mined from train errors, gated on dev. One implementation, shared with the map of the separate tool (G12); do not start a second | every rule passes the gate of §1.5. I-12 holds | 180 |
+| **W2X-32** | **Fixes (L2).** One map, one pass, mined from train errors, gated on dev. Pure one-pass TSV parser and applier live in `whisper.apr` (public crate) and the separate tool (G12) calls it; do not start a second | every rule passes the gate of §1.5. I-12 holds | 180 |
 | **W2X-33** | **Accuracy receipts.** A and K on each author's sealed set. The swap test and the public set (§9) | UCB95 ≤ 0.5 for each cell and author, or a receipt that closes it | 90 |
 
-**W4 — Held: a LoRA adapter per author (L3).** No budget until W2X-33 exists and the gate of §1.5 opens for an author. Then, in order:
+**W4 — Held: a LoRA adapter per author (L3).** No budget here until W2X-33 exists and the gate of §1.5 opens for an author. No Whisper trainer is merged on aprender's `main` yet. When W4 opens, in order:
 
 - A trainer checked by our own means: its teacher-forced logits equal the decoder's on the same audio and tokens, and its gradients match finite differences on the tiny model.
 - A learning curve on 25, 50 and 100% of the train split. Dev error must fall at each step, or the row stops.
-- The adapter is one file per author, pinned to a base hash (I-13).
+- The adapter is one canonical `.apr` LoRA sidecar file per author inside `--profile <dir>`, pinned to `base_model_sha256` and applied at runtime without merging into base weights (I-13); `.safetensors` import is deferred.
 
 ---
 
@@ -230,7 +230,7 @@ K̂ is in minutes `[A]`.
 
 **Sets.**
 
-- **Public:** the 40 LibriSpeech recordings of #224, and the clips in `demos/test-audio/`. These are the only sets CI may use.
+- **Public:** the 40 LibriSpeech recordings of #224, and the clips in `demos/test-audio/` (in `test_data/` once `WW-00` has moved them). These are the only sets CI may use.
 - **Per author:** train, dev and test, split by whole session. All three are scripted takes. Unscripted speech is a fourth list, scored as `agent` only.
 - **Private store (D-2):** `authors/<id>/` holds `manifest.json`, `profile/` and `receipts/`. Audio stays where it is and is named by hash.
 
@@ -244,7 +244,7 @@ K̂ is in minutes `[A]`.
 
 **Each row.** `pmat query` the seam. Write the falsifier and see it RED. Make the smallest change. Commit the receipt. Feature branch, PR.
 
-**Tickets.** The cop mints them: W0 and W1 under #91, scoring under #182, W3 under one new parent in v0.8.0. Workers file findings, never issues.
+**Tickets.** The maintainer opens them: W0 and W1 under #91, scoring under #182, W3 under one new parent in v0.8.0. Workers file findings, never issues.
 
 ---
 
@@ -260,11 +260,12 @@ K̂ is in minutes `[A]`.
 
 ---
 
-## §6 Budget and routing
+## §6 Budget and where the work runs
 
 - K̂ **1,680** = W0 450 + W1 660 + W3 570. K **1,848** (1.1 × K̂). Andon at **1,478** (0.8 × K). All `[A]`. W2 is budgeted in its own tickets. W4 has none.
 - Per row: K = ⌈1.1 · K̂⌉, andon at 0.8 · K. At andon: WIP commit, draft PR, `PARTIAL(andon)`, list what is left.
-- Rows run on the standing agy loop, as BEAT-2X-001 §6 states it `[O]`.
+- Where the work runs `[O]`: pure Rust engine, profile, and CLI code run in the automated build and test (as BEAT-2X-001 §6 states it); audio measurements (`W0`/`W3`) run on the maintainers' own machines, and reviews of audio-touching changes run separately, returning numbers and hashes only.
+- Sequencing `[O]`: read-only `W2X-00` and `W2X-01` measurements may start as soon as the ARM64 machine is free; all W1 and W3 code PRs wait until after `whisper.apr 0.4.0` is tagged (milestone due 28 December).
 - No row needs a person's ears `[O]`.
 
 ---
@@ -280,7 +281,7 @@ K̂ is in minutes `[A]`.
 | `leak` | a test recording is found in a train or dev manifest. Void the receipts and rebuild the split |
 | `harm` | I-12 fails. That rung stays off |
 | `private-in-repo` | private audio, text, a name or an id is about to be committed here |
-| `needs-operator` | any decision of Appendix A where the default is not wanted |
+| `needs-owner` | any decision of Appendix A where the default is not wanted |
 | always | a waiver, a threshold with no basis, Python, a publish of a crate, model or adapter, a force-push, a re-tag, a hand install on a host |
 
 Every stop names the other work that continues.
@@ -331,14 +332,14 @@ next:    <row id>
 
 ---
 
-## Appendix A — operator decisions (the default is what this spec assumes)
+## Appendix A — owner decisions (the default is what this spec assumes)
 
 | # | Question | Default | What the default costs |
 |---|---|---|---|
-| D-1 | Has the second author agreed that his recordings build his profile? | **Ruled 2026-12-24: yes** `[O]` | Both authors' rows may run |
-| D-2 | Where do manifests, profiles and author receipts live? | A private repo; audio stays where it is, named by hash | Nothing. This repo cannot hold them (G9) |
-| D-3 | Who checks the minutes by ear? | **Ruled 2026-12-24: no one** `[O]`. Scripts are the truth | The 2× claim covers scripted speech only. The floor is an estimate (W2X-03). Unscripted speech gets an `agent` score, not a claim |
-| D-4 | May a known author's profile be on by default in the separate tool that scores a take (G12)? | No. Opt-in until W2X-33 has receipts | One flag per run |
+| D-1 | Has the second author agreed that his recordings build his profile? | **Decided 2026-12-24: yes** `[O]` | Both authors' rows may run |
+| D-2 | Where do manifests, profiles and author receipts live? | **Decided 2026-12-24: private repo** `[O]` (`authors/<id>/`; audio stays where it is, named by hash) | Nothing. This repo cannot hold them (G9) |
+| D-3 | Who checks the minutes by ear? | **Decided 2026-12-24: no one** `[O]`. Scripts are the truth | The 2× claim covers scripted speech only. The floor is an estimate (W2X-03). Unscripted speech gets an `agent` score, not a claim |
+| D-4 | May a known author's profile be on by default in the separate tool that scores a take (G12)? | **Decided 2026-12-24: no** `[O]`. Opt-in until W2X-33 has receipts | One flag per run |
 
 ## Appendix B — sources `[X]`
 

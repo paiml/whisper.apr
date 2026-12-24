@@ -1,10 +1,10 @@
 # WAPR-WASM-001 — the browser mode, rebuilt from zero on aprender's test and present crates
 
-- Status: PROPOSED v0.1, for quorum · 2026-12-24 · owner: Noah Gift
+- Status: PROPOSED v0.2, for review · 2026-12-24 · owner: Noah Gift
 - Parent: #92 (the browser gets the same answer). Related: #215 (live profile in the browser), #223 (streaming), `WAPR-2X-001`.
-- Drop at `docs/specifications/WAPR-WASM-001-wasm-from-zero.md`. Run: `Implement docs/specifications/WAPR-WASM-001-wasm-from-zero.md autonomously.`
+- Drop at `docs/specifications/WAPR-WASM-001-wasm-from-zero.md`. Run: `Implement docs/specifications/WAPR-WASM-001-wasm-from-zero.md`
 - Read at: whisper.apr `c40e7e9` (0.3.3) and aprender `844f1db0` (0.83.0), both on 2026-12-24.
-- Marks: `[V]` read at the source named · `[C]` computed here · `[O]` operator's rule · `[X]` third party, never a claim · `[A]` estimate · `[U]` not measured; the row that measures it is named.
+- Marks: `[V]` read at the source named · `[C]` computed here · `[O]` owner's decision · `[X]` third party, never a claim · `[A]` estimate · `[U]` not measured; the row that measures it is named.
 
 ---
 
@@ -35,14 +35,14 @@
 | Hand-written JavaScript | 0 outside `node_modules` `[V]` | 0 anywhere |
 | Line coverage of the browser mode | not measured `[U]` | 100.00% |
 | Exported calls with a browser test | not measured `[U]` | N of N, counted by a tool |
-| Public clips where browser text equals native text | not measured `[U]` (#92) | all, for tiny and base |
+| Public WAV and PCM clips where browser text equals native text | not measured `[U]` (#92) | all, for tiny and base |
 | Jobs that work | 0 proven | 4 |
 
 ---
 
 ## §0 Operating assumptions
 
-1. **Rulings of 2026-12-24** `[O]`. All four jobs are in the first release. Tiny and base, WASM SIMD only. The old mode is deleted now, not kept beside the new one. 100% means every line plus one browser test per export.
+1. **Decisions of 2026-12-24** `[O]`. All four jobs are in the first release. Tiny and base, WASM SIMD only. `WW-00` deletes the old mode after `whisper.apr 0.4.0` is tagged (milestone due 28 December), as the first pull request after 0.4.0, toward `v0.7.0 — Browser Parity` (moving `demos/test-audio/` clips into existing `test_data/`). `WW-21` decodes WAV and PCM first (compressed formats deferred). 100% means every line plus one browser test per export.
 2. **Words.** An *export* is a function the page can call. The *shell* is everything that only exists on wasm32. The *core* is everything else in the new crate.
 3. **No WebGPU, no threads, in this release.** Threads need two response headers that a host may not send. WebGPU makes headless tests harder. Both are later specs.
 4. **Tools.** `aprender-present-*` for the page, `aprender-test-*` for the tests: the `probador` CLI and the generator in `aprender-test-js-gen`. No Node, no Playwright, no `node_modules`.
@@ -95,7 +95,7 @@
 
 | Layer | Holds | May use | Proved by |
 |---|---|---|---|
-| Engine | mel, encoder, decoder, windows, word rules, scoring | the `whisper-apr` library, no browser types | same text as native on every public clip |
+| Engine | mel, encoder, decoder, windows, word rules, scoring | the `whisper-apr` library, no browser types | same text as native on every public WAV and PCM clip |
 | Core | state, messages, update, view, audio decode, caption cues, the booth check | the engine, `aprender-present` types, no `web-sys`, no `js-sys` | 100.00% of lines on a native build |
 | Shell | exports, events in, drawing out, the microphone feed | `wasm-bindgen` and generated code only | one `probador` browser test per export |
 
@@ -108,7 +108,7 @@ The core's compile rule is the poka-yoke: it does not build if it names a browse
 | # | Invariant |
 |---|---|
 | **I-1** | **Publishing: clean-room CI on the tag is the hard gate, named first.** No row publishes a crate or a model |
-| **I-2** | **Same text.** On every public clip, for tiny and base, greedy, the browser text equals the native text. A difference reports the first step that diverges |
+| **I-2** | **Same text.** On every public WAV and PCM clip, for tiny and base, greedy, the browser text equals the native text. A difference reports the first step that diverges |
 | **I-3** | **Every line.** `cargo llvm-cov --fail-under-lines 100` passes on the new crate, native build. No line is excluded by a comment or a config |
 | **I-4** | **Every export.** A tool lists the exports from the built bindings and the exports the browser tests call. The two lists are equal |
 | **I-5** | **The shell is thin.** An export is one forwarding call. A shell function with a branch is refused |
@@ -131,7 +131,7 @@ K̂ is in minutes `[A]`.
 
 | Row | Work | Done when | K̂ |
 |---|---|---|---|
-| **WW-00** | **Delete the old mode** `[O]`. `src/wasm`, the two sites and `node_modules` under `demos/`, the `wasm` and `wasm-threads` features, `jugar-probar`, `scripts/build-macos.sh`, and every Makefile, CI, `CLAUDE.md` and README line that names them. Move the old browser specs to `docs/specifications/archive/`. One PR per tree | a search for each old path finds nothing. Native tests pass. Native transcripts are bit-equal (I-10). The README says the browser mode is being rebuilt | 120 |
+| **WW-00** | **Delete the old mode** `[O]`. Starts after `whisper.apr 0.4.0` is tagged (milestone due 28 December), as the first pull request after 0.4.0, toward `v0.7.0 — Browser Parity`. First move `demos/test-audio/` clips into existing `test_data/`; then delete `src/wasm`, the two sites and `node_modules` under `demos/`, the `wasm` and `wasm-threads` features, `jugar-probar`, `scripts/build-macos.sh`, and every Makefile, CI, `CLAUDE.md` and README line that names them. Move the old browser specs to `docs/specifications/archive/`. One PR per tree | a search for each old path finds nothing. Native tests pass. Native transcripts are bit-equal (I-10). The README says the browser mode is being rebuilt | 120 |
 | **WW-01** | **Can this repo use the crates?** In a scratch crate, depend on the `aprender-present-*` and `aprender-test-*` crates of G10 from crates.io, for wasm32 and native | both targets build, versions are pinned. If a crate is not published: STOP `not-published` | 60 |
 | **WW-02** | **Set the bars.** Build an empty shell with the engine and tiny. Record `.wasm` size, payload, peak memory, load time, and times real time for tiny and base in the reference browser | the thresholds are in a contract file (I-9). Live captions read OPEN or CLOSED against §1.2 | 90 |
 
@@ -140,14 +140,14 @@ K̂ is in minutes `[A]`.
 | Row | Work | Done when | K̂ |
 |---|---|---|---|
 | **WW-10** | **A new crate.** `whisper-apr-web`, with a core that cannot name a browser type (§1.4) and a shell of exports | the compile rule rejects a planted `web-sys` import in the core | 180 |
-| **WW-11** | **Same text.** `probador` runs the wasm32 build headless on every public clip, tiny and base | I-2 holds. This is #92 R1 and R2 | 120 |
+| **WW-11** | **Same text.** `probador` runs the wasm32 build headless on every public WAV and PCM clip, tiny and base | I-2 holds. This is #92 R1 and R2 | 120 |
 
 **W2 — The core, at 100% on a native build.**
 
 | Row | Work | Done when | K̂ |
 |---|---|---|---|
 | **WW-20** | **State and view.** Idle, loading, ready, working, done, failed. One update function. The view is `aprender-present` widgets | I-3 holds. No message sequence panics (property test). Every state is reached by a test | 180 |
-| **WW-21** | **Audio in, by our own decoder.** Decode files in Rust, not with the browser's decoder, so the samples equal the native ones | samples are equal to the native decode on every public clip | 120 |
+| **WW-21** | **Audio in, by our own decoder.** Decode WAV and PCM files in Rust (not with the browser's decoder) so the samples equal the native ones; compressed formats (MP3/M4A/FLAC) are deferred unless a job requires them (`aprender-core::audio::codec` is currently a stub, `aprender#133`; whisper.apr itself decodes these formats through `symphonia`, feature-gated, `src/audio/decode.rs`) | samples are equal to the native decode on every public WAV and PCM clip | 120 |
 | **WW-22** | **The microphone feed.** The browser needs a small script on its audio thread. It is generated by `aprender-test-js-gen`, never written by hand | the generated file is listed with its hash (I-6). A planted hand edit fails the build | 180 |
 
 **W3 — The four jobs.**
@@ -157,7 +157,7 @@ K̂ is in minutes `[A]`.
 | **WW-30** | **Drop a file.** Text, SRT and VTT out | the three outputs equal the native CLI's for the same file and model | 120 |
 | **WW-31** | **Booth check.** A take and its script in; word errors and the missed words out, by the scoreboard's rules. The author's profile is read from his machine | the numbers equal `whisper-apr score` for the same take. I-8 holds | 120 |
 | **WW-32** | **Live captions.** Needs #223 repaired in `src/audio/streaming.rs`. Feed the microphone in steps | the live text of a recorded clip equals its offline text, and the lag stays under the bar set in WW-02 | 240 |
-| **WW-33** | **The public page.** Ships through the site's own repo and agent, as a verified bundle. The site's page budget decides how the model is fetched | the page transcribes a public clip with tiny, and the site's own gates pass | 120 |
+| **WW-33** | **The public page.** Ships through the site's own repo and maintainers, as a verified bundle. The site's page budget decides how the model is fetched | the page transcribes a public clip with tiny, and the site's own gates pass | 120 |
 
 **W4 — Gates that stay.**
 
@@ -170,11 +170,11 @@ K̂ is in minutes `[A]`.
 ## §4 How to measure
 
 - **Reference browser.** Headless Chrome on the host that runs `probador` in CI (D-1). Its name and version go in every receipt.
-- **Public clips.** The clips in `demos/test-audio/` move to a tree that survives WW-00, and the 40 LibriSpeech recordings of #224 are added.
+- **Public clips.** The clips in `demos/test-audio/` move into existing `test_data/` during WW-00, and the 40 LibriSpeech recordings of #224 are added.
 - **Coverage.** Native build of `whisper-apr-web` only. The shell is excluded by the target, not by a comment: it does not exist on a native build.
 - **Export list.** Read from the generated bindings, not typed by hand.
 - **Each row.** `pmat query` the seam. Write the falsifier and see it RED. Make the smallest change. Feature branch, PR.
-- **Tickets.** The cop mints them under #92. #215 and #223 keep their own tickets. Workers file findings, never issues.
+- **Tickets.** The maintainer opens them under #92. #215 and #223 keep their own tickets. Workers file findings, never issues.
 
 ---
 
@@ -183,18 +183,18 @@ K̂ is in minutes `[A]`.
 | Phase | Done when |
 |---|---|
 | W0 | the old mode is gone, the crates are usable, the bars are in the tree |
-| W1 | browser text equals native text on every public clip |
+| W1 | browser text equals native text on every public WAV and PCM clip |
 | W2 | 100.00% of lines; N of N exports |
 | W3 | 4 jobs work, or a receipt closes one |
 | W4 | 7 gates run on every PR |
 
 ---
 
-## §6 Budget and routing
+## §6 Budget and where the work runs
 
 - K̂ **1,770** = W0 270 + W1 300 + W2 480 + W3 600 + W4 120. K **1,947** (1.1 × K̂). Andon at **1,558** (0.8 × K). All `[A]`.
 - Per row: K = ⌈1.1 · K̂⌉, andon at 0.8 · K. At andon: WIP commit, draft PR, `PARTIAL(andon)`, list what is left.
-- Rows run on the standing agy loop, as aprender's BEAT-2X-001 §6 states it `[O]`.
+- Where the work runs `[O]`: pure Rust `whisper-apr-web` core/engine code runs in the automated build and test (as aprender's BEAT-2X-001 §6 states it); `WW-00` clip moves, browser audio test runs, and reviews of audio-touching changes run on the maintainers' own machines, returning numbers only.
 
 ---
 
@@ -202,13 +202,13 @@ K̂ is in minutes `[A]`.
 
 | Stop | When |
 |---|---|
-| `not-published` | a crate of G10 cannot be used from this repo. Publishing it is the operator's call (I-1) |
+| `not-published` | a crate of G10 cannot be used from this repo. Publishing it is the owner's call (I-1) |
 | `text-differs` | I-2 fails. No job ships on a browser that writes other words |
 | `needs-js` | a job cannot be done without hand-written JavaScript. Stop; do not write it |
 | `live-too-slow` | tiny cannot keep up with speech in the reference browser. Live captions close for this release; the other three jobs go on |
 | `native-changed` | I-10 fails. Revert the row |
 | `too-big` | the payload cannot meet the bar set in WW-02 or the site's page budget. The public page waits; the other jobs go on |
-| `needs-operator` | any decision of Appendix A where the default is not wanted |
+| `needs-owner` | any decision of Appendix A where the default is not wanted |
 | always | a waiver, a coverage exclusion, Node, a publish of a crate or model, a force-push, a re-tag, a hand install on a host |
 
 Every stop names the other work that continues.
@@ -256,14 +256,14 @@ next:    <row id>
 
 ---
 
-## Appendix A — operator decisions (the default is what this spec assumes)
+## Appendix A — owner decisions (the default is what this spec assumes)
 
 | # | Question | Default | What the default costs |
 |---|---|---|---|
-| D-1 | Which machine and browser set the speed bar? | Headless Chrome on the CI host that runs `probador` | A laptop may be slower; the bar is not a promise for phones |
-| D-2 | What replaces the macOS app that WW-00 breaks? | Nothing, until the new mode ships. The release page says so | No desktop download for a while |
-| D-3 | How does the public page fetch a 37 MB model inside the site's page budget? | The site's own repo and agent decide | The public page may land last |
-| D-4 | When do threads and WebGPU come back? | A later spec, after WW-40 | Base stays slow in the browser |
+| D-1 | Which machine and browser set the speed bar? | **Decided 2026-12-24:** Headless Chrome on the CI host that runs `probador` `[O]` | A laptop may be slower; the bar is not a promise for phones |
+| D-2 | What replaces the macOS app that WW-00 breaks? | **Decided 2026-12-24:** Nothing, until the new mode ships `[O]`. The release page says so | No desktop download for a while |
+| D-3 | How does the public page fetch a 37 MB model inside the site's page budget? | **Decided 2026-12-24:** The site's own repo and maintainers decide `[O]` | The public page may land last |
+| D-4 | When do threads and WebGPU come back? | **Decided 2026-12-24:** A later spec, after WW-40 `[O]` | Base stays slow in the browser |
 
 ## Appendix B — sources
 
