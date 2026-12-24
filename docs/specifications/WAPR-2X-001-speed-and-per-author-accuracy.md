@@ -19,7 +19,7 @@
 - **Speed.** Write the words on the card. Load the model once. Then decode many 30 s windows per read of the decoder.
 - **Accuracy.** A ladder, cheapest rung first: the loop, a term list per author, a fix map per author, and last a LoRA adapter per author.
 
-**First step.** Two measurements and no engine code: whisper.cpp at its best on gx10, and today's word errors for each author on a sealed set.
+**First step.** Two measurements and no engine code: whisper.cpp at its best on the ARM64 machine with a graphics card, and today's word errors for each author on a sealed set.
 
 **Where we stand.** No clean number exists on either side. Speed was measured on busy hosts. Accuracy was measured on public clips only. There is no Whisper trainer anywhere in the stack.
 
@@ -49,7 +49,7 @@
 1. **2× speed means half the time of whisper.cpp's best mode.** Same host, same audio, same weights, and word errors no worse.
 2. **2× accuracy means half the word errors of whisper-apr at the W0 commit,** on the author's sealed set, as an upper bound (I-8).
 3. **Words.** *Times real time* is audio seconds over wall seconds; higher is faster. The repo's RTF is its inverse. A *window* is 30 s of audio. A *profile* is one author's term list, prompt, fix map and, later, adapter.
-4. **Hosts.** `gx10` (GB10) first. `yoga` (sm_89) second, as #91 has it. The browser mode is rebuilt from zero under its own spec, `WAPR-WASM-001`.
+4. **Hosts.** The ARM64 machine with a graphics card (GB10) first, called "the ARM64 machine" below. A second machine with an older card (sm_89) second, as #91 has it. The browser mode is rebuilt from zero under its own spec, `WAPR-WASM-001`.
 5. **Model.** large-v3-turbo. Other sizes are out of scope.
 6. **Authors.** Two profiles, `author-1` and `author-2`. The private store says who they are (I-14). Solo recordings only, until speaker labels carry voice information (#123).
 7. **Nothing was benchmarked for this spec.** Numbers come from the tickets named. Everything else is computed and marked.
@@ -87,7 +87,7 @@ For speed: **if whisper.cpp already runs at more than half the ceiling, 2× cann
 | **T1** · GB10 · 60 s take, load included | S1's ceiling; the load itself is 6.7 ms at memory speed | half of that | whisper.cpp `[U]` W2X-00 | UNMEASURED |
 | **A** · word errors · `author-1`, `author-2` | floor: the truth's own error `[U]` W2X-03 | twice the floor | today `[U]` W2X-04 | UNMEASURED |
 | **K** · term errors · `author-1`, `author-2` | the same rule | twice the floor | today `[U]` W2X-04 | UNMEASURED |
-| S1, S2, T1 on yoga | no matmul peak on file `[U]` | — | — | UNMEASURED |
+| S1, S2, T1 on the second machine | no matmul peak on file `[U]` | — | — | UNMEASURED |
 
 How the ceilings are made:
 
@@ -155,7 +155,7 @@ About 30 minutes is enough only if today's error is 7% or more and the true rati
 | G9 | The repo's rule: no private audio, text, names or ids here | #182 |
 | G10 | The whisper.cpp comparator is not pinned in this repo | #91 |
 | G11 | `THRESHOLDS.md` sets speed thresholds for tiny, base and small. It has none for large-v3-turbo | `THRESHOLDS.md` |
-| G12 | rmedia already scores a booth take against its script, and applies one correction map in one pass. Whether that map is per author is `[U]` | rmedia `CLAUDE.md`, SRT-first rule; its `recorder/wer.rs` |
+| G12 | A separate tool already scores a booth take against its script, and applies one correction map in one pass. Whether that map is per author is `[U]` | that tool's own rules and source, not in this repository |
 
 ---
 
@@ -190,7 +190,7 @@ K̂ is in minutes `[A]`.
 
 | Row | Work | Done when | K̂ |
 |---|---|---|---|
-| **W2X-00** | **whisper.cpp at its best, on gx10.** Pin a commit. Run the sweep of §4 on large-v3-turbo. Time the public long set, and a 60 s clip with load. Count its reads of the decoder per window, to learn whether it batches | one receipt with every config and the winner. S1, S2 and T1 read OPEN or CLOSED | 60 |
+| **W2X-00** | **whisper.cpp at its best, on the ARM64 machine.** Pin a commit. Run the sweep of §4 on large-v3-turbo. Time the public long set, and a 60 s clip with load. Count its reads of the decoder per window, to learn whether it batches | one receipt with every config and the winner. S1, S2 and T1 read OPEN or CLOSED | 60 |
 | **W2X-01** | **whisper-apr at HEAD, split.** Quiet host. `--gpu` and CPU. Load, mel, encoder, decoder, windows. Run the card's decoder path once and compare its text with the CPU's | the split covers 95%. The two `--gpu` numbers of §1.1 are explained | 90 |
 | **W2X-02** | **What each author has.** On the host that mounts the recordings: minutes by kind (scripted solo, unscripted solo, joint). Build train, dev and test manifests by whole session, with hashes | one manifest per author in the private store. The report holds counts only. The `author-2` half waits on D-1 | 120 |
 | **W2X-03** | **How clean is the truth?** No person listens `[O]`. Run two engines on the scripted dev split: whisper-apr, and whisper.cpp with large-v3 and beam 5. Count the words where the two agree with each other and not with the script | a floor per author: an estimate of how far speech drifts from its script `[A]` | 60 |
@@ -213,7 +213,7 @@ K̂ is in minutes `[A]`.
 |---|---|---|---|
 | **W2X-30** | **One switch.** `--profile <dir>` reads `terms.txt`, `prompt.txt`, `fixes.tsv` and a manifest: author id, base model hash, train manifest hash | a profile whose base hash differs is refused. With no profile the output is bit-equal to today's | 120 |
 | **W2X-31** | **Terms (L1).** Needs the five repairs of #213. The list is mined from the train scripts: identifiers, and words the base wrote wrong 3 times or more | K's ratio on dev, with its range. I-12 holds | 180 |
-| **W2X-32** | **Fixes (L2).** One map, one pass, mined from train errors, gated on dev. One implementation, shared with rmedia's map; do not start a second | every rule passes the gate of §1.5. I-12 holds | 180 |
+| **W2X-32** | **Fixes (L2).** One map, one pass, mined from train errors, gated on dev. One implementation, shared with the map of the separate tool (G12); do not start a second | every rule passes the gate of §1.5. I-12 holds | 180 |
 | **W2X-33** | **Accuracy receipts.** A and K on each author's sealed set. The swap test and the public set (§9) | UCB95 ≤ 0.5 for each cell and author, or a receipt that closes it | 90 |
 
 **W4 — Held: a LoRA adapter per author (L3).** No budget until W2X-33 exists and the gate of §1.5 opens for an author. Then, in order:
@@ -252,7 +252,7 @@ K̂ is in minutes `[A]`.
 
 | Phase | Done when |
 |---|---|
-| W0 | 0 cells read UNMEASURED on gx10 |
+| W0 | 0 cells read UNMEASURED on the ARM64 machine |
 | W1 | S1, S2 and T1 each have LCB95 ≥ 2.0, or a receipt that closes them |
 | W2 | the five loop tickets are merged |
 | W3 | A and K have UCB95 ≤ 0.5 for each author, or a receipt that closes them |
@@ -323,7 +323,7 @@ next:    <row id>
 
 **What would prove this spec wrong**
 
-- S1 or S2: whisper.cpp's best mode on gx10 runs past 75 times real time one window at a time, or past 399 batched.
+- S1 or S2: whisper.cpp's best mode on the ARM64 machine runs past 75 times real time one window at a time, or past 399 batched.
 - "The CPU decoder is the cost": W2X-01 shows the decoder under half of the wall.
 - A: today's error is under twice the floor. Or, after L2, the bound is still above 0.5 and class 3 is under half of what is left. Then neither terms nor an adapter is the answer.
 - "Per author" itself: on the swap test the other author's profile scores as well as his own. Then one shared profile is enough, and the isolation buys privacy, not accuracy.
@@ -338,7 +338,7 @@ next:    <row id>
 | D-1 | Has the second author agreed that his recordings build his profile? | **Ruled 2026-12-24: yes** `[O]` | Both authors' rows may run |
 | D-2 | Where do manifests, profiles and author receipts live? | A private repo; audio stays where it is, named by hash | Nothing. This repo cannot hold them (G9) |
 | D-3 | Who checks the minutes by ear? | **Ruled 2026-12-24: no one** `[O]`. Scripts are the truth | The 2× claim covers scripted speech only. The floor is an estimate (W2X-03). Unscripted speech gets an `agent` score, not a claim |
-| D-4 | May a known author's profile be on by default in rmedia? | No. Opt-in until W2X-33 has receipts | One flag per run |
+| D-4 | May a known author's profile be on by default in the separate tool that scores a take (G12)? | No. Opt-in until W2X-33 has receipts | One flag per run |
 
 ## Appendix B — sources `[X]`
 
