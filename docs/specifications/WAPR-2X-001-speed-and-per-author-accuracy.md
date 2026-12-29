@@ -1,6 +1,6 @@
 # WAPR-2X-001 — whisper.apr at 2×: speed against whisper.cpp, and half the word errors for each author
 
-- Status: PROPOSED v0.3, for review · 2026-12-24 · owner: Noah Gift
+- Status: PROPOSED v0.4, for review · 2026-12-28 · owner: Noah Gift
 - Parents: #91 (speed, measured against whisper.cpp), #90 (parity), #182 (scoreboard). This spec adds no epic.
 - Drop at `docs/specifications/WAPR-2X-001-speed-and-per-author-accuracy.md`. Run: `Implement docs/specifications/WAPR-2X-001-speed-and-per-author-accuracy.md`
 - Read at: whisper.apr `c40e7e9` (0.3.3) and aprender `844f1db0`, both on 2026-12-24. Sibling: aprender's `BEAT-2X-001`. This spec borrows its rules.
@@ -16,7 +16,7 @@
 
 **How we win.**
 
-- **Speed.** Write the words on the card. Load the model once. Then decode many 30 s windows per read of the decoder.
+- **Speed.** Write the words on the card. Load the model once. When a draft text is supplied, verify many draft tokens per decoder pass against greedy decoding without changing a single word. Then decode many 30 s windows per read of the decoder.
 - **Accuracy.** A ladder, cheapest rung first: the loop, a term list per author, a fix map per author, and last a LoRA adapter per author.
 
 **First step.** Two measurements and no engine code: whisper.cpp at its best on the ARM64 machine with a graphics card, and today's word errors for each author on a sealed set.
@@ -179,6 +179,7 @@ About 30 minutes is enough only if today's error is 7% or more and the true rati
 | **I-14** | **Private stays private.** No private audio, text, names or ids in this repo (G9). A receipt from an author set carries numbers and hashes only |
 | **I-15** | **The truth has a kind.** Every score names its truth: `script` or `agent`. A 2× claim stands on `script` truth only. An `agent` score is agreement with a second local engine: reported, never claimed. A score with no kind is refused |
 | **I-16** | **No Python. No new release gate** beyond those #91 already plans |
+| **I-17** | **Lossless draft verification.** When a draft text is supplied (W2X-14), a draft token is kept only where the decoder's own greedy argmax equals that token; at the first mismatch the decoder emits its own greedy token, decodes normally, and realigns to the draft. Output must equal plain greedy decoding word for word (preserving slips of the tongue). One differing word fails the row |
 
 ---
 
@@ -202,6 +203,7 @@ K̂ is in minutes `[A]`.
 |---|---|---|---|
 | **W2X-10** | **Write the words on the card.** This is #206. Decide between repairing `WHISPER_GPU_DECODER_OFFLOAD` or using `aprender-serve` decoder kernels after `W2X-01` profiles parity and wall split | #206's own bar: a 276 s recording in under 60 s on the card, load included, with the CPU decoder's text | 240 |
 | **W2X-11** | **Load once.** Find the 24 s (W2X-01), then cut it: target `mmap` + pre-packed `.apr` weights first before adding any warm daemon | a 60 s take, load included, takes no longer than whisper.cpp's winner | 120 |
+| **W2X-14** | **Script as draft.** Accept any draft text (such as a prepared script read aloud) and verify chunks of draft tokens in one decoder pass instead of one token per pass. Rule (I-17): keep a word only where the model itself would have written it under greedy decoding; at the first difference decode normally, then find the place in the draft again so slips of the tongue stay in the transcript. Works with any draft text; with no draft, output is bit-equal to plain greedy decoding | output equals plain greedy decoding word for word on the public 40-recording set under four drafts: the known text, and the known text with 5%, 10%, and 20% of words changed (zero word differences across all four runs; one difference fails the row), plus measured decoder speedup on the ARM64 machine | 180 |
 | **W2X-12** | **Batch the windows.** Cut at silences, decode many windows per step. I-6 decides whether a cut is allowed | the long set runs at twice the W2X-00 winner or better, with the same text as one window at a time | 240 |
 | **W2X-13** | **Speed receipt** | LCB95 ≥ 2.0 against whisper.cpp's best mode on the long set, and word errors no worse | 60 |
 
@@ -262,7 +264,7 @@ K̂ is in minutes `[A]`.
 
 ## §6 Budget and where the work runs
 
-- K̂ **1,680** = W0 450 + W1 660 + W3 570. K **1,848** (1.1 × K̂). Andon at **1,478** (0.8 × K). All `[A]`. W2 is budgeted in its own tickets. W4 has none.
+- K̂ **1,860** = W0 450 + W1 840 + W3 570. K **2,046** (1.1 × K̂). Andon at **1,637** (0.8 × K). All `[A]`. W2 is budgeted in its own tickets. W4 has none.
 - Per row: K = ⌈1.1 · K̂⌉, andon at 0.8 · K. At andon: WIP commit, draft PR, `PARTIAL(andon)`, list what is left.
 - Where the work runs `[O]`: pure Rust engine, profile, and CLI code run in the automated build and test (as BEAT-2X-001 §6 states it); audio measurements (`W0`/`W3`) run on the maintainers' own machines, and reviews of audio-touching changes run separately, returning numbers and hashes only.
 - Sequencing `[O]`: read-only `W2X-00` and `W2X-01` measurements may start as soon as the ARM64 machine is free; all W1 and W3 code PRs wait until after `whisper.apr 0.4.0` is tagged (milestone due 28 December).
@@ -275,7 +277,7 @@ K̂ is in minutes `[A]`.
 | Stop | When |
 |---|---|
 | `rival-fast` | whisper.cpp's winner is past a kill line. That cell closes. Parity is the headline there |
-| `text-differs` | I-6 fails. The fast path stays off by default |
+| `text-differs` | I-6 or I-17 fails. The fast path stays off by default |
 | `clean-already` | an author's base error is under twice the floor. A closes for that author; say so |
 | `no-consent` | an author withdraws his yes (D-1). His rows stop and his profile is deleted |
 | `leak` | a test recording is found in a train or dev manifest. Void the receipts and rebuild the split |
@@ -321,6 +323,7 @@ next:    <row id>
 | I-13 | a profile that leaves a trace when turned off | bit-equal output with no profile |
 | I-14 | a receipt that carries one line of transcript | numbers and hashes only |
 | I-15 | a score with no truth kind | the same score, kind stated |
+| I-17 | a draft verifier that keeps one draft word where greedy argmax disagrees (one word differs from plain greedy decoding on a 0%, 5%, 10%, or 20% perturbed public draft) | exact word-for-word equality with plain greedy decoding across 0%, 5%, 10%, and 20% perturbed public drafts |
 
 **What would prove this spec wrong**
 
