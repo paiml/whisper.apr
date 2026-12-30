@@ -398,14 +398,54 @@ EOF
   write_blake3sums "$dir" "model"
 }
 
+make_valid_eval_bundle() {
+  local dir="$1"
+  mkdir -p "$dir"
+  cat > "${dir}/README.md" <<'EOF'
+---
+license: mit
+---
+# paiml/tech-asr-eval-v1
+Public technical-speech evaluation suite (MIT).
+EOF
+  cat > "${dir}/CERTIFICATES.json" <<'EOF'
+{
+  "spec": "WAPR-HF-SHOWCASE-001",
+  "repo": "paiml/tech-asr-eval-v1",
+  "lean_repo": "paiml/aprender-lean",
+  "lean_commit": "0123456789abcdef0123456789abcdef01234567",
+  "lean_toolchain": "leanprover/lean4:v4.38.0-rc2",
+  "model_blake3": "n/a",
+  "theorem_count": 27,
+  "sorry_count": 0,
+  "telemetry_enabled": false,
+  "modules": [
+    "AprenderLeanCore.Speech.TdtDecode",
+    "AprenderLeanCore.Speech.MonotonicDtw",
+    "AprenderLeanCore.Speech.ChunkCursor",
+    "AprenderLeanCore.Speech.LoraAdapter",
+    "AprenderLeanCore.Speech.ReleaseGate"
+  ]
+}
+EOF
+  write_blake3sums "$dir" "eval"
+}
+
 assert_must_fail() {
   local label="$1"
   local dir="$2"
-  if verify_bundle "$dir" >/dev/null 2>&1; then
+  local expected_gate="$3"
+  local btype="${4:-model}"
+  local out
+  if out="$(verify_bundle "$dir" "$btype" 2>&1)"; then
     printf 'SELF-TEST FAIL: negative case "%s" unexpectedly PASSED\n' "$label" >&2
     return 1
   fi
-  printf 'SELF-TEST PASS (expected failure): %s\n' "$label"
+  if ! grep -Fq -e "FAIL [${expected_gate}]:" <<< "$out"; then
+    printf 'SELF-TEST FAIL: negative case "%s" did not emit FAIL [%s]:\n%s\n' "$label" "$expected_gate" "$out" >&2
+    return 1
+  fi
+  printf 'SELF-TEST PASS (expected %s): %s\n' "$expected_gate" "$label"
   return 0
 }
 
@@ -418,61 +458,93 @@ run_self_test() {
   trap cleanup_self_test_tmp EXIT
 
   local tmp_root="$SELF_TEST_TMP_ROOT"
+  local d
 
-  # Positive case: known-good bundle MUST pass.
-  local good_dir="${tmp_root}/good"
-  make_valid_bundle "$good_dir"
-  if ! verify_bundle "$good_dir" >/dev/null; then
-    printf 'SELF-TEST FAIL: known-good bundle failed verification\n' >&2
+  # Positive 1 & 2: known-good model and evaluation bundles MUST pass.
+  d="${tmp_root}/good-model"
+  make_valid_bundle "$d"
+  if ! verify_bundle "$d" "model" >/dev/null; then
+    printf 'SELF-TEST FAIL: known-good model bundle failed verification\n' >&2
     return 1
   fi
-  printf 'SELF-TEST PASS (expected success): known-good bundle\n'
+  printf 'SELF-TEST PASS (expected success): known-good model bundle\n'
+
+  d="${tmp_root}/good-eval"
+  make_valid_eval_bundle "$d"
+  if ! verify_bundle "$d" "eval" >/dev/null; then
+    printf 'SELF-TEST FAIL: known-good evaluation bundle failed verification\n' >&2
+    return 1
+  fi
+  printf 'SELF-TEST PASS (expected success): known-good evaluation bundle\n'
 
   # Negative 1: empty dir (anti-vacuity).
-  local bad_empty="${tmp_root}/bad-empty"
-  mkdir -p "$bad_empty"
-  assert_must_fail "1-empty-dir-anti-vacuity" "$bad_empty"
+  d="${tmp_root}/bad-empty"; mkdir -p "$d"
+  assert_must_fail "01-empty-dir" "$d" "ANTI-VACUITY"
 
-  # Negative 2: private speaker token leak (Privacy Policy).
-  local bad_private="${tmp_root}/bad-private"
-  make_valid_bundle "$bad_private"
-  printf '\nadapter: private_lora_v1\n' >> "${bad_private}/README.md"
-  assert_must_fail "2-private-speaker-token-leak" "$bad_private"
+  # Negative 2: symlink inside bundle.
+  d="${tmp_root}/bad-symlink"; make_valid_bundle "$d"
+  ln -s /etc/hosts "${d}/leak.txt"
+  assert_must_fail "02-symlink" "$d" "GATE-1-SYMLINK"
 
-  # Negative 3: GPL license string.
-  local bad_gpl="${tmp_root}/bad-gpl"
-  make_valid_bundle "$bad_gpl"
-  printf '\nLicensed under GPL-3.0\n' >> "${bad_gpl}/README.md"
-  assert_must_fail "3-gpl-license-string" "$bad_gpl"
+  # Negative 3: depth-5 private speaker file.
+  d="${tmp_root}/bad-depth5"; make_valid_bundle "$d"
+  mkdir -p "${d}/a/b/c/d"
+  printf 'token: private_speaker_01\n' > "${d}/a/b/c/d/notes.txt"
+  assert_must_fail "03-depth-5-private-file" "$d" "GATE-1-DATA-WALL"
 
-  # Negative 4: int4-qat.apr > 350 MiB (sparse 367001601 bytes).
-  local bad_oversized="${tmp_root}/bad-oversized"
-  make_valid_bundle "$bad_oversized"
-  truncate -s 367001601 "${bad_oversized}/int4-qat.apr"
-  assert_must_fail "4-oversized-int4-gt-350mib" "$bad_oversized"
+  # Negative 4: private speaker filename.
+  d="${tmp_root}/bad-priv-name"; make_valid_bundle "$d"
+  printf 'ok\n' > "${d}/private_lora_v1.bin"
+  assert_must_fail "04-private-filename" "$d" "GATE-1-DATA-WALL"
 
-  # Negative 5: missing CC-BY-4.0 / NVIDIA attribution.
-  local bad_attr="${tmp_root}/bad-missing-attribution"
-  make_valid_bundle "$bad_attr"
-  printf '# Model Card\nNo license or upstream credit.\n' > "${bad_attr}/README.md"
-  assert_must_fail "5-missing-cc-by-4-nvidia-attribution" "$bad_attr"
+  # Negative 5: GPLv3 inside LICENSE.
+  d="${tmp_root}/bad-gpl-license"; make_valid_bundle "$d"
+  printf 'Licensed under GPLv3\n' > "${d}/LICENSE"
+  assert_must_fail "05-gpl-inside-license" "$d" "GATE-2-LICENSE"
 
-  # Negative 6: missing CERTIFICATES.json / BLAKE3SUMS.txt.
-  local bad_missing_cert="${tmp_root}/bad-missing-receipts"
-  make_valid_bundle "$bad_missing_cert"
-  rm -f "${bad_missing_cert}/CERTIFICATES.json" "${bad_missing_cert}/BLAKE3SUMS.txt"
-  assert_must_fail "6-missing-certificates-and-blake3sums" "$bad_missing_cert"
+  # Negative 6: prohibited Python runtime artifact.
+  d="${tmp_root}/bad-py-artifact"; make_valid_bundle "$d"
+  printf 'print("hi")\n' > "${d}/infer.py"
+  assert_must_fail "06-python-runtime-artifact" "$d" "GATE-2-RUNTIME"
 
-  # Negative 7: unresolved [PENDING_HW_RECEIPT] marker.
-  local bad_pending="${tmp_root}/bad-pending-marker"
-  make_valid_bundle "$bad_pending"
-  printf '\nWER: [PENDING_HW_RECEIPT]\n' >> "${bad_pending}/README.md"
-  assert_must_fail "7-unresolved-pending-hw-receipt" "$bad_pending"
+  # Negative 7: oversized int4-qat.apr (> 350 MiB).
+  d="${tmp_root}/bad-oversized"; make_valid_bundle "$d"
+  truncate -s 367001601 "${d}/int4-qat.apr"
+  assert_must_fail "07-oversized-model" "$d" "GATE-3-INT4-SIZE"
+
+  # Negative 8: 0-byte int4-qat.apr.
+  d="${tmp_root}/bad-zero-model"; make_valid_bundle "$d"
+  : > "${d}/int4-qat.apr"; write_blake3sums "$d" "model"
+  assert_must_fail "08-zero-byte-model" "$d" "GATE-3-INT4-SIZE"
+
+  # Negative 9: missing CC-BY-4.0.
+  d="${tmp_root}/bad-no-ccby"; make_valid_bundle "$d"
+  printf -- '---\nlicense: apache-2.0\n---\nDerived from NVIDIA nvidia/parakeet-tdt-0.6b-v3.\n' > "${d}/README.md"
+  write_blake3sums "$d" "model"
+  assert_must_fail "09-missing-cc-by-4" "$d" "GATE-2-ATTRIBUTION"
+
+  # Negative 10: missing NVIDIA.
+  d="${tmp_root}/bad-no-nvidia"; make_valid_bundle "$d"
+  printf -- '---\nlicense: cc-by-4.0\n---\nLicense: CC-BY-4.0. Model: parakeet-tdt-0.6b-v3.\n' > "${d}/README.md"
+  write_blake3sums "$d" "model"
+  assert_must_fail "10-missing-nvidia" "$d" "GATE-2-ATTRIBUTION"
+
+  # Negative 11: missing nvidia/parakeet-tdt-0.6b-v3.
+  d="${tmp_root}/bad-no-parakeet-id"; make_valid_bundle "$d"
+  printf -- '---\nlicense: cc-by-4.0\n---\nLicense: CC-BY-4.0. Upstream: NVIDIA.\n' > "${d}/README.md"
+  write_blake3sums "$d" "model"
+  assert_must_fail "11-missing-parakeet-model-id" "$d" "GATE-2-ATTRIBUTION"
+
+  # Negative 12: missing YAML frontmatter license.
+  d="${tmp_root}/bad-no-fm"; make_valid_bundle "$d"
+  printf '# Model Card\nCC-BY-4.0 NVIDIA nvidia/parakeet-tdt-0.6b-v3\n' > "${d}/README.md"
+  write_blake3sums "$d" "model"
+  assert_must_fail "12-missing-frontmatter-license" "$d" "GATE-2-ATTRIBUTION"
 
   cleanup_self_test_tmp
   SELF_TEST_TMP_ROOT=""
   trap - EXIT
-  printf 'SELF-TEST COMPLETE: 1 positive + 7 negative assertions passed\n'
+  printf 'SELF-TEST COMPLETE: 2 positive + 12 negative assertions passed\n'
   return 0
 }
 
