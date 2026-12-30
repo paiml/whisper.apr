@@ -228,3 +228,141 @@ impl TdtSpec<'_> {
 
 /// Compute exact log-space TDT negative log-likelihood and analytical gradients
 /// over factorized token `[T, U+1, V]` and duration `[T, U+1, |D|]` log-probs.
+pub fn tdt_forward_backward(
+    token_log_probs: &[f32],
+    dur_log_probs: &[f32],
+    t_len: usize,
+    targets: &[usize],
+    vocab_size: usize,
+    durations: &[usize],
+    blank_id: usize,
+) -> Result<TdtLossOutput, &'static str> {
+    let spec = TdtSpec {
+        tok_lp: token_log_probs,
+        dur_lp: dur_log_probs,
+        t_len,
+        targets,
+        vocab_size,
+        durations,
+        blank_id,
+        u_states: targets.len() + 1,
+    };
+    spec.validate()?;
+    let (alpha, total_lp) = tdt_alpha(&spec);
+    if !total_lp.is_finite() {
+        return Err("non-finite TDT lattice log-probability");
+    }
+    let beta = tdt_beta(&spec);
+    let (token_grad, dur_grad) = tdt_grads(&spec, &alpha, &beta, total_lp);
+    Ok(TdtLossOutput {
+        loss: (-total_lp).max(0.0),
+        token_grad,
+        dur_grad,
+    })
+}
+
+fn tdt_alpha(spec: &TdtSpec<'_>) -> (Vec<f32>, f32) {
+    let u_len = spec.targets.len();
+    let mut alpha = vec![f32::NEG_INFINITY; spec.t_len * spec.u_states];
+    alpha[0] = 0.0;
+    let mut total_lp = f32::NEG_INFINITY;
+    for t_idx in 0..spec.t_len {
+        for u_idx in 0..spec.u_states {
+            let state = t_idx * spec.u_states + u_idx;
+            let a_val = alpha[state];
+            for (d_idx, &dur) in spec.durations.iter().enumerate() {
+                let b_lp = a_val + spec.tok(state, spec.blank_id) + spec.dur(state, d_idx);
+                let next_t = t_idx + dur.max(1);
+                if next_t < spec.t_len {
+                    let dst = next_t * spec.u_states + u_idx;
+                    alpha[dst] = log_sum_exp(alpha[dst], b_lp);
+                } else if u_idx == u_len {
+                    total_lp = log_sum_exp(total_lp, b_lp);
+                }
+                if u_idx < u_len && t_idx + dur < spec.t_len {
+                    let dst = (t_idx + dur) * spec.u_states + (u_idx + 1);
+                    let e_lp =
+                        a_val + spec.tok(state, spec.targets[u_idx]) + spec.dur(state, d_idx);
+                    alpha[dst] = log_sum_exp(alpha[dst], e_lp);
+                }
+            }
+        }
+    }
+    (alpha, total_lp)
+}
+
+fn tdt_beta(spec: &TdtSpec<'_>) -> Vec<f32> {
+    let u_len = spec.targets.len();
+    let mut beta = vec![f32::NEG_INFINITY; spec.t_len * spec.u_states];
+    for t_idx in (0..spec.t_len).rev() {
+        for u_idx in (0..spec.u_states).rev() {
+            let state = t_idx * spec.u_states + u_idx;
+            let mut acc = f32::NEG_INFINITY;
+            for (d_idx, &dur) in spec.durations.iter().enumerate() {
+                let b_step = spec.tok(state, spec.blank_id) + spec.dur(state, d_idx);
+                let next_t = t_idx + dur.max(1);
+                if next_t < spec.t_len {
+                    acc = log_sum_exp(acc, b_step + beta[next_t * spec.u_states + u_idx]);
+                } else if u_idx == u_len {
+                    acc = log_sum_exp(acc, b_step);
+                }
+                if u_idx < u_len && t_idx + dur < spec.t_len {
+                    let dst = (t_idx + dur) * spec.u_states + (u_idx + 1);
+                    let e_step = spec.tok(state, spec.targets[u_idx]) + spec.dur(state, d_idx);
+                    acc = log_sum_exp(acc, e_step + beta[dst]);
+                }
+            }
+            beta[state] = acc;
+        }
+    }
+    beta
+}
+
+fn tdt_grads(
+    spec: &TdtSpec<'_>,
+    alpha: &[f32],
+    beta: &[f32],
+    total_lp: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let u_len = spec.targets.len();
+    let mut tok_grad = vec![0.0_f32; spec.tok_lp.len()];
+    let mut dur_grad = vec![0.0_f32; spec.dur_lp.len()];
+    for t_idx in 0..spec.t_len {
+        for u_idx in 0..spec.u_states {
+            let state = t_idx * spec.u_states + u_idx;
+            let t_base = state * spec.vocab_size;
+            let d_base = state * spec.durations.len();
+            for (d_idx, &dur) in spec.durations.iter().enumerate() {
+                let next_t = t_idx + dur.max(1);
+                let b_tail = if next_t < spec.t_len {
+                    Some(beta[next_t * spec.u_states + u_idx])
+                } else if u_idx == u_len {
+                    Some(0.0)
+                } else {
+                    None
+                };
+                if let Some(tail) = b_tail {
+                    let post = (alpha[state]
+                        + spec.tok(state, spec.blank_id)
+                        + spec.dur(state, d_idx)
+                        + tail
+                        - total_lp)
+                        .exp();
+                    tok_grad[t_base + spec.blank_id] -= post;
+                    dur_grad[d_base + d_idx] -= post;
+                }
+                if u_idx < u_len && t_idx + dur < spec.t_len {
+                    let tok = spec.targets[u_idx];
+                    let dst = (t_idx + dur) * spec.u_states + (u_idx + 1);
+                    let post =
+                        (alpha[state] + spec.tok(state, tok) + spec.dur(state, d_idx) + beta[dst]
+                            - total_lp)
+                            .exp();
+                    tok_grad[t_base + tok] -= post;
+                    dur_grad[d_base + d_idx] -= post;
+                }
+            }
+        }
+    }
+    (tok_grad, dur_grad)
+}
