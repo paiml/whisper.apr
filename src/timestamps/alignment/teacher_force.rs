@@ -124,3 +124,82 @@ pub fn average_alignment_heads(
     }
     Ok(avg)
 }
+fn build_word(
+    inp: &TeacherForceInput<'_>,
+    i: usize,
+    ctx: (&[TokenScore], &[(usize, usize)], &TeacherForceConfig),
+    lbl: &impl Fn(u32) -> String,
+    al: &mut Vec<(usize, usize)>,
+) -> WhisperResult<AlignedWord> {
+    let ((sc, sp, cfg), w) = (ctx, &inp.words[i]);
+    if w.token_start >= w.token_end || w.token_end > sc.len() {
+        return Err(err("tf: invalid word token span"));
+    }
+    let sl = &sc[w.token_start..w.token_end];
+    let n = sl.len() as f32;
+    let score = sl.iter().map(|s| s.expected_log_prob).sum::<f32>() / n;
+    let other = sl.iter().map(|s| s.best_other_log_prob).sum::<f32>() / n;
+    let (fs, fe) = (sp[w.token_start].0, sp[w.token_end - 1].1);
+    let et = cfg.energy_threshold;
+    let speech = inp.frame_energy[fs..fe]
+        .iter()
+        .any(|&v| v.is_finite() && v >= et);
+    let st = classify_word_state(score, other, speech, &cfg.thresholds);
+    let (spf, tot) = (SAMPLES_PER_FRAME, inp.total_samples);
+    let ss = (fs as u64).saturating_mul(spf).min(tot);
+    let es = (fe as u64).saturating_mul(spf).min(tot);
+    let keep = st != WordState::Missing && ss < es;
+    if keep {
+        al.push((fs, fe));
+    }
+    Ok(AlignedWord {
+        index: i,
+        word: w.word.clone(),
+        start_sample: keep.then_some(ss),
+        end_sample: keep.then_some(es),
+        score,
+        best_other: lbl(sl[0].best_other_id),
+        best_other_score: other,
+        state: if keep { st } else { WordState::Missing },
+    })
+}
+/// Run single-window teacher-forced alignment and return a validated `AlignReport`.
+pub fn align_teacher_forced(
+    inp: &TeacherForceInput<'_>,
+    cfg: &TeacherForceConfig,
+    lbl: impl Fn(u32) -> String,
+) -> WhisperResult<AlignReport> {
+    let (nt, nf) = (inp.text_tokens.len(), inp.frame_energy.len());
+    let (vs, bs, tot) = (
+        inp.vocab_size,
+        inp.prompt_len.saturating_sub(1),
+        inp.total_samples,
+    );
+    let (mut al, mut words) = (Vec::new(), Vec::with_capacity(inp.words.len()));
+    if !inp.words.is_empty() {
+        let (mut sc, need) = (Vec::with_capacity(nt), (bs + nt).checked_mul(vs));
+        if vs < 2 || need.is_none() || inp.decoder_logits.len() < need.unwrap_or(usize::MAX) {
+            return Err(err("tf: decoder_logits too short"));
+        }
+        for (ix, &tok) in inp.text_tokens.iter().enumerate() {
+            let row = &inp.decoder_logits[(bs + ix) * vs..(bs + ix + 1) * vs];
+            sc.push(score_token_logits(row, tok)?);
+        }
+        let avg = average_alignment_heads(inp.cross_attn, nt, nf, &cfg.alignment_heads)?;
+        let sp = dtw_token_spans(&scores_to_int_costs(&avg, cfg.cost_scale)?, nt, nf)?;
+        for i in 0..inp.words.len() {
+            words.push(build_word(inp, i, (&sc, &sp, cfg), &lbl, &mut al)?);
+        }
+    }
+    let report = AlignReport {
+        model_sha256: String::from(inp.model_sha256),
+        sample_rate: WHISPER_SAMPLE_RATE,
+        total_samples: tot,
+        words,
+        extra: detect_extra_spans(inp.frame_energy, &al, cfg.energy_threshold, 320, tot),
+    };
+    report.validate().map(|()| report)
+}
+#[cfg(test)]
+#[path = "teacher_force_tests.rs"]
+mod tests;
