@@ -438,28 +438,50 @@ fn setup_thread_pool(threads: Option<u32>, use_gpu: bool, global: &Args) -> CliR
     Ok(())
 }
 
-/// Load the Whisper model, logging progress if verbose.
-///
-/// Returns the loaded model and the time spent loading in milliseconds.
-fn load_model_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<(WhisperApr, f64)> {
+/// Load a Whisper model from an explicit path or cached model size, returning `(model, load_ms)`.
+fn load_whisper_model(
+    model: crate::cli::args::ModelSize,
+    model_path: Option<&Path>,
+    global: &Args,
+) -> CliResult<(WhisperApr, f64)> {
     if global.verbose {
-        if let Some(path) = &args.model_path {
+        if let Some(path) = model_path {
             eprintln!("[INFO] Loading model from: {}", path.display());
         } else {
-            eprintln!("[INFO] Loading model: {}", args.model);
+            eprintln!("[INFO] Loading model: {model}");
         }
     }
     let model_start = Instant::now();
 
-    let whisper = crate::cli::model_loader::load_or_download_model(
-        args.model,
-        args.model_path.as_deref(),
-        global.verbose,
-    )
-    .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    let whisper =
+        crate::cli::model_loader::load_or_download_model(model, model_path, global.verbose)
+            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
 
     let model_load_ms = model_start.elapsed().as_secs_f64() * 1000.0;
     Ok((whisper, model_load_ms))
+}
+
+/// Load the Whisper model, logging progress if verbose.
+///
+/// Returns the loaded model and the time spent loading in milliseconds.
+fn load_model_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<(WhisperApr, f64)> {
+    load_whisper_model(args.model, args.model_path.as_deref(), global)
+}
+
+/// Execute Whisper decoding on GPU (when enabled and compiled) or CPU.
+fn execute_whisper_decode(
+    whisper: WhisperApr,
+    samples: &[f32],
+    options: TranscribeOptions,
+    use_gpu: bool,
+    global: &Args,
+) -> CliResult<crate::TranscriptionResult> {
+    #[cfg(feature = "realizar-gpu")]
+    if use_gpu {
+        return run_gpu_transcription(whisper, samples, options, global);
+    }
+    let _ = (use_gpu, global);
+    Ok(whisper.transcribe(samples, options)?)
 }
 
 /// Load and parse audio from the input file, logging progress if verbose.
@@ -745,13 +767,12 @@ fn run_post_transcription_summary(
 
 /// Run translate command
 pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandResult> {
-    // Configure thread pool for parallel inference (§11.3.6 P.6)
-    let thread_count = configure_thread_pool(args.threads)
-        .map_err(|e| CliError::InvalidArgument(format!("Failed to configure threads: {e}")))?;
+    let start = Instant::now();
+    let mut timings = Timings::default();
+    let use_gpu = resolve_gpu_backend(args.gpu, global)?;
 
-    if global.verbose {
-        eprintln!("[INFO] Using {thread_count} thread(s) for inference");
-    }
+    // Configure thread pool for parallel inference (§11.3.6 P.6)
+    setup_thread_pool(args.threads, use_gpu, global)?;
 
     // Validate input file exists
     if !args.input.exists() {
@@ -759,11 +780,19 @@ pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandRes
     }
 
     // Load audio
+    let audio_start = Instant::now();
     let audio_data = fs::read(&args.input)?;
     let samples = load_audio_samples(&args.input, &audio_data)?;
+    timings.audio_load_ms = audio_start.elapsed().as_secs_f64() * 1000.0;
+    let audio_duration_secs = samples.len() as f64 / 16000.0;
 
-    // Create model and transcribe with translation task
-    let whisper = WhisperApr::tiny();
+    // Load weighted model using the same resolution path as transcribe
+    let (whisper, model_load_ms) =
+        load_whisper_model(args.model, args.model_path.as_deref(), global)?;
+    timings.model_load_ms = model_load_ms;
+
+    // Run translation on the loaded model
+    let decode_start = Instant::now();
     let options = TranscribeOptions {
         language: None, // Auto-detect source language
         task: Task::Translate,
@@ -773,20 +802,31 @@ pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandRes
         ..Default::default()
     };
 
-    let result = whisper.transcribe(&samples, options)?;
+    let result = execute_whisper_decode(whisper, &samples, options, use_gpu, global)?;
+    timings.decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+    timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     // Format and output
     let format = convert_format_arg(args.format);
-    let output_text = format_output(&result, format);
+    write_transcription_output(
+        &result,
+        format,
+        args.output.as_deref(),
+        global,
+        !global.quiet,
+    )?;
 
-    if let Some(output_path) = args.output {
-        fs::write(&output_path, &output_text)?;
-    } else if !global.quiet {
-        print!("{output_text}");
-        io::stdout().flush()?;
+    let cmd_result = CommandResult::success(result.text).with_timings(timings);
+    if audio_duration_secs > 0.0 && audio_duration_secs.is_finite() {
+        let rtf = (cmd_result
+            .timings
+            .as_ref()
+            .map_or(0.0, |t| t.total_ms / 1000.0))
+            / audio_duration_secs;
+        Ok(cmd_result.with_rtf(rtf))
+    } else {
+        Ok(cmd_result)
     }
-
-    Ok(CommandResult::success(result.text))
 }
 
 /// Run summarize command (WAPR-LFM2-001)
@@ -2380,6 +2420,13 @@ pub fn run_test(args: TestArgs, global: &Args) -> CliResult<CommandResult> {
         other => vec![other],
     };
 
+    if !global.quiet {
+        println!(
+            "Running pipeline smoke test on unweighted synthetic tiny model \
+             (checks pipeline execution only, not transcription accuracy)..."
+        );
+    }
+
     let mut results = Vec::new();
 
     for backend in backends {
@@ -2394,19 +2441,17 @@ pub fn run_test(args: TestArgs, global: &Args) -> CliResult<CommandResult> {
     // Summary
     let passed = results.iter().filter(|(_, r)| r.is_ok()).count();
     let total = results.len();
+    let summary =
+        format!("{passed}/{total} backends passed (unweighted synthetic pipeline smoke test)");
 
     if !global.quiet {
-        println!("\nSummary: {passed}/{total} backends passed");
+        println!("\nSummary: {summary}");
     }
 
     if passed == total {
-        Ok(CommandResult::success(format!(
-            "{passed}/{total} backends passed"
-        )))
+        Ok(CommandResult::success(summary))
     } else {
-        Ok(CommandResult::failure(format!(
-            "{passed}/{total} backends passed"
-        )))
+        Ok(CommandResult::failure(summary))
     }
 }
 
@@ -2414,13 +2459,13 @@ pub fn run_test(args: TestArgs, global: &Args) -> CliResult<CommandResult> {
 fn test_backend(backend: BackendArg, global: &Args) -> CliResult<()> {
     match backend {
         BackendArg::Simd => {
-            // SIMD is always available
+            // SIMD is always available; runs an unweighted synthetic model to smoke-test execution
             let whisper = WhisperApr::tiny();
             let samples = vec![0.0f32; 16000]; // 1 second of silence
             let options = TranscribeOptions::default();
             let _result = whisper.transcribe(&samples, options)?;
             if !global.quiet {
-                println!("  SIMD: PASS");
+                println!("  SIMD: PASS (unweighted synthetic pipeline smoke test)");
             }
             Ok(())
         }
@@ -2444,7 +2489,7 @@ fn test_backend(backend: BackendArg, global: &Args) -> CliResult<()> {
                     let options = TranscribeOptions::default();
                     let _result = whisper.transcribe_gpu(&samples, options)?;
                     if !global.quiet {
-                        println!("  CUDA: PASS");
+                        println!("  CUDA: PASS (unweighted synthetic pipeline smoke test)");
                     }
                     return Ok(());
                 }
@@ -2983,47 +3028,187 @@ fn run_model_wasm_check(
     Ok(CommandResult::success(status))
 }
 
+/// Validate benchmark CLI arguments before loading any model.
+fn validate_benchmark_args(args: &BenchmarkArgs) -> CliResult<()> {
+    if args.iterations == 0 {
+        return Err(CliError::InvalidArgument(
+            "--iterations must be at least 1".to_string(),
+        ));
+    }
+    if args.lfm2 {
+        return validate_lfm2_benchmark_args(args);
+    }
+    reject_unused_lfm2_flags(args)?;
+    validate_whisper_benchmark_backend(args.backend)
+}
+
+/// Refuse options that have no effect in `--lfm2` benchmark mode.
+fn validate_lfm2_benchmark_args(args: &BenchmarkArgs) -> CliResult<()> {
+    let mut refused = Vec::new();
+    if args.model_path.is_some() {
+        refused.push("--model-path");
+    }
+    if args.backend != BackendArg::Simd {
+        refused.push("--backend");
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} has no effect with --lfm2 (LFM2 component benchmarks run on CPU SIMD with synthetic configs)",
+        refused.join(", ")
+    )))
+}
+
+/// Refuse LFM2-only options when benchmarking Whisper.
+fn reject_unused_lfm2_flags(args: &BenchmarkArgs) -> CliResult<()> {
+    let mut refused = Vec::new();
+    if args.component != "all" {
+        refused.push("--component");
+    }
+    if args.seq_len != 128 {
+        refused.push("--seq-len");
+    }
+    if args.full_size {
+        refused.push("--full-size");
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} only applies with --lfm2; remove the flag(s) or pass --lfm2",
+        refused.join(", ")
+    )))
+}
+
+/// Validate that the requested Whisper benchmark backend is actually supported and available.
+fn validate_whisper_benchmark_backend(backend: BackendArg) -> CliResult<()> {
+    match backend {
+        BackendArg::Simd => Ok(()),
+        BackendArg::Cuda => validate_cuda_benchmark_backend(),
+        BackendArg::Wasm => Err(CliError::InvalidArgument(
+            "Backend 'wasm' is not supported by native CLI benchmark (requires browser/wasm32)"
+                .to_string(),
+        )),
+        BackendArg::All => Err(CliError::InvalidArgument(
+            "Backend 'all' is not supported by benchmark; choose a specific backend (e.g. --backend simd)"
+                .to_string(),
+        )),
+    }
+}
+
+/// Validate CUDA backend availability for Whisper benchmarking.
+fn validate_cuda_benchmark_backend() -> CliResult<()> {
+    #[cfg(feature = "realizar-gpu")]
+    {
+        if realizar::cuda::CudaExecutor::is_available() {
+            return Ok(());
+        }
+        return Err(CliError::InvalidArgument(
+            "Backend 'cuda' requested but no CUDA device is available".to_string(),
+        ));
+    }
+    #[cfg(not(feature = "realizar-gpu"))]
+    {
+        Err(CliError::InvalidArgument(
+            "Backend 'cuda' requested but whisper-apr was not compiled with the 'realizar-gpu' feature"
+                .to_string(),
+        ))
+    }
+}
+
+/// Execute Whisper benchmark iterations on the validated backend.
+fn run_whisper_benchmark_iterations(
+    whisper: WhisperApr,
+    backend: BackendArg,
+    samples: &[f32],
+    options: &TranscribeOptions,
+    iterations: usize,
+    global: &Args,
+) -> CliResult<Vec<f64>> {
+    #[cfg(feature = "realizar-gpu")]
+    if backend == BackendArg::Cuda {
+        let mut cuda_model = whisper
+            .into_cuda(0)
+            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+        let mut times = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            let start = Instant::now();
+            let _result = cuda_model
+                .transcribe_gpu(samples, options.clone())
+                .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            times.push(elapsed);
+            if global.verbose {
+                println!("  Iteration {}: {:.1}ms", i + 1, elapsed);
+            }
+        }
+        return Ok(times);
+    }
+
+    let _ = backend;
+    let mut times = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        let start = Instant::now();
+        let _result = whisper.transcribe(samples, options.clone())?;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        times.push(elapsed);
+        if global.verbose {
+            println!("  Iteration {}: {:.1}ms", i + 1, elapsed);
+        }
+    }
+    Ok(times)
+}
+
 /// Run benchmark command
 pub fn run_benchmark(args: BenchmarkArgs, global: &Args) -> CliResult<CommandResult> {
+    validate_benchmark_args(&args)?;
+
     // LFM2 component benchmarks
     if args.lfm2 {
         return run_lfm2_benchmark(&args, global);
     }
 
+    // Load weighted model using the same resolution path as transcribe
+    let (whisper, model_load_ms) =
+        load_whisper_model(args.model, args.model_path.as_deref(), global)?;
+
     if !global.quiet {
+        let model_label = args
+            .model_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| args.model.to_string());
         println!(
-            "Benchmarking {} model with {} backend ({} iterations)...",
-            args.model, args.backend, args.iterations
+            "Benchmarking {} model with {} backend ({} iterations, loaded in {:.1}ms)...",
+            model_label, args.backend, args.iterations, model_load_ms
         );
     }
 
-    let whisper = WhisperApr::tiny();
     let samples = vec![0.0f32; 16000 * 10]; // 10 seconds of silence
     let options = TranscribeOptions::default();
 
-    let mut times = Vec::new();
-
-    for i in 0..args.iterations {
-        let start = Instant::now();
-        let _result = whisper.transcribe(&samples, options.clone())?;
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        times.push(elapsed);
-
-        if global.verbose {
-            println!("  Iteration {}: {:.1}ms", i + 1, elapsed);
-        }
-    }
+    let times = run_whisper_benchmark_iterations(
+        whisper,
+        args.backend,
+        &samples,
+        &options,
+        args.iterations,
+        global,
+    )?;
 
     let avg = times.iter().sum::<f64>() / times.len() as f64;
     let min = times.iter().copied().fold(f64::INFINITY, f64::min);
     let max = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let rtf = (avg / 1000.0) / 10.0; // 10 second audio
 
-    println!("\nResults:");
-    println!("  Average: {avg:.1}ms");
-    println!("  Min: {min:.1}ms");
-    println!("  Max: {max:.1}ms");
-    println!("  RTF: {rtf:.2}x");
+    if !global.quiet {
+        println!("\nResults:");
+        println!("  Average: {avg:.1}ms");
+        println!("  Min: {min:.1}ms");
+        println!("  Max: {max:.1}ms");
+        println!("  RTF: {rtf:.2}x");
+    }
 
     Ok(CommandResult::success(format!("RTF: {rtf:.2}x")).with_rtf(rtf))
 }
@@ -4977,6 +5162,7 @@ mod tests {
         let args = TranslateArgs {
             input: "nonexistent.wav".into(),
             model: ModelSize::Base,
+            model_path: None,
             output: None,
             format: OutputFormatArg::Txt,
             gpu: false,
@@ -5065,6 +5251,7 @@ mod tests {
     fn test_run_benchmark() {
         let args = BenchmarkArgs {
             model: ModelSize::Tiny,
+            model_path: None,
             backend: BackendArg::Simd,
             iterations: 1,
             lfm2: false,
@@ -5093,6 +5280,7 @@ mod tests {
     fn test_run_benchmark_verbose() {
         let args = BenchmarkArgs {
             model: ModelSize::Tiny,
+            model_path: None,
             backend: BackendArg::Simd,
             iterations: 2,
             lfm2: false,

@@ -33,6 +33,8 @@ pub mod output;
 pub mod parity;
 pub mod scoreboard;
 pub(crate) mod transcribe_options;
+#[cfg(test)]
+mod translate_bench_tests;
 
 pub use align_cmd::AlignArgs;
 pub use args::{Args, Command};
