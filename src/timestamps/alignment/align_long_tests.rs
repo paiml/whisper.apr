@@ -1,6 +1,20 @@
 use super::*;
+use crate::model::ModelConfig;
+use crate::timestamps::alignment::align_output::AlignThresholds;
 #[cfg(not(feature = "std"))]
 use alloc::vec;
+
+fn small_synthetic_model(n_vocab: u32) -> WhisperApr {
+    let mut cfg = ModelConfig::tiny();
+    cfg.n_vocab = n_vocab;
+    cfg.n_audio_state = 16;
+    cfg.n_audio_head = 2;
+    cfg.n_audio_layer = 1;
+    cfg.n_text_state = 16;
+    cfg.n_text_head = 2;
+    cfg.n_text_layer = 2;
+    WhisperApr::from_config(cfg)
+}
 
 fn synthetic_word(
     index: usize,
@@ -40,6 +54,7 @@ fn partition_audio_windows_covers_short_exact_and_long_durations() {
     let def = AlignLongConfig::default();
     assert_eq!(def.window_samples, MAX_WINDOW_SAMPLES);
     assert_eq!(def.overlap_samples, 32_000);
+    assert!(def.language.is_none());
     let win = def.window_samples;
     let ov = def.overlap_samples;
 
@@ -81,7 +96,7 @@ fn partition_audio_windows_refuses_invalid_arguments() {
 
 #[test]
 fn stitch_window_reports_two_and_three_windows_with_offsets_and_extra() {
-    // 2-window synthetic stitch with overlap and ExtraSpan offsetting.
+    // 2-window synthetic stitch with strictly non-overlapping global word spans and ExtraSpan offsetting.
     let r0 = synthetic_report(
         16_000,
         vec![
@@ -96,9 +111,8 @@ fn stitch_window_reports_two_and_three_windows_with_offsets_and_extra() {
     let r1 = synthetic_report(
         16_000,
         vec![
-            // Local [0, 3_200) -> global [12_800, 16_000) overlaps r0's beta ending at 14_000;
-            // stitched start must be clamped to >= 14_000.
-            synthetic_word(0, "gamma", Some(0), Some(3_200), WordState::Aligned),
+            // Local [1_600, 3_200) -> global [14_400, 16_000), strictly >= r0's beta end 14_000.
+            synthetic_word(0, "gamma", Some(1_600), Some(3_200), WordState::Aligned),
             synthetic_word(1, "delta", Some(6_400), Some(12_800), WordState::Unclear),
         ],
         vec![ExtraSpan {
@@ -112,7 +126,7 @@ fn stitch_window_reports_two_and_three_windows_with_offsets_and_extra() {
     assert_eq!(stitched2.words.len(), 4);
     assert_eq!(stitched2.words[0].start_sample, Some(320));
     assert_eq!(stitched2.words[1].end_sample, Some(14_000));
-    assert_eq!(stitched2.words[2].start_sample, Some(14_000));
+    assert_eq!(stitched2.words[2].start_sample, Some(14_400));
     assert_eq!(stitched2.words[2].end_sample, Some(16_000));
     assert_eq!(stitched2.words[3].start_sample, Some(19_200));
     assert_eq!(stitched2.words[3].end_sample, Some(25_600));
@@ -193,12 +207,23 @@ fn stitch_window_reports_two_and_three_windows_with_offsets_and_extra() {
 }
 
 #[test]
-fn align_audio_multi_window_end_to_end_synthetic_tiny() {
-    let model = WhisperApr::tiny();
+fn align_audio_multi_window_end_to_end_covers_aligned_leading_silence_trailing_and_lang() {
+    let model = small_synthetic_model(51_865);
+    let permissive_tf = TeacherForceConfig {
+        alignment_heads: Vec::new(),
+        thresholds: AlignThresholds {
+            min_aligned_score: -100.0,
+            min_margin: -100.0,
+            min_unclear_score: -100.0,
+        },
+        energy_threshold: 0.05,
+        cost_scale: 10_000,
+    };
     let cfg = AlignLongConfig {
         window_samples: 16_000,
         overlap_samples: 3_200,
-        teacher_force: TeacherForceConfig::default(),
+        language: None,
+        teacher_force: permissive_tf,
     };
 
     // Refuses empty, non-finite, and blank text.
@@ -208,27 +233,64 @@ fn align_audio_multi_window_end_to_end_synthetic_tiny() {
         .is_err());
     assert!(model.align_audio(&[0.1; 320], "   ", &cfg).is_err());
 
-    // 2.5s synthetic audio (40_000 samples) -> 3 windows: [0,16000), [12800,28800), [25600,40000).
+    // 1. Multi-window synthetic burst produces actual aligned (non-Missing) monotonic spans.
     let audio: Vec<f32> = (0..40_000)
         .map(|i| ((i as f32) * 0.08).sin() * 0.25)
         .collect();
-    let text = "alpha beta gamma delta epsilon zeta";
-    let report = model.align_audio(&audio, text, &cfg).unwrap();
+    let report = model
+        .align_audio(&audio, "alpha beta gamma delta epsilon zeta", &cfg)
+        .unwrap();
     assert!(report.validate().is_ok());
     assert_eq!(report.total_samples, 40_000);
     assert_eq!(report.words.len(), 6);
-    assert_eq!(report.words[0].word, "alpha");
-    assert_eq!(report.words[5].word, "zeta");
+    assert!(report.words.iter().any(|w| w.state != WordState::Missing));
 
-    // words.len() < wins.len() (2 words across 3 windows): must scan all 3 windows.
-    let short_text = model.align_audio(&audio, "alpha beta", &cfg).unwrap();
-    assert!(short_text.validate().is_ok());
-    assert_eq!(short_text.words.len(), 2);
-    assert_eq!(short_text.total_samples, 40_000);
+    // 2. Non-uniform long audio with nw > 64 (72 words) and pure leading silence window:
+    // window 0 ([0, 16_000)) is silence so cursor must stay at 0 and align words in later windows.
+    let mut lead_silence = vec![0.0f32; 16_000];
+    lead_silence.extend((0..64_000).map(|i| ((i as f32) * 0.08).sin() * 0.25));
+    let many_words: String = (0..72).map(|_| "a").collect::<Vec<_>>().join(" ");
+    let rep_72 = model.align_audio(&lead_silence, &many_words, &cfg).unwrap();
+    assert!(rep_72.validate().is_ok());
+    assert_eq!(rep_72.words.len(), 72);
+    assert!(
+        rep_72
+            .words
+            .iter()
+            .any(|w| w.start_sample.is_some_and(|s| s >= 12_800)),
+        "words after leading silence must align in non-silent later windows"
+    );
+
+    // 3. Short trailing window where nw (30 words) > trailing window frames (21 frames) succeeds.
+    let short_trail: Vec<f32> = (0..32_320)
+        .map(|i| ((i as f32) * 0.08).sin() * 0.25)
+        .collect();
+    let thirty_words: String = (0..30).map(|_| "a").collect::<Vec<_>>().join(" ");
+    let rep_trail = model
+        .align_audio(&short_trail, &thirty_words, &cfg)
+        .unwrap();
+    assert!(rep_trail.validate().is_ok());
+    assert_eq!(rep_trail.words.len(), 30);
+    assert_eq!(rep_trail.total_samples, 32_320);
+
+    // 4. Multi-window language support: multilingual "es" succeeds; .en rejects "es".
+    let rep_es = model
+        .align_audio_with_language(&audio, "alpha beta", Some("es"), &cfg)
+        .unwrap();
+    assert!(rep_es.validate().is_ok());
+    let en_model = small_synthetic_model(51_864);
+    assert!(en_model
+        .align_audio_with_language(&audio, "alpha beta", Some("es"), &cfg)
+        .is_err());
+    assert!(en_model
+        .align_audio_with_language(&audio, "alpha beta", Some("en"), &cfg)
+        .unwrap()
+        .validate()
+        .is_ok());
 }
 
 #[test]
-fn stitch_window_reports_refuses_invalid_inputs_and_overlapping_collapse() {
+fn stitch_window_reports_refuses_invalid_inputs_partial_overlap_and_oob_window() {
     let w0 = synthetic_word(0, "alpha", Some(0), Some(1_000), WordState::Aligned);
     let r0 = synthetic_report(2_000, vec![w0.clone()], vec![]);
     // Empty reports & zero total_samples.
@@ -238,9 +300,10 @@ fn stitch_window_reports_refuses_invalid_inputs_and_overlapping_collapse() {
     let mut bad_hdr = r0.clone();
     bad_hdr.model_sha256 = "b".repeat(64);
     assert!(stitch_window_reports(&[(0, r0.clone()), (1_000, bad_hdr)], 4_000).is_err());
-    // Out-of-order & out-of-bounds win_start.
+    // Out-of-order & out-of-bounds win_start, plus win_start + rep.total_samples > total_samples.
     assert!(stitch_window_reports(&[(1_000, r0.clone()), (500, r0.clone())], 4_000).is_err());
     assert!(stitch_window_reports(&[(4_000, r0.clone())], 4_000).is_err());
+    assert!(stitch_window_reports(&[(1_500, r0.clone())], 3_000).is_err());
     // Inverted ExtraSpan rejected via rep.validate().
     let bad_extra = synthetic_report(
         2_000,
@@ -251,6 +314,19 @@ fn stitch_window_reports_refuses_invalid_inputs_and_overlapping_collapse() {
         }],
     );
     assert!(stitch_window_reports(&[(0, bad_extra)], 2_000).is_err());
-    // Overlapping word collapse (both windows place aligned word at [0, 1000)) refused.
-    assert!(stitch_window_reports(&[(0, r0.clone()), (0, r0)], 2_000).is_err());
+    // Complete overlap collapse refused.
+    assert!(stitch_window_reports(&[(0, r0.clone()), (0, r0.clone())], 2_000).is_err());
+    // Partial overlap (gs=500 < prev=1_000 < ge=1_500) must be rejected, never silently clamped.
+    let partial = synthetic_report(
+        2_000,
+        vec![synthetic_word(
+            0,
+            "beta",
+            Some(0),
+            Some(1_000),
+            WordState::Aligned,
+        )],
+        vec![],
+    );
+    assert!(stitch_window_reports(&[(0, r0), (500, partial)], 3_000).is_err());
 }

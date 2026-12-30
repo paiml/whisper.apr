@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::ModelConfig;
 use crate::timestamps::alignment::align_output::AlignThresholds;
+use crate::timestamps::alignment::teacher_force::score_token_logits;
 #[cfg(not(feature = "std"))]
 use alloc::string::ToString;
 
@@ -15,6 +16,18 @@ fn synthetic_tf_config() -> TeacherForceConfig {
         energy_threshold: 0.05,
         cost_scale: 10_000,
     }
+}
+
+fn small_synthetic_config(n_vocab: u32) -> ModelConfig {
+    let mut cfg = ModelConfig::tiny();
+    cfg.n_vocab = n_vocab;
+    cfg.n_audio_state = 16;
+    cfg.n_audio_head = 2;
+    cfg.n_audio_layer = 1;
+    cfg.n_text_state = 16;
+    cfg.n_text_head = 2;
+    cfg.n_text_layer = 2;
+    cfg
 }
 
 #[test]
@@ -72,14 +85,7 @@ fn tokenize_known_words_splits_and_refuses_empty_text() {
 
 #[test]
 fn align_window_refuses_invalid_audio_and_runs_synthetic_end_to_end() {
-    let mut cfg = ModelConfig::tiny();
-    cfg.n_audio_state = 16;
-    cfg.n_audio_head = 2;
-    cfg.n_audio_layer = 1;
-    cfg.n_text_state = 16;
-    cfg.n_text_head = 2;
-    cfg.n_text_layer = 2;
-    let model = WhisperApr::from_config(cfg);
+    let model = WhisperApr::from_config(small_synthetic_config(51_865));
     let tf_cfg = synthetic_tf_config();
 
     // Refuses empty, non-finite, and > 30s audio.
@@ -117,6 +123,95 @@ fn align_window_refuses_invalid_audio_and_runs_synthetic_end_to_end() {
 }
 
 #[test]
+fn align_window_e2e_verifies_causal_logit_shift_and_en_non_en_languages() {
+    // Build a small multilingual model with distinct positional embeddings at row 3 vs row 4
+    // so causal row (prompt_len - 1 = 3) and shifted row (prompt_len = 4) have distinct scores.
+    let mut model = WhisperApr::from_config(small_synthetic_config(51_865));
+    let d_model = 16usize;
+    let tok_a = match model.raw_tokenizer() {
+        Tokenizer::Bpe(bpe) => bpe.encode("a").unwrap()[0] as usize,
+        _ => unreachable!(),
+    };
+    {
+        let emb = model.decoder_mut().token_embedding_mut();
+        emb[tok_a * d_model] = 3.0;
+        let pos = model.decoder_mut().positional_embedding_mut();
+        // Position 3 (prompt_len - 1) strongly aligns with tok_a; position 4 opposes it.
+        pos[3 * d_model] = 4.0;
+        pos[4 * d_model] = -4.0;
+        model.decoder_mut().finalize_weights();
+    }
+    let audio: Vec<f32> = (0..3_200)
+        .map(|i| ((i as f32) * 0.1).sin() * 0.25)
+        .collect();
+    let tf_cfg = synthetic_tf_config();
+    let report = model
+        .align_window_with_language(&audio, "a b", Some("en"), &tf_cfg)
+        .unwrap();
+
+    // Independently compute decoder logits and verify report.words[0].score == row (prompt_len - 1).
+    let bpe = match model.raw_tokenizer() {
+        Tokenizer::Bpe(b) => b,
+        _ => unreachable!(),
+    };
+    let (word_tokens, _) = tokenize_known_words(bpe, "a b").unwrap();
+    let enc_out = model.encode(&model.compute_mel(&audio).unwrap()).unwrap();
+    let prompt = build_align_prompt(51_865, Some("en")).unwrap();
+    let prompt_len = prompt.len();
+    let mut seq = prompt;
+    seq.extend_from_slice(&word_tokens);
+    let heads = default_alignment_heads(2, 2);
+    let (logits, _) = model
+        .decoder()
+        .forward_with_cross_attention(&seq, &enc_out, &heads)
+        .unwrap();
+    let vocab = 51_865usize;
+    let causal_row = &logits[(prompt_len - 1) * vocab..prompt_len * vocab];
+    let wrong_row = &logits[prompt_len * vocab..(prompt_len + 1) * vocab];
+    let expected_causal = score_token_logits(causal_row, word_tokens[0])
+        .unwrap()
+        .expected_log_prob;
+    let wrong_shifted = score_token_logits(wrong_row, word_tokens[0])
+        .unwrap()
+        .expected_log_prob;
+    assert!(
+        (expected_causal - wrong_shifted).abs() > 1e-2,
+        "test fixture must distinguish causal row ({expected_causal}) from shifted row ({wrong_shifted})"
+    );
+    assert!(
+        (report.words[0].score - expected_causal).abs() < 1e-5,
+        "align_window score {} != causal row score {}",
+        report.words[0].score,
+        expected_causal
+    );
+
+    // Multilingual non-EN language ("es") E2E succeeds; invalid language fails.
+    let rep_es = model
+        .align_window_with_language(&audio, "a b", Some("es"), &tf_cfg)
+        .unwrap();
+    assert!(rep_es.validate().is_ok());
+    assert!(model
+        .align_window_with_language(&audio, "a b", Some("zz_invalid"), &tf_cfg)
+        .is_err());
+
+    // English-only (.en, n_vocab=51864) E2E succeeds for None/Some("en") and rejects Some("es").
+    let en_model = WhisperApr::from_config(small_synthetic_config(51_864));
+    assert!(en_model
+        .align_window_with_language(&audio, "a b", None, &tf_cfg)
+        .unwrap()
+        .validate()
+        .is_ok());
+    assert!(en_model
+        .align_window_with_language(&audio, "a b", Some("en"), &tf_cfg)
+        .unwrap()
+        .validate()
+        .is_ok());
+    assert!(en_model
+        .align_window_with_language(&audio, "a b", Some("es"), &tf_cfg)
+        .is_err());
+}
+
+#[test]
 fn build_align_prompt_handles_english_only_and_multilingual_models() {
     // English-only vocab (51864): [SOT, NO_TIMESTAMPS] (len 2).
     let en = build_align_prompt(51_864, None).unwrap();
@@ -149,14 +244,7 @@ fn causal_slice_heads_uses_prompt_len_minus_one_and_refuses_empty_encoder() {
     assert!(slice_heads(&[vec![0.0; 6]], 3, 2, 3, 2).is_err());
 
     // Empty encoder_output must return Err, never panic.
-    let mut cfg = ModelConfig::tiny();
-    cfg.n_audio_state = 16;
-    cfg.n_audio_head = 2;
-    cfg.n_audio_layer = 1;
-    cfg.n_text_state = 16;
-    cfg.n_text_head = 2;
-    cfg.n_text_layer = 1;
-    let model = WhisperApr::from_config(cfg);
+    let model = WhisperApr::from_config(small_synthetic_config(51_865));
     assert!(model
         .decoder()
         .forward_with_cross_attention(&[50_258, 1], &[], &[(0, 0)])
@@ -164,13 +252,48 @@ fn causal_slice_heads_uses_prompt_len_minus_one_and_refuses_empty_encoder() {
 }
 
 #[test]
-fn model_sha256_is_real_64_hex_and_distinguishes_models() {
-    let tiny = WhisperApr::tiny().model_sha256();
-    let base = WhisperApr::base().model_sha256();
-    assert_eq!(tiny.len(), 64);
-    assert_eq!(base.len(), 64);
-    assert!(tiny.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_ne!(tiny, "0".repeat(64));
-    assert_ne!(tiny, base);
-    assert_eq!(tiny, WhisperApr::tiny().model_sha256());
+fn model_sha256_matches_fips_vectors_and_hashes_all_model_weights() {
+    // FIPS 180-4 SHA-256 test vectors.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // Same-geometry models differing only in tail token_embedding (> index 64),
+    // encoder block weights, or decoder block weights must produce distinct digests.
+    let base_model = WhisperApr::from_config(small_synthetic_config(51_865));
+    let base_sha = base_model.model_sha256();
+    assert_eq!(base_sha.len(), 64);
+    assert!(base_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        base_sha,
+        WhisperApr::from_config(small_synthetic_config(51_865)).model_sha256()
+    );
+
+    let mut tail_emb = WhisperApr::from_config(small_synthetic_config(51_865));
+    let last_idx = tail_emb.decoder().token_embedding().len() - 1;
+    assert!(last_idx > 64);
+    tail_emb.decoder_mut().token_embedding_mut()[last_idx] += 0.25;
+    let tail_sha = tail_emb.model_sha256();
+    assert_ne!(base_sha, tail_sha);
+
+    let mut enc_mut = WhisperApr::from_config(small_synthetic_config(51_865));
+    enc_mut.encoder_mut().blocks_mut()[0].ln1.weight[0] += 0.5;
+    let enc_sha = enc_mut.model_sha256();
+    assert_ne!(base_sha, enc_sha);
+    assert_ne!(tail_sha, enc_sha);
+
+    let mut dec_mut = WhisperApr::from_config(small_synthetic_config(51_865));
+    dec_mut.decoder_mut().blocks_mut()[0].ln3.bias[0] += 0.5;
+    let dec_sha = dec_mut.model_sha256();
+    assert_ne!(base_sha, dec_sha);
+    assert_ne!(enc_sha, dec_sha);
 }
