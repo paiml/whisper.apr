@@ -3528,20 +3528,13 @@ impl StreamingSession<'_> {
         if audio.is_empty() {
             Self::drain_ready_chunks(processor, last_partial_text, &mut combined, &mut transcribe)?;
         } else {
-            let mut offset = 0;
-            while offset < audio.len() {
-                let max_write = processor.input_available_write().max(1);
-                let end = offset.saturating_add(max_write).min(audio.len());
-                processor.push_audio(&audio[offset..end]);
-                offset = end;
-
-                Self::drain_ready_chunks(
-                    processor,
-                    last_partial_text,
-                    &mut combined,
-                    &mut transcribe,
-                )?;
-            }
+            Self::push_audio_slices(
+                processor,
+                last_partial_text,
+                audio,
+                &mut combined,
+                &mut transcribe,
+            )?;
         }
 
         if combined.is_some() {
@@ -3562,6 +3555,36 @@ impl StreamingSession<'_> {
         Ok(None)
     }
 
+    /// Feed `audio` in ring-buffer-sized slices, draining ready chunks fail-closed.
+    fn push_audio_slices<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        audio: &[f32],
+        combined: &mut Option<PartialTranscriptionResult>,
+        transcribe: &mut F,
+    ) -> WhisperResult<()>
+    where
+        F: FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+    {
+        let mut offset = 0;
+        while offset < audio.len() {
+            if processor.input_available_write() == 0 {
+                Self::drain_ready_chunks(processor, last_partial_text, combined, transcribe)?;
+            }
+            let avail = processor.input_available_write();
+            if avail == 0 {
+                return Err(crate::WhisperError::Audio(
+                    "streaming input buffer is full and cannot drain".to_string(),
+                ));
+            }
+            let end = offset.saturating_add(avail).min(audio.len());
+            processor.push_audio(&audio[offset..end]);
+            offset = end;
+            Self::drain_ready_chunks(processor, last_partial_text, combined, transcribe)?;
+        }
+        Ok(())
+    }
+
     /// Drain all ready chunks from `processor`, transcribing and merging each one.
     fn drain_ready_chunks<F>(
         processor: &mut audio::StreamingProcessor,
@@ -3577,11 +3600,15 @@ impl StreamingSession<'_> {
             if !processor.has_chunk() {
                 break;
             }
-            if let Some(chunk) = processor.get_chunk() {
-                let result = transcribe(&chunk, true)?;
-                Self::merge_partial_result(combined, result);
-                last_partial_text.clear();
+            let Some(chunk) = processor.get_chunk() else {
+                break;
+            };
+            if chunk.is_empty() {
+                break;
             }
+            let result = transcribe(&chunk, true)?;
+            Self::merge_partial_result(combined, result);
+            last_partial_text.clear();
         }
         Ok(())
     }
@@ -3589,9 +3616,10 @@ impl StreamingSession<'_> {
     /// Merge a newly transcribed chunk result into an accumulator.
     fn merge_partial_result(
         acc: &mut Option<PartialTranscriptionResult>,
-        next: PartialTranscriptionResult,
+        mut next: PartialTranscriptionResult,
     ) {
         let Some(existing) = acc.as_mut() else {
+            next.text = next.text.trim().to_string();
             *acc = Some(next);
             return;
         };

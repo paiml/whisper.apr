@@ -847,11 +847,11 @@ impl StreamingProcessor {
             self.emit_event(StreamingEvent::SpeechEnd);
 
             // Preserve all detected speech regardless of utterance length
-            if !self.chunk_buffer.is_empty() {
-                self.mark_chunk_ready();
-            } else {
+            if self.chunk_buffer.is_empty() {
                 self.state = ProcessorState::WaitingForSpeech;
                 self.last_partial_position = 0;
+            } else {
+                self.mark_chunk_ready();
             }
         }
     }
@@ -962,6 +962,7 @@ impl StreamingProcessor {
 
         if self.chunk_buffer.is_empty() {
             self.pre_trigger_buffer.clear();
+            self.vad.reset();
             return None;
         }
 
@@ -976,6 +977,7 @@ impl StreamingProcessor {
         self.state = ProcessorState::WaitingForSpeech;
         self.overlap_buffer.clear();
         self.pre_trigger_buffer.clear();
+        self.vad.reset();
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.last_partial_position = 0;

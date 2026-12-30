@@ -348,3 +348,102 @@ fn test_223_streaming_session_seam_multi_chunk_and_silence() {
     );
     assert!(err.is_err(), "transcriber error must propagate");
 }
+
+#[test]
+fn test_223_flush_resets_vad_so_reused_session_ignores_pure_silence() {
+    let config = StreamingConfig {
+        input_sample_rate: SAMPLE_RATE,
+        output_sample_rate: SAMPLE_RATE,
+        chunk_duration: 30.0,
+        chunk_overlap: 1.0,
+        ..Default::default()
+    };
+    let mut processor = StreamingProcessor::new(config);
+    let mut last_partial = String::new();
+
+    // Speak 1.5s and flush while VAD is active in VadState::Speech.
+    let speech = voiced_waveform(SAMPLE_RATE as usize * 3 / 2, 140.0, 0.25);
+    let _ = StreamingSession::push_processor_with(
+        &mut processor,
+        &mut last_partial,
+        "en",
+        &speech,
+        |_| Ok("  hello  ".to_string()),
+    )
+    .expect("speech push");
+    let flushed =
+        StreamingSession::flush_processor_with(&mut processor, &mut last_partial, "en", |_| {
+            Ok("  hello  ".to_string())
+        })
+        .expect("speech flush")
+        .expect("speech flush must emit chunk");
+    assert_eq!(flushed.text, "hello");
+
+    // Reuse the exact same processor for 5s of pure silence: must emit nothing.
+    let mut silence_calls = 0usize;
+    let silent_push = StreamingSession::push_processor_with(
+        &mut processor,
+        &mut last_partial,
+        "en",
+        &vec![0.0; SAMPLE_RATE as usize * 5],
+        |_| {
+            silence_calls += 1;
+            Ok("phantom".to_string())
+        },
+    )
+    .expect("post-flush silence push");
+    assert!(silent_push.is_none());
+
+    let silent_flush =
+        StreamingSession::flush_processor_with(&mut processor, &mut last_partial, "en", |_| {
+            silence_calls += 1;
+            Ok("phantom".to_string())
+        })
+        .expect("post-flush silence flush");
+    assert!(silent_flush.is_none());
+    assert_eq!(
+        silence_calls, 0,
+        "reused session must not leak VadState::Speech into post-flush silence"
+    );
+}
+
+#[test]
+fn test_223_push_exceeding_ring_capacity_slices_cleanly_and_fails_closed_when_full() {
+    let config = StreamingConfig {
+        input_sample_rate: SAMPLE_RATE,
+        output_sample_rate: SAMPLE_RATE,
+        chunk_duration: 10.0,
+        chunk_overlap: 1.0,
+        buffer_duration: 5.0, // Ring buffer smaller than single push
+        ..Default::default()
+    };
+    let mut processor = StreamingProcessor::new(config.clone());
+    let mut last_partial = String::new();
+    let mut calls = 0usize;
+
+    // 25s push > 5s input ring buffer capacity: exercises multi-slice push + drain loop.
+    let audio_25s = voiced_waveform(SAMPLE_RATE as usize * 25, 150.0, 0.25);
+    let res = StreamingSession::push_processor_with(
+        &mut processor,
+        &mut last_partial,
+        "en",
+        &audio_25s,
+        |_| {
+            calls += 1;
+            Ok(format!(" p{calls} "))
+        },
+    )
+    .expect("multi-slice push must succeed")
+    .expect("25s push with 10s chunks must emit final chunks");
+    assert!(calls >= 2, "expected >=2 chunks, got {calls}");
+    assert_eq!(res.text, "p1 p2");
+
+    // Non-finite / extreme overflow values in VAD frame_energy & is_speech_frame are rejected.
+    let mut vad = VoiceActivityDetector::new(VadConfig::default());
+    let inf_frame = vec![f32::INFINITY; 480];
+    assert_eq!(vad.process_frame(&inf_frame), VadEvent::Continue);
+    assert_eq!(vad.state(), VadState::Silence);
+    let huge_frame = vec![1e20_f32; 480];
+    assert_eq!(vad.process_frame(&huge_frame), VadEvent::Continue);
+    assert_eq!(vad.state(), VadState::Silence);
+}
