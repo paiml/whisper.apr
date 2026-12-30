@@ -8,12 +8,12 @@
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
 
-/// Known subtitle/video outro hallucination phrases (normalized lowercase).
-const KNOWN_OUTROS: &[&str] = &[
-    "thank you for watching",
-    "thanks for watching",
-    "please subscribe",
-    "thanks for listening",
+/// Known subtitle/video outro hallucination phrases (word-anchored, lowercase).
+const KNOWN_OUTROS: &[&[&str]] = &[
+    &["thank", "you", "for", "watching"],
+    &["thanks", "for", "watching"],
+    &["please", "subscribe"],
+    &["thanks", "for", "listening"],
 ];
 
 /// Minimum consecutive repetitions of a trailing phrase to flag hallucination.
@@ -83,6 +83,9 @@ pub fn detect_trailing_silence_secs(pcm: &[f32], sample_rate: u32, cfg: &ChunkGu
 
     let frame_len = (sample_rate as usize / 50).max(1);
     let threshold_sq = cfg.min_rms_energy * cfg.min_rms_energy;
+    if !threshold_sq.is_finite() {
+        return 0.0;
+    }
     let mut silent_samples: usize = 0;
 
     for frame in pcm.rchunks(frame_len) {
@@ -107,12 +110,48 @@ pub fn is_hallucination_outro(text: &str) -> bool {
         return false;
     }
 
-    let joined = words.join(" ");
-    if KNOWN_OUTROS.iter().any(|outro| joined.contains(outro)) {
-        return true;
+    find_known_outro_word_start(&words).is_some()
+        || repeated_trailing_phrase_start(&words).is_some()
+}
+
+/// Strips a trailing known outro or 3x repeated trailing phrase from `text` (`#224`).
+///
+/// Preserves legitimate leading speech in mixed segments and returns an empty
+/// string when the entire segment is a hallucination outro or repetition.
+#[must_use]
+pub fn strip_trailing_outro(text: &str) -> String {
+    let raw: Vec<&str> = text.split_whitespace().collect();
+    let indexed: Vec<(usize, String)> = raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &tok)| {
+            let norm = normalize_token(tok);
+            (!norm.is_empty()).then_some((i, norm))
+        })
+        .collect();
+    if indexed.is_empty() {
+        return String::from(text);
     }
 
-    has_repeated_trailing_phrase(&words)
+    let words: Vec<String> = indexed.iter().map(|(_, w)| w.clone()).collect();
+    let cut_word_idx = match (
+        find_known_outro_word_start(&words),
+        repeated_trailing_phrase_start(&words),
+    ) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return String::from(text),
+    };
+
+    if cut_word_idx == 0 {
+        return String::new();
+    }
+
+    let mut raw_end = indexed[cut_word_idx].0;
+    while raw_end > 0 && normalize_token(raw[raw_end - 1]).is_empty() {
+        raw_end -= 1;
+    }
+    raw[..raw_end].join(" ")
 }
 
 /// Strips duplicated 30s overlap-boundary words (`1..=max_overlap_words`) from the
@@ -127,19 +166,42 @@ pub fn deduplicate_overlap_words(
     next_chunk: &str,
     max_overlap_words: usize,
 ) -> String {
-    let prev_norm: Vec<String> = prev_chunk.split_whitespace().map(normalize_token).collect();
-    let next_raw: Vec<&str> = next_chunk.split_whitespace().collect();
+    deduplicate_overlap_words_min_k(prev_chunk, next_chunk, max_overlap_words, 1)
+}
 
-    if prev_norm.is_empty() || next_raw.is_empty() || max_overlap_words == 0 {
+/// Strips duplicated overlap-boundary words (`min_overlap_words..=max_overlap_words`)
+/// from the start of `next_chunk`, ignoring standalone punctuation tokens.
+#[must_use]
+pub fn deduplicate_overlap_words_min_k(
+    prev_chunk: &str,
+    next_chunk: &str,
+    max_overlap_words: usize,
+    min_overlap_words: usize,
+) -> String {
+    let prev_norm = normalized_words(prev_chunk);
+    let next_raw: Vec<&str> = next_chunk.split_whitespace().collect();
+    let next_words: Vec<(usize, String)> = next_raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &tok)| {
+            let norm = normalize_token(tok);
+            (!norm.is_empty()).then_some((i, norm))
+        })
+        .collect();
+
+    let min_k = min_overlap_words.max(1);
+    let max_k = prev_norm.len().min(next_words.len()).min(max_overlap_words);
+    if prev_norm.is_empty() || next_words.is_empty() || max_k < min_k {
         return String::from(next_chunk);
     }
 
-    let next_norm: Vec<String> = next_raw.iter().copied().map(normalize_token).collect();
-    let max_k = prev_norm.len().min(next_norm.len()).min(max_overlap_words);
-
-    for k in (1..=max_k).rev() {
-        if tokens_match_overlap(&prev_norm, &next_norm, k) {
-            return next_raw[k..].join(" ");
+    for k in (min_k..=max_k).rev() {
+        if tokens_match_overlap(&prev_norm, &next_words, k) {
+            if k == next_words.len() {
+                return String::new();
+            }
+            let cut_idx = next_words[k - 1].0 + 1;
+            return next_raw[cut_idx..].join(" ");
         }
     }
 
@@ -161,8 +223,29 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Checks whether the final `MIN_TRAILING_REPEATS` segments of length `phrase_len` match.
-fn has_repeated_trailing_phrase(words: &[String]) -> bool {
+/// Finds the starting word index of the earliest word-anchored `KNOWN_OUTROS` match.
+fn find_known_outro_word_start(words: &[String]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for outro in KNOWN_OUTROS {
+        if outro.len() > words.len() {
+            continue;
+        }
+        for start in 0..=words.len() - outro.len() {
+            if words[start..start + outro.len()]
+                .iter()
+                .zip(outro.iter())
+                .all(|(w, &o)| w == o)
+            {
+                earliest = Some(earliest.map_or(start, |cur| cur.min(start)));
+                break;
+            }
+        }
+    }
+    earliest
+}
+
+/// Finds the starting word index of a trailing phrase repeated at least `MIN_TRAILING_REPEATS` times.
+fn repeated_trailing_phrase_start(words: &[String]) -> Option<usize> {
     let n = words.len();
     let max_phrase_len = n / MIN_TRAILING_REPEATS;
 
@@ -171,20 +254,24 @@ fn has_repeated_trailing_phrase(words: &[String]) -> bool {
         let prev1 = &words[n - 2 * phrase_len..n - phrase_len];
         let prev2 = &words[n - 3 * phrase_len..n - 2 * phrase_len];
         if tail == prev1 && prev1 == prev2 {
-            return true;
+            let mut start = n - MIN_TRAILING_REPEATS * phrase_len;
+            while start >= phrase_len && &words[start - phrase_len..start] == tail {
+                start -= phrase_len;
+            }
+            return Some(start);
         }
     }
 
-    false
+    None
 }
 
 /// Checks whether the last `k` normalized tokens of `prev` equal the first `k` of `next`.
-fn tokens_match_overlap(prev: &[String], next: &[String], k: usize) -> bool {
+fn tokens_match_overlap(prev: &[String], next: &[(usize, String)], k: usize) -> bool {
     let start = prev.len() - k;
     prev[start..]
         .iter()
         .zip(&next[..k])
-        .all(|(a, b)| !a.is_empty() && a == b)
+        .all(|(a, (_, b))| !a.is_empty() && a == b)
 }
 
 #[cfg(test)]
