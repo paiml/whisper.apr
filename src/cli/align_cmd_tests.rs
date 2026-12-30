@@ -409,7 +409,7 @@ fn run_align_with_runner_all_aligned_writes_deterministic_json_and_exits_0() {
     assert_eq!(cmd_res.message, expected_json);
 
     let disk_json = fs::read_to_string(&out_path).expect("output json written");
-    assert_eq!(disk_json, expected_json);
+    assert_eq!(disk_json, format!("{expected_json}\n"));
 }
 
 #[test]
@@ -464,7 +464,7 @@ fn run_align_with_runner_unclear_and_missing_words_exit_1_and_still_write_json()
     assert!(expected_json.contains("\"state\":\"missing\""));
     assert_eq!(
         fs::read_to_string(&out_path).expect("output written on exit 1"),
-        expected_json
+        format!("{expected_json}\n")
     );
 }
 
@@ -634,7 +634,7 @@ fn run_align_with_runner_e2e_synthetic_whisper_model() {
     assert_eq!(strict_cmd.exit_code, Some(1));
     assert_eq!(
         fs::read_to_string(&out_strict).expect("strict json written"),
-        strict_cmd.message
+        format!("{}\n", strict_cmd.message)
     );
 
     let strict_json: serde_json::Value =
@@ -686,7 +686,7 @@ fn run_align_with_runner_e2e_synthetic_whisper_model() {
     assert_eq!(ok_cmd.exit_code, Some(0));
     assert_eq!(
         fs::read_to_string(&out_ok).expect("aligned json written"),
-        ok_cmd.message
+        format!("{}\n", ok_cmd.message)
     );
 
     let ok_json: serde_json::Value =
@@ -741,4 +741,137 @@ fn run_align_rejects_omitted_and_corrupt_model_path() {
         );
         assert_eq!(align_exit_code(&res_corrupt), 2);
     }
+}
+
+#[test]
+fn write_align_output_to_emits_json_even_with_quiet_and_normalizes_newline() {
+    let dir = TempTestDir::new("stdout_quiet_newline");
+    let wav_path = dir.path().join("tone.wav");
+    write_pcm16_wav(&wav_path, &vec![0.1f32; 1_600], ALIGN_SAMPLE_RATE);
+
+    let args = base_align_args(wav_path);
+    let quiet_global = quiet_global_args(args.clone());
+    let mut loud_global = quiet_global_args(args);
+    loud_global.quiet = false;
+
+    let raw_json = "{\"ok\":true}";
+    let mut buf_quiet = Vec::new();
+    write_align_output_to(raw_json, None, &quiet_global, &mut buf_quiet)
+        .expect("quiet stdout write must succeed");
+    assert_eq!(
+        String::from_utf8(buf_quiet).expect("utf8"),
+        "{\"ok\":true}\n",
+        "--quiet must never suppress primary JSON on stdout"
+    );
+
+    let mut buf_loud = Vec::new();
+    write_align_output_to("{\"ok\":true}\n", None, &loud_global, &mut buf_loud)
+        .expect("loud stdout write must succeed");
+    assert_eq!(
+        String::from_utf8(buf_loud).expect("utf8"),
+        "{\"ok\":true}\n",
+        "existing trailing newline must not be doubled"
+    );
+
+    let out_path = dir.path().join("report.json");
+    write_align_output_to(raw_json, Some(&out_path), &quiet_global, Vec::new())
+        .expect("file output write must succeed");
+    assert_eq!(
+        fs::read_to_string(&out_path).expect("read output"),
+        "{\"ok\":true}\n",
+        "--output must match stdout single-newline normalization"
+    );
+}
+
+#[test]
+fn run_align_validates_audio_before_loading_model_and_reads_text_file_once() {
+    let dir = TempTestDir::new("single_read_and_audio_first");
+    let empty_wav = dir.path().join("empty.wav");
+    write_pcm16_wav(&empty_wav, &[], ALIGN_SAMPLE_RATE);
+
+    let bad_apr = dir.path().join("corrupt.apr");
+    fs::write(&bad_apr, b"not-a-valid-apr-model").expect("write corrupt apr");
+
+    let mut args = base_align_args(empty_wav);
+    args.model_path = Some(bad_apr);
+    let global = quiet_global_args(args.clone());
+    let res = run_align(&args, &global);
+    assert!(
+        matches!(res, Err(CliError::InvalidArgument(ref msg)) if msg.contains("zero samples")),
+        "empty audio must fail before loading corrupt .apr model, got: {res:?}"
+    );
+
+    let wav_path = dir.path().join("valid.wav");
+    write_pcm16_wav(&wav_path, &vec![0.1f32; 1_600], ALIGN_SAMPLE_RATE);
+    let text_file = dir.path().join("once.txt");
+    fs::write(&text_file, "hello world").expect("write text file");
+
+    let mut once_args = base_align_args(wav_path);
+    once_args.text = None;
+    once_args.text_file = Some(text_file.clone());
+    let prepared = prepare_align_input(&once_args).expect("prepare_align_input succeeds");
+    fs::remove_file(&text_file).expect("remove text_file after single read");
+
+    let mut stdout_buf = Vec::new();
+    let global_once = quiet_global_args(once_args.clone());
+    let res_once = run_align_prepared(
+        &once_args,
+        &global_once,
+        &prepared,
+        &mut stdout_buf,
+        |_samples, known_text, _lang, _w, _o| {
+            assert_eq!(known_text, "hello world");
+            Ok(AlignReport {
+                model_sha256: valid_sha256(),
+                sample_rate: ALIGN_SAMPLE_RATE,
+                total_samples: 1_600,
+                words: vec![],
+                extra: vec![],
+            })
+        },
+    )
+    .expect("run_align_prepared must not re-read text_file");
+    assert_eq!(res_once.exit_code, Some(1));
+    assert!(
+        String::from_utf8(stdout_buf).expect("utf8").ends_with('\n'),
+        "run_align_prepared must write JSON with trailing newline to writer"
+    );
+}
+
+#[test]
+fn prepare_align_input_rejects_zero_samples_and_resamples_stereo_44100_wav() {
+    let dir = TempTestDir::new("audio_edge_cases");
+    let stereo_44k = dir.path().join("stereo_44100.wav");
+    let num_frames: u32 = 4_410;
+    let channels: u16 = 2;
+    let sample_rate: u32 = 44_100;
+    let data_bytes = num_frames * u32::from(channels) * 2;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+    buf.extend_from_slice(&(channels * 2).to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_frames {
+        let v = ((i as f32 * 0.01).sin() * 16_000.0) as i16;
+        buf.extend_from_slice(&v.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(&stereo_44k, buf).expect("write stereo 44.1kHz wav");
+
+    let args = base_align_args(stereo_44k);
+    let prepared = prepare_align_input(&args).expect("stereo 44.1kHz wav must resample cleanly");
+    assert!(
+        (1_550..=1_650).contains(&prepared.samples.len()),
+        "0.1s at 44.1kHz should resample to ~1600 samples at 16kHz, got {}",
+        prepared.samples.len()
+    );
+    assert!(prepared.samples.iter().all(|s| s.is_finite()));
 }

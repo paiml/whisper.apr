@@ -270,36 +270,39 @@ pub fn align_exit_code(result: &CliResult<CommandResult>) -> u8 {
     }
 }
 
-fn write_align_output(json: &str, output_path: Option<&Path>, global: &Args) -> CliResult<()> {
+fn write_align_output_to<W: IoWrite>(
+    json: &str,
+    output_path: Option<&Path>,
+    global: &Args,
+    mut writer: W,
+) -> CliResult<()> {
+    let payload = if json.ends_with('\n') {
+        json.to_string()
+    } else {
+        format!("{json}\n")
+    };
     if let Some(path) = output_path {
-        fs::write(path, json)?;
-        if global.verbose {
+        fs::write(path, &payload)?;
+        if global.verbose && !global.quiet {
             eprintln!("[INFO] Alignment report written to: {}", path.display());
         }
-    } else if !global.quiet {
-        let mut stdout = io::stdout();
-        writeln!(stdout, "{json}")?;
-        stdout.flush()?;
+    } else {
+        writer.write_all(payload.as_bytes())?;
+        writer.flush()?;
     }
     Ok(())
 }
 
-/// Execute the `align` subcommand with an injected alignment runner.
-///
-/// Validates all CLI arguments and input files, decodes the audio to 16 kHz mono
-/// finite `f32` samples, invokes `runner`, validates and serializes the
-/// [`AlignReport`] to deterministic JSON, writes the report to `--output` or
-/// stdout, and maps the exit code (`0` = all aligned, `1` = unclear/missing,
-/// `2` = invalid/error).
-pub fn run_align_with_runner<F>(
-    args: &AlignArgs,
-    global: &Args,
-    runner: F,
-) -> CliResult<CommandResult>
-where
-    F: FnOnce(&[f32], &str, Option<&str>, f32, f32) -> WhisperResult<AlignReport>,
-{
-    let (_window, _thresholds, known_text) = validate_align_args(args)?;
+/// Validated alignment inputs loaded exactly once before model loading.
+struct PreparedAlignInput {
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    window: AlignWindowConfig,
+    known_text: String,
+    samples: Vec<f32>,
+}
+
+fn prepare_align_input(args: &AlignArgs) -> CliResult<PreparedAlignInput> {
+    let (window, _thresholds, known_text) = validate_align_args(args)?;
     let audio_bytes = fs::read(&args.audio)?;
     let samples = load_audio_samples(&args.audio, &audio_bytes)?;
     if samples.is_empty() {
@@ -312,10 +315,28 @@ where
             "audio file contains non-finite samples".into(),
         ));
     }
+    Ok(PreparedAlignInput {
+        window,
+        known_text,
+        samples,
+    })
+}
+
+fn run_align_prepared<F, W>(
+    args: &AlignArgs,
+    global: &Args,
+    prepared: &PreparedAlignInput,
+    writer: W,
+    runner: F,
+) -> CliResult<CommandResult>
+where
+    F: FnOnce(&[f32], &str, Option<&str>, f32, f32) -> WhisperResult<AlignReport>,
+    W: IoWrite,
+{
     let language = args.language.as_deref().map(str::trim);
     let report = runner(
-        &samples,
-        &known_text,
+        &prepared.samples,
+        &prepared.known_text,
         language,
         args.window_secs,
         args.overlap_secs,
@@ -327,7 +348,7 @@ where
             "alignment report failed invariant validation".into(),
         ));
     }
-    write_align_output(&json, args.output.as_deref(), global)?;
+    write_align_output_to(&json, args.output.as_deref(), global, writer)?;
     let result = if code == 0 {
         CommandResult::success(json).with_exit_code(0)
     } else {
@@ -336,23 +357,48 @@ where
     Ok(result)
 }
 
+/// Execute the `align` subcommand with an injected alignment runner.
+///
+/// Validates all CLI arguments and input files once, decodes the audio to
+/// 16 kHz mono finite `f32` samples, invokes `runner`, validates and serializes
+/// the [`AlignReport`] to deterministic JSON, writes the report to `--output`
+/// or stdout, and maps the exit code (`0` = all aligned, `1` = unclear/missing,
+/// `2` = invalid/error).
+pub fn run_align_with_runner<F>(
+    args: &AlignArgs,
+    global: &Args,
+    runner: F,
+) -> CliResult<CommandResult>
+where
+    F: FnOnce(&[f32], &str, Option<&str>, f32, f32) -> WhisperResult<AlignReport>,
+{
+    let prepared = prepare_align_input(args)?;
+    run_align_prepared(args, global, &prepared, io::stdout(), runner)
+}
+
 /// Run the `align` subcommand.
 ///
 /// Requires `--model-path` to point to a readable `.apr` model file, validates
-/// all CLI flags and input preconditions before loading the model, and runs
+/// and loads reference text and audio once before loading the model, and runs
 /// multi-window forced alignment via [`WhisperApr::align_audio_with_language`].
 #[cfg(feature = "std")]
 pub fn run_align(args: &AlignArgs, global: &Args) -> CliResult<CommandResult> {
     let model_path = args.model_path.as_deref().ok_or_else(|| {
         CliError::InvalidArgument("--model-path is required for `whisper-apr align`".into())
     })?;
-    let (win, _thresholds, _known_text) = validate_align_args(args)?;
-    let long_cfg = build_align_long_config(args, win)?;
+    let prepared = prepare_align_input(args)?;
+    let long_cfg = build_align_long_config(args, prepared.window)?;
     let model_bytes = fs::read(model_path)?;
     let model = WhisperApr::load_from_apr(&model_bytes)?;
-    run_align_with_runner(args, global, |samples, known_text, lang, _win_s, _ovl_s| {
-        model.align_audio_with_language(samples, known_text, lang, &long_cfg)
-    })
+    run_align_prepared(
+        args,
+        global,
+        &prepared,
+        io::stdout(),
+        |samples, known_text, lang, _win_s, _ovl_s| {
+            model.align_audio_with_language(samples, known_text, lang, &long_cfg)
+        },
+    )
 }
 
 /// Run the `align` subcommand (requires the `std` feature).
