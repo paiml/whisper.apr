@@ -219,4 +219,38 @@ fn align_audio_multi_window_end_to_end_synthetic_tiny() {
     assert_eq!(report.words.len(), 6);
     assert_eq!(report.words[0].word, "alpha");
     assert_eq!(report.words[5].word, "zeta");
+
+    // words.len() < wins.len() (2 words across 3 windows): must scan all 3 windows.
+    let short_text = model.align_audio(&audio, "alpha beta", &cfg).unwrap();
+    assert!(short_text.validate().is_ok());
+    assert_eq!(short_text.words.len(), 2);
+    assert_eq!(short_text.total_samples, 40_000);
+}
+
+#[test]
+fn stitch_window_reports_refuses_invalid_inputs_and_overlapping_collapse() {
+    let w0 = synthetic_word(0, "alpha", Some(0), Some(1_000), WordState::Aligned);
+    let r0 = synthetic_report(2_000, vec![w0.clone()], vec![]);
+    // Empty reports & zero total_samples.
+    assert!(stitch_window_reports(&[], 2_000).is_err());
+    assert!(stitch_window_reports(&[(0, r0.clone())], 0).is_err());
+    // Header mismatch.
+    let mut bad_hdr = r0.clone();
+    bad_hdr.model_sha256 = "b".repeat(64);
+    assert!(stitch_window_reports(&[(0, r0.clone()), (1_000, bad_hdr)], 4_000).is_err());
+    // Out-of-order & out-of-bounds win_start.
+    assert!(stitch_window_reports(&[(1_000, r0.clone()), (500, r0.clone())], 4_000).is_err());
+    assert!(stitch_window_reports(&[(4_000, r0.clone())], 4_000).is_err());
+    // Inverted ExtraSpan rejected via rep.validate().
+    let bad_extra = synthetic_report(
+        2_000,
+        vec![w0.clone()],
+        vec![ExtraSpan {
+            start_sample: 1_800,
+            end_sample: 1_200,
+        }],
+    );
+    assert!(stitch_window_reports(&[(0, bad_extra)], 2_000).is_err());
+    // Overlapping word collapse (both windows place aligned word at [0, 1000)) refused.
+    assert!(stitch_window_reports(&[(0, r0.clone()), (0, r0)], 2_000).is_err());
 }
