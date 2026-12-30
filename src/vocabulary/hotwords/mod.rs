@@ -30,6 +30,8 @@
 //! ```
 
 #[cfg(test)]
+mod terms_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
