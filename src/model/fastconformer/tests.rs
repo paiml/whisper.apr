@@ -280,15 +280,20 @@ fn fastconformer_block_batchnorm_and_macaron_half_step_match_reference() {
     assert!((out[0] - (h0 - mean) * inv_std).abs() < 1e-4);
     assert!((out[1] - (h1 - mean) * inv_std).abs() < 1e-4);
 
-    // Test 2: Macaron 0.5 FFN scaling — ffn1 adds 0.5 * [2.0, 6.0] = [1.0, 3.0] to [0.0, 0.0].
+    // Test 2: Macaron 0.5 FFN scaling — non-zero input [2.0, 0.0] + 0.5 * [-4.0, 0.0] = [0.0, 0.0].
+    // A buggy 1.0 factor would produce [-2.0, 0.0] -> LayerNorm [-1.0, +1.0] (off by ~1.0).
     let mut bw2 = zero_block_weights(cfg);
-    bw2.ffn1.down_proj.bias = vec![2.0, 6.0];
-    let block2 = FastConformerBlock::from_weights(cfg, bw2).expect("ffn block");
-    let out2 = block2.forward(&[0.0, 0.0], 1).expect("ffn forward");
-    // [1.0, 3.0] -> mean=2, var=1, inv_std=1/sqrt(1+1e-5) -> [-inv_std, +inv_std].
-    let inv = 1.0 / (1.0_f32 + 1e-5).sqrt();
-    assert!((out2[0] + inv).abs() < 1e-4);
-    assert!((out2[1] - inv).abs() < 1e-4);
+    bw2.ffn1.down_proj.bias = vec![-4.0, 0.0];
+    let block2 = FastConformerBlock::from_weights(cfg, bw2).expect("ffn1 block");
+    let out2 = block2.forward(&[2.0, 0.0], 1).expect("ffn1 forward");
+    assert!(out2[0].abs() < 1e-4 && out2[1].abs() < 1e-4);
+
+    // Same non-vacuous 0.5 Macaron check on ffn2.
+    let mut bw3 = zero_block_weights(cfg);
+    bw3.ffn2.down_proj.bias = vec![-4.0, 0.0];
+    let block3 = FastConformerBlock::from_weights(cfg, bw3).expect("ffn2 block");
+    let out3 = block3.forward(&[2.0, 0.0], 1).expect("ffn2 forward");
+    assert!(out3[0].abs() < 1e-4 && out3[1].abs() < 1e-4);
 }
 
 #[test]
@@ -353,11 +358,45 @@ fn encoder_forward_and_from_weights_are_deterministic_and_validated() {
 
     // Wrong layer count rejected.
     let bad_layers = FastConformerEncoderWeights {
-        subsampling: good_sub,
+        subsampling: good_sub.clone(),
         layers: vec![],
         final_norm: unit_ln(2),
     };
     assert!(FastConformerEncoder::from_weights(small_cfg, bad_layers).is_err());
+
+    // NaN weight rejected.
+    let mut nan_sub = good_sub.clone();
+    nan_sub.stage0.weight[0] = f32::NAN;
+    let bad_nan = FastConformerEncoderWeights {
+        subsampling: nan_sub,
+        layers: vec![zero_block_weights(small_cfg)],
+        final_norm: unit_ln(2),
+    };
+    assert!(FastConformerEncoder::from_weights(small_cfg, bad_nan).is_err());
+
+    // Invalid BatchNorm1dWeights (negative running_var and non-positive eps) rejected.
+    let mut neg_var_blk = zero_block_weights(small_cfg);
+    neg_var_blk.conv.batch_norm.running_var = vec![-1.0, 1.0];
+    assert!(FastConformerEncoder::from_weights(
+        small_cfg,
+        FastConformerEncoderWeights {
+            subsampling: good_sub.clone(),
+            layers: vec![neg_var_blk],
+            final_norm: unit_ln(2),
+        }
+    )
+    .is_err());
+    let mut zero_eps_blk = zero_block_weights(small_cfg);
+    zero_eps_blk.conv.batch_norm.eps = 0.0;
+    assert!(FastConformerEncoder::from_weights(
+        small_cfg,
+        FastConformerEncoderWeights {
+            subsampling: good_sub,
+            layers: vec![zero_eps_blk],
+            final_norm: unit_ln(2),
+        }
+    )
+    .is_err());
 }
 
 #[test]

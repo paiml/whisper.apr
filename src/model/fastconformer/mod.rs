@@ -84,6 +84,7 @@ impl FastConformerConfig {
             .ok_or("d_model * ff_mult overflow")?;
         self.d_model
             .checked_mul(2)
+            .and_then(|d2| d2.checked_mul(self.d_model))
             .and_then(|_| self.d_model.checked_mul(self.conv_kernel))
             .and_then(|_| self.d_model.checked_mul(self.d_model))
             .and_then(|_| self.d_model.checked_mul(d_ff))

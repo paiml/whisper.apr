@@ -264,13 +264,18 @@ fn tdt_joint_network_numerical_reference_lora_adapter_and_errors() {
     assert!(TdtLoraAdapter::new(vec![0.0; 4], vec![0.0; 4], 2, 2, 2, -1.0).is_err());
     assert!(TdtLoraAdapter::new(vec![f32::NAN; 4], vec![0.0; 4], 2, 2, 2, 1.0).is_err());
 
-    // Extreme finite inputs causing +Inf + (-Inf) = NaN in hidden sum must return Err (not 0.0!).
-    let id2 = Int4LinearBlock::from_f32(&[1.0, 0.0, 0.0, 1.0], None, 2, 2, 2).unwrap();
+    // Extreme finite inputs causing (+Inf) + (-Inf) = NaN in hidden sum must return Err (not 0.0!).
+    let sum_proj = Int4LinearBlock::from_f32(&[1.0, 1.0, 0.0, 0.0], None, 2, 2, 2).unwrap();
     let out2 = Int4LinearBlock::from_f32(&[1.0, 0.0, 0.0, 1.0], None, 2, 2, 2).unwrap();
-    let extreme_joint = TdtJointNetwork::new(id2.clone(), id2, out2, 1, 1).unwrap();
-    assert!(extreme_joint
-        .forward(&[f32::MAX, 0.0], &[f32::MAX, 0.0], None)
-        .is_err());
+    let enc_h = sum_proj.matvec(&[f32::MAX, f32::MAX]).unwrap();
+    let pred_h = sum_proj.matvec(&[-f32::MAX, -f32::MAX]).unwrap();
+    assert!(enc_h[0].is_infinite() && enc_h[0].is_sign_positive());
+    assert!(pred_h[0].is_infinite() && pred_h[0].is_sign_negative());
+    let extreme_joint = TdtJointNetwork::new(sum_proj.clone(), sum_proj, out2, 1, 1).unwrap();
+    assert_eq!(
+        extreme_joint.forward(&[f32::MAX, f32::MAX], &[-f32::MAX, -f32::MAX], None),
+        Err("non-finite joint hidden activation")
+    );
 }
 
 #[test]
