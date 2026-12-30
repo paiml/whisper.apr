@@ -591,7 +591,7 @@ fn dispatch_rejects_mismatched_backend_output_variant() {
         ) -> Result<TdtDispatchOutput, &'static str> {
             Ok(TdtDispatchOutput::Converted {
                 output_path: PathBuf::from("/tmp/wrong.apr"),
-                tensor_count: 1,
+                num_tensors: 1,
                 quant: TdtQuantMode::Int4Group32,
             })
         }
@@ -602,7 +602,7 @@ fn dispatch_rejects_mismatched_backend_output_variant() {
         ) -> Result<TdtDispatchOutput, &'static str> {
             Ok(TdtDispatchOutput::Converted {
                 output_path: PathBuf::from("/tmp/wrong.apr"),
-                tensor_count: 1,
+                num_tensors: 1,
                 quant: TdtQuantMode::Int4Group32,
             })
         }
