@@ -409,7 +409,7 @@ impl WhisperApr {
     }
 
     /// Chunk size for long audio processing (30 seconds at 16kHz)
-    const CHUNK_SAMPLES: usize = 30 * audio::SAMPLE_RATE as usize; // 480,000 samples
+    pub(crate) const CHUNK_SAMPLES: usize = 30 * audio::SAMPLE_RATE as usize; // 480,000 samples
 
     /// Overlap between chunks (5 seconds at 16kHz)
     const OVERLAP_SAMPLES: usize = 5 * audio::SAMPLE_RATE as usize; // 80,000 samples
@@ -419,7 +419,7 @@ impl WhisperApr {
     /// Only a floor to keep the window loop O(duration) when a decode
     /// degenerates to almost nothing. The sliver it steps over is still at the
     /// head of the next 30s window, so the encoder never stops seeing it.
-    const MIN_ADVANCE_SAMPLES: usize = audio::SAMPLE_RATE as usize; // 16,000 samples
+    pub(crate) const MIN_ADVANCE_SAMPLES: usize = audio::SAMPLE_RATE as usize; // 16,000 samples
 
     /// Maximum subtitle segment duration (seconds) for SRT output
     const MAX_SUBTITLE_SECS: f32 = 10.0;
