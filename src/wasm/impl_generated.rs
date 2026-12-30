@@ -1750,29 +1750,20 @@ impl StreamingSessionWasm {
         self.options = options.into();
     }
 
-    /// Push audio samples and get partial result if available
+    /// Push audio samples and return any completed chunk(s) or partial result
     #[wasm_bindgen(js_name = pushAudio)]
     pub fn push_audio(&mut self, audio: &[f32]) -> Option<PartialTranscriptionResultWasm> {
-        self.processor.push_audio(audio);
-        self.processor.process();
-
-        // Check for partial result
-        if self.processor.has_partial() {
-            if let Some(partial_audio) = self.processor.get_partial() {
-                if let Ok(result) =
-                    self.whisper
-                        .transcribe_partial(&partial_audio, self.options.clone(), false)
-                {
-                    // Deduplicate
-                    if result.text != self.last_partial_text {
-                        self.last_partial_text.clone_from(&result.text);
-                        return Some(result.into());
-                    }
-                }
-            }
-        }
-
-        None
+        let whisper = &self.whisper;
+        let options = &self.options;
+        crate::StreamingSession::push_processor_with_result(
+            &mut self.processor,
+            &mut self.last_partial_text,
+            audio,
+            |chunk, is_final| whisper.transcribe_partial(chunk, options.clone(), is_final),
+        )
+        .ok()
+        .flatten()
+        .map(Into::into)
     }
 
     /// Check if a complete chunk is ready
@@ -1837,16 +1828,16 @@ impl StreamingSessionWasm {
     /// Flush any remaining audio and get final result
     #[wasm_bindgen]
     pub fn flush(&mut self) -> Option<PartialTranscriptionResultWasm> {
-        if let Some(chunk) = self.processor.flush() {
-            if let Ok(result) = self
-                .whisper
-                .transcribe_partial(&chunk, self.options.clone(), true)
-            {
-                self.last_partial_text.clear();
-                return Some(result.into());
-            }
-        }
-        None
+        let whisper = &self.whisper;
+        let options = &self.options;
+        crate::StreamingSession::flush_processor_with_result(
+            &mut self.processor,
+            &mut self.last_partial_text,
+            |chunk, is_final| whisper.transcribe_partial(chunk, options.clone(), is_final),
+        )
+        .ok()
+        .flatten()
+        .map(Into::into)
     }
 
     /// Reset the session

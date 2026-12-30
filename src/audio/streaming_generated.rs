@@ -368,6 +368,10 @@ pub struct StreamingProcessor {
     chunk_buffer: Vec<f32>,
     /// Overlap buffer (last N samples of previous chunk)
     overlap_buffer: Vec<f32>,
+    /// Pre-trigger lookback buffer retaining audio prior to speech onset
+    pre_trigger_buffer: Vec<f32>,
+    /// Maximum capacity of the pre-trigger lookback buffer in samples
+    pre_trigger_capacity: usize,
     /// Current processor state
     state: ProcessorState,
     /// Previous state (for detecting transitions)
@@ -412,9 +416,18 @@ impl StreamingProcessor {
         };
         let vad = VoiceActivityDetector::new(vad_config);
 
-        let chunk_capacity = config.chunk_samples() + config.overlap_samples();
+        let chunk_capacity = config
+            .chunk_samples()
+            .saturating_add(config.overlap_samples());
         let partial_threshold_samples =
             (DEFAULT_PARTIAL_THRESHOLD_SECS * config.output_sample_rate as f32) as usize;
+        let frame_samples = (0.030 * config.output_sample_rate as f32) as usize;
+        let onset_frames = (config.min_speech_duration_ms as usize / 30)
+            .saturating_add(vad.config().min_speech_frames)
+            .saturating_add(4);
+        let pre_trigger_capacity = onset_frames
+            .saturating_mul(frame_samples)
+            .min(config.chunk_samples());
 
         Self {
             config,
@@ -423,6 +436,8 @@ impl StreamingProcessor {
             vad,
             chunk_buffer: Vec::with_capacity(chunk_capacity),
             overlap_buffer: Vec::new(),
+            pre_trigger_buffer: Vec::with_capacity(pre_trigger_capacity),
+            pre_trigger_capacity,
             state: ProcessorState::WaitingForSpeech,
             prev_state: ProcessorState::WaitingForSpeech,
             speech_frames: 0,
@@ -469,6 +484,18 @@ impl StreamingProcessor {
     pub fn has_chunk(&self) -> bool {
         self.state == ProcessorState::ChunkReady
             || self.chunk_buffer.len() >= self.config.chunk_samples()
+    }
+
+    /// Get available write space in the input ring buffer (in samples)
+    #[must_use]
+    pub fn input_available_write(&self) -> usize {
+        self.input_buffer.available_write()
+    }
+
+    /// Get configured pre-trigger lookback capacity (in samples)
+    #[must_use]
+    pub const fn pre_trigger_capacity(&self) -> usize {
+        self.pre_trigger_capacity
     }
 
     // =========================================================================
@@ -682,8 +709,14 @@ impl StreamingProcessor {
 
     /// Process buffered audio and update state
     ///
-    /// Call this regularly (e.g., every 100ms) to process accumulated audio
+    /// Call this regularly (e.g., every 100ms) to process accumulated audio.
+    /// Stops as soon as a chunk becomes ready, leaving any remaining unread
+    /// samples in the input buffer for subsequent calls.
     pub fn process(&mut self) {
+        if self.is_paused_for_consumer() {
+            return;
+        }
+
         // Read available samples from ring buffer
         let available = self.input_buffer.available_read();
         if available == 0 {
@@ -692,45 +725,139 @@ impl StreamingProcessor {
 
         // Process in small frames for VAD (30ms = 480 samples at 16kHz)
         let frame_size = (0.030 * self.config.input_sample_rate as f32) as usize;
+        if frame_size == 0 {
+            return;
+        }
         let mut input_frame = vec![0.0; frame_size];
 
         while self.input_buffer.available_read() >= frame_size {
+            if self.is_paused_for_consumer() {
+                break;
+            }
+
             let read = self.input_buffer.read(&mut input_frame);
             if read < frame_size {
                 break;
             }
 
-            // Resample if needed
-            let resampled = if let Some(ref resampler) = self.resampler {
-                match resampler.resample(&input_frame) {
-                    Ok(samples) => samples,
-                    Err(_) => continue,
-                }
-            } else {
-                input_frame.clone()
+            let Some(resampled) = self.resample_frame(&input_frame) else {
+                continue;
             };
 
-            // VAD check using process_frame
-            let is_speech = if self.config.enable_vad {
-                // Process through VAD and check for speech events
-                let event = self.vad.process_frame(&resampled);
-                matches!(
-                    event,
-                    crate::vad::VadEvent::SpeechStart | crate::vad::VadEvent::Continue
-                ) && self.vad.state() == crate::vad::VadState::Speech
-            } else {
-                true
-            };
-
+            let is_speech = self.detect_speech_frame(&resampled);
             self.update_state(is_speech, &resampled);
+        }
+    }
+
+    /// Returns true when the processor must pause draining input until the consumer acts
+    const fn is_paused_for_consumer(&self) -> bool {
+        matches!(
+            self.state,
+            ProcessorState::ChunkReady | ProcessorState::Processing | ProcessorState::Error
+        )
+    }
+
+    /// Resample an input frame to the output sample rate if configured
+    fn resample_frame(&self, input_frame: &[f32]) -> Option<Vec<f32>> {
+        if let Some(ref resampler) = self.resampler {
+            resampler.resample(input_frame).ok()
+        } else {
+            Some(input_frame.to_vec())
+        }
+    }
+
+    /// Run VAD on a frame (or pass through when VAD is disabled)
+    fn detect_speech_frame(&mut self, resampled: &[f32]) -> bool {
+        if !self.config.enable_vad {
+            return true;
+        }
+        let event = self.vad.process_frame(resampled);
+        matches!(
+            event,
+            crate::vad::VadEvent::SpeechStart | crate::vad::VadEvent::Continue
+        ) && self.vad.state() == crate::vad::VadState::Speech
+    }
+
+    /// Append samples to the bounded pre-trigger lookback buffer
+    fn push_pre_trigger(&mut self, samples: &[f32]) {
+        if self.pre_trigger_capacity == 0 {
+            return;
+        }
+        self.pre_trigger_buffer.extend_from_slice(samples);
+        if self.pre_trigger_buffer.len() > self.pre_trigger_capacity {
+            let excess = self.pre_trigger_buffer.len() - self.pre_trigger_capacity;
+            self.pre_trigger_buffer.drain(..excess);
+        }
+    }
+
+    /// Mark the current chunk buffer as ready and emit `ChunkReady`
+    fn mark_chunk_ready(&mut self) {
+        self.state = ProcessorState::ChunkReady;
+        let duration = self.chunk_buffer.len() as f32 / self.config.output_sample_rate as f32;
+        self.emit_event(StreamingEvent::ChunkReady {
+            duration_secs: duration,
+        });
+    }
+
+    /// Handle incoming samples while in `WaitingForSpeech`
+    fn handle_waiting_for_speech(&mut self, is_speech: bool, samples: &[f32]) {
+        if is_speech && self.speech_frames >= self.min_speech_frames() {
+            self.state = ProcessorState::AccumulatingSpeech;
+            // Start with overlap from previous chunk + pre-trigger onset lookback + current frame
+            self.chunk_buffer.clear();
+            self.chunk_buffer.extend(&self.overlap_buffer);
+            self.chunk_buffer
+                .extend_from_slice(&self.pre_trigger_buffer);
+            self.pre_trigger_buffer.clear();
+            self.chunk_buffer.extend_from_slice(samples);
+            self.last_partial_position = 0;
+
+            // Emit speech start event (WAPR-100)
+            self.emit_event(StreamingEvent::SpeechStart);
+
+            if self.chunk_buffer.len() >= self.config.chunk_samples() {
+                self.mark_chunk_ready();
+            }
+        } else {
+            self.push_pre_trigger(samples);
+        }
+    }
+
+    /// Handle incoming samples while in `AccumulatingSpeech`
+    fn handle_accumulating_speech(&mut self, is_speech: bool, samples: &[f32]) {
+        self.chunk_buffer.extend_from_slice(samples);
+
+        // Check for partial result threshold (WAPR-100)
+        if self.chunk_buffer.len() >= self.partial_threshold_samples
+            && self.chunk_buffer.len() > self.last_partial_position
+            && self.last_partial_position == 0
+        {
+            self.emit_event(StreamingEvent::PartialReady {
+                accumulated_samples: self.chunk_buffer.len(),
+                duration_secs: self.partial_duration(),
+            });
+        }
+
+        // Check if chunk is complete
+        if self.chunk_buffer.len() >= self.config.chunk_samples() {
+            self.mark_chunk_ready();
+        }
+        // Or if we hit extended silence (end of utterance)
+        else if !is_speech && self.silence_frames >= self.max_silence_frames() {
+            self.emit_event(StreamingEvent::SpeechEnd);
+
+            // Preserve all detected speech regardless of utterance length
+            if !self.chunk_buffer.is_empty() {
+                self.mark_chunk_ready();
+            } else {
+                self.state = ProcessorState::WaitingForSpeech;
+                self.last_partial_position = 0;
+            }
         }
     }
 
     /// Update internal state based on VAD result
     fn update_state(&mut self, is_speech: bool, samples: &[f32]) {
-        let prev_speech_frames = self.speech_frames;
-        let prev_silence_frames = self.silence_frames;
-
         if is_speech {
             self.speech_frames += 1;
             self.silence_frames = 0;
@@ -745,62 +872,10 @@ impl StreamingProcessor {
         // State machine
         match self.state {
             ProcessorState::WaitingForSpeech => {
-                if is_speech && self.speech_frames >= self.min_speech_frames() {
-                    self.state = ProcessorState::AccumulatingSpeech;
-                    // Start with overlap from previous chunk
-                    self.chunk_buffer.clear();
-                    self.chunk_buffer.extend(&self.overlap_buffer);
-                    self.chunk_buffer.extend_from_slice(samples);
-                    self.last_partial_position = 0;
-
-                    // Emit speech start event (WAPR-100)
-                    self.emit_event(StreamingEvent::SpeechStart);
-                }
+                self.handle_waiting_for_speech(is_speech, samples);
             }
             ProcessorState::AccumulatingSpeech => {
-                self.chunk_buffer.extend_from_slice(samples);
-
-                // Check for partial result threshold (WAPR-100)
-                if self.chunk_buffer.len() >= self.partial_threshold_samples
-                    && self.chunk_buffer.len() > self.last_partial_position
-                    && self.last_partial_position == 0
-                {
-                    // First partial result ready
-                    self.emit_event(StreamingEvent::PartialReady {
-                        accumulated_samples: self.chunk_buffer.len(),
-                        duration_secs: self.partial_duration(),
-                    });
-                }
-
-                // Check if chunk is complete
-                if self.chunk_buffer.len() >= self.config.chunk_samples() {
-                    self.state = ProcessorState::ChunkReady;
-                    let duration =
-                        self.chunk_buffer.len() as f32 / self.config.output_sample_rate as f32;
-                    self.emit_event(StreamingEvent::ChunkReady {
-                        duration_secs: duration,
-                    });
-                }
-                // Or if we hit extended silence (end of utterance)
-                else if !is_speech && self.silence_frames >= self.max_silence_frames() {
-                    // Emit speech end event
-                    self.emit_event(StreamingEvent::SpeechEnd);
-
-                    // Partial chunk is ready
-                    if self.chunk_buffer.len() >= self.config.overlap_samples() * 2 {
-                        self.state = ProcessorState::ChunkReady;
-                        let duration =
-                            self.chunk_buffer.len() as f32 / self.config.output_sample_rate as f32;
-                        self.emit_event(StreamingEvent::ChunkReady {
-                            duration_secs: duration,
-                        });
-                    } else {
-                        // Too short, discard and wait for more speech
-                        self.state = ProcessorState::WaitingForSpeech;
-                        self.chunk_buffer.clear();
-                        self.last_partial_position = 0;
-                    }
-                }
+                self.handle_accumulating_speech(is_speech, samples);
             }
             ProcessorState::PartialResultReady => {
                 // Continue accumulating while partial is being processed
@@ -808,22 +883,13 @@ impl StreamingProcessor {
 
                 // Check if full chunk is now ready
                 if self.chunk_buffer.len() >= self.config.chunk_samples() {
-                    self.state = ProcessorState::ChunkReady;
-                    let duration =
-                        self.chunk_buffer.len() as f32 / self.config.output_sample_rate as f32;
-                    self.emit_event(StreamingEvent::ChunkReady {
-                        duration_secs: duration,
-                    });
+                    self.mark_chunk_ready();
                 }
             }
             ProcessorState::ChunkReady | ProcessorState::Processing | ProcessorState::Error => {
                 // Waiting for chunk to be consumed / processing to complete / error recovery
             }
         }
-
-        // Suppress unused variable warnings
-        let _ = prev_speech_frames;
-        let _ = prev_silence_frames;
     }
 
     /// Get minimum speech frames to trigger accumulation
@@ -869,35 +935,49 @@ impl StreamingProcessor {
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.last_partial_position = 0;
+        self.pre_trigger_buffer.clear();
 
         Some(chunk)
     }
 
     /// Force flush any accumulated audio as a chunk
     ///
-    /// Useful for end-of-stream processing
+    /// Processes any remaining buffered input audio first, then returns all
+    /// accumulated speech (including short utterances) padded to chunk size.
+    /// Returns `None` when no speech was buffered (e.g., pure silence).
     pub fn flush(&mut self) -> Option<Vec<f32>> {
-        if self.chunk_buffer.is_empty() {
-            return None;
-        }
-
-        // Process any remaining buffered audio
+        // Process any remaining buffered audio first
         self.process();
 
-        // Pad to minimum size (overlap * 2)
-        let min_size = self.config.overlap_samples() * 2;
-        if self.chunk_buffer.len() < min_size {
+        // If speech was detected in pre-trigger lookback before reaching
+        // min_speech_frames, preserve it instead of dropping the short utterance.
+        if self.chunk_buffer.is_empty()
+            && self.speech_frames > 0
+            && !self.pre_trigger_buffer.is_empty()
+        {
+            self.chunk_buffer.extend(&self.overlap_buffer);
+            self.chunk_buffer
+                .extend_from_slice(&self.pre_trigger_buffer);
+        }
+
+        if self.chunk_buffer.is_empty() {
+            self.pre_trigger_buffer.clear();
             return None;
         }
 
-        // Pad to full chunk size
+        // Pad to full chunk size without truncating longer buffers
         let target_size = self.config.chunk_samples();
-        self.chunk_buffer.resize(target_size, 0.0);
+        if self.chunk_buffer.len() < target_size {
+            self.chunk_buffer.resize(target_size, 0.0);
+        }
 
         let chunk = core::mem::take(&mut self.chunk_buffer);
         self.prev_state = self.state;
         self.state = ProcessorState::WaitingForSpeech;
         self.overlap_buffer.clear();
+        self.pre_trigger_buffer.clear();
+        self.speech_frames = 0;
+        self.silence_frames = 0;
         self.last_partial_position = 0;
 
         Some(chunk)
@@ -908,6 +988,8 @@ impl StreamingProcessor {
         self.input_buffer.clear();
         self.chunk_buffer.clear();
         self.overlap_buffer.clear();
+        self.pre_trigger_buffer.clear();
+        self.vad.reset();
         self.prev_state = self.state;
         self.state = ProcessorState::WaitingForSpeech;
         self.speech_frames = 0;
@@ -1316,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn test_update_state_short_segment_discarded() {
+    fn test_update_state_short_segment_preserved() {
         let config = StreamingConfig {
             input_sample_rate: 16000,
             output_sample_rate: 16000,
@@ -1326,17 +1408,16 @@ mod tests {
         };
         let mut processor = StreamingProcessor::new(config);
 
-        // Set up as if we're accumulating speech with very little audio
+        // Short detected speech (< 2s) must be preserved on pause, not discarded
         processor.state = ProcessorState::AccumulatingSpeech;
-        processor.chunk_buffer = vec![0.1; 100]; // Very short
+        processor.chunk_buffer = vec![0.1; 16000]; // 1s utterance (< overlap * 2)
         processor.silence_frames = 50; // Extended silence
 
         let samples = vec![0.0; 320];
         processor.update_state(false, &samples);
 
-        // Should go back to waiting (too short to be a valid chunk)
-        assert_eq!(processor.state(), ProcessorState::WaitingForSpeech);
-        assert!(processor.chunk_buffer.is_empty());
+        assert_eq!(processor.state(), ProcessorState::ChunkReady);
+        assert!(!processor.chunk_buffer.is_empty());
     }
 
     #[test]
@@ -1454,21 +1535,22 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_too_short() {
+    fn test_flush_short_speech_preserved() {
         let config = StreamingConfig {
             input_sample_rate: 16000,
             output_sample_rate: 16000,
             chunk_duration: 0.1,
-            chunk_overlap: 0.05, // 800 samples, so need > 1600
+            chunk_overlap: 0.05, // 800 samples (overlap * 2 = 1600)
             ..Default::default()
         };
         let mut processor = StreamingProcessor::new(config);
 
-        // Too little data
+        // Short detected speech (< overlap * 2) must still flush
         processor.chunk_buffer = vec![0.1; 100];
 
         let flushed = processor.flush();
-        assert!(flushed.is_none());
+        assert!(flushed.is_some());
+        assert_eq!(flushed.expect("flushed chunk").len(), 1600);
     }
 
     // =========================================================================

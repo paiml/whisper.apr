@@ -42,6 +42,10 @@ pub use config::{SilenceConfig, VadConfig};
 pub use models::{SpeechSegment, VadEvent, VadState};
 pub use silence::{SilenceDetector, SilenceSegment};
 
+/// Minimum adaptive noise floor to prevent digital silence from collapsing
+/// the energy threshold to zero.
+const MIN_NOISE_FLOOR: f32 = 0.0001;
+
 /// Voice Activity Detector
 #[derive(Debug, Clone)]
 pub struct VoiceActivityDetector {
@@ -156,16 +160,11 @@ impl VoiceActivityDetector {
         let energy = Self::frame_energy(frame);
         let zcr = Self::zero_crossing_rate(frame);
 
-        // Update noise floor (only during silence)
-        if self.state == VadState::Silence {
-            self.noise_floor = self
-                .config
-                .smoothing
-                .mul_add(self.noise_floor, (1.0 - self.config.smoothing) * energy);
-        }
-
-        // Determine if frame contains speech
+        // Determine if frame contains speech BEFORE updating noise floor
         let is_speech = self.is_speech_frame(energy, zcr);
+
+        // Adapt noise floor only on non-speech frames below threshold
+        self.update_noise_floor(energy, is_speech);
 
         // State machine
         match self.state {
@@ -206,22 +205,61 @@ impl VoiceActivityDetector {
         }
     }
 
+    /// Update adaptive noise floor on non-speech frames whose energy is not above threshold
+    fn update_noise_floor(&mut self, energy: f32, is_speech: bool) {
+        if self.state != VadState::Silence || is_speech || !energy.is_finite() {
+            return;
+        }
+        let threshold = self.noise_floor * self.config.energy_threshold;
+        if energy > threshold {
+            return;
+        }
+        let updated = self
+            .config
+            .smoothing
+            .mul_add(self.noise_floor, (1.0 - self.config.smoothing) * energy);
+        if updated.is_finite() {
+            self.noise_floor = if updated < MIN_NOISE_FLOOR {
+                MIN_NOISE_FLOOR
+            } else {
+                updated
+            };
+        }
+    }
+
     /// Check if a frame is speech based on features
     pub(crate) fn is_speech_frame(&self, energy: f32, zcr: f32) -> bool {
+        if !energy.is_finite() || !zcr.is_finite() {
+            return false;
+        }
+
         // Energy above threshold
         let energy_above = energy > self.noise_floor * self.config.energy_threshold;
 
-        // ZCR in typical speech range (not too high like noise, not too low)
-        let zcr_in_range = zcr > 0.05 && zcr < self.config.zcr_threshold;
+        // Reject pure DC (zcr == 0.0) and high-frequency hiss/noise (zcr >= zcr_threshold),
+        // while allowing voiced speech whose fundamental frequency has low ZCR (< 0.05).
+        let zcr_in_range = zcr > 0.0 && zcr < self.config.zcr_threshold;
 
-        // Both conditions must be met for robust detection
         energy_above && zcr_in_range
     }
 
     /// Calculate frame energy (RMS)
     pub(crate) fn frame_energy(frame: &[f32]) -> f32 {
-        let sum: f32 = frame.iter().map(|&x| x * x).sum();
-        (sum / frame.len() as f32).sqrt()
+        if frame.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = frame
+            .iter()
+            .copied()
+            .filter(|x| x.is_finite())
+            .map(|x| x * x)
+            .sum();
+        let mean = sum / frame.len() as f32;
+        if mean.is_finite() && mean > 0.0 {
+            mean.sqrt()
+        } else {
+            0.0
+        }
     }
 
     /// Calculate zero-crossing rate
