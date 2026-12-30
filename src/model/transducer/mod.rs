@@ -157,7 +157,7 @@ fn apply_bias(
     emitted: &[u32],
     hook: &mut dyn FnMut(&mut [f32], &[u32]),
 ) {
-    let original = Vec::from(logits);
+    let original = logits.to_vec();
     hook(logits, emitted);
     for (idx, (slot, &orig)) in logits.iter_mut().zip(&original).enumerate() {
         if idx == blank_idx {
