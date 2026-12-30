@@ -28,6 +28,8 @@ pub mod processors;
 mod streaming;
 #[cfg(feature = "std")]
 pub mod tdt_lora;
+#[cfg(feature = "std")]
+pub mod tdt_trainer;
 
 pub use beam::{BeamSearchDecoder, Hypothesis};
 pub use greedy::GreedyDecoder;
