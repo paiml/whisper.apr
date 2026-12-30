@@ -127,3 +127,147 @@ fn lstm_predictor_state_evolution_and_finite_outputs() {
     // Out-of-range token ID must be rejected.
     assert!(predictor.step(8, &init).is_err());
 }
+
+#[test]
+fn tdt_joint_network_lora_additive_residual_exact_equality() {
+    let enc_dim = 8;
+    let pred_dim = 8;
+    let joint_dim = 12;
+    let vocab_size = 6;
+    let num_durations = 5;
+    let total_out = vocab_size + num_durations;
+
+    let enc_proj = Int4LinearBlock::from_f32(
+        &deterministic_weights(joint_dim * enc_dim, 1, 0.5),
+        None,
+        joint_dim,
+        enc_dim,
+        4,
+    )
+    .expect("enc_proj");
+    let pred_proj = Int4LinearBlock::from_f32(
+        &deterministic_weights(joint_dim * pred_dim, 2, 0.5),
+        None,
+        joint_dim,
+        pred_dim,
+        4,
+    )
+    .expect("pred_proj");
+    let out_proj = Int4LinearBlock::from_f32(
+        &deterministic_weights(total_out * joint_dim, 3, 0.5),
+        Some(&deterministic_weights(total_out, 4, 0.2)),
+        total_out,
+        joint_dim,
+        4,
+    )
+    .expect("out_proj");
+    let joint =
+        TdtJointNetwork::new(enc_proj, pred_proj, out_proj, vocab_size, num_durations).expect("jn");
+
+    let enc_frame = deterministic_weights(enc_dim, 5, 0.6);
+    let pred_out = deterministic_weights(pred_dim, 6, 0.6);
+    let zero_delta = vec![0.0_f32; total_out];
+
+    let (tok_none, dur_none) = joint.forward(&enc_frame, &pred_out, None).expect("no lora");
+    let (tok_zero, dur_zero) = joint
+        .forward(&enc_frame, &pred_out, Some(&zero_delta))
+        .expect("zero lora");
+    assert_eq!(tok_none, tok_zero);
+    assert_eq!(dur_none, dur_zero);
+
+    let mut nonzero_delta = vec![0.0_f32; total_out];
+    nonzero_delta[2] = 1.5;
+    nonzero_delta[vocab_size + 3] = -0.75;
+    let (tok_adj, dur_adj) = joint
+        .forward(&enc_frame, &pred_out, Some(&nonzero_delta))
+        .expect("nonzero lora");
+    assert!((tok_adj[2] - (tok_none[2] + 1.5)).abs() < 1e-6);
+    assert!((dur_adj[3] - (dur_none[3] - 0.75)).abs() < 1e-6);
+    assert!(joint
+        .forward(&enc_frame, &pred_out, Some(&[0.0; 2]))
+        .is_err());
+}
+
+#[test]
+fn end_to_end_predictor_joint_decode_greedy() {
+    let vocab_size = 6;
+    let blank_id = 5_u32;
+    let num_durations = 5;
+    let enc_dim = 4;
+    let pred_dim = 4;
+    let joint_dim = 4;
+    let total_out = vocab_size + num_durations;
+
+    let predictor = build_two_layer_predictor(vocab_size, 4, pred_dim, 4);
+    let enc_proj = Int4LinearBlock::from_f32(
+        &deterministic_weights(joint_dim * enc_dim, 21, 0.2),
+        None,
+        joint_dim,
+        enc_dim,
+        4,
+    )
+    .expect("enc_proj");
+    let pred_proj = Int4LinearBlock::from_f32(
+        &deterministic_weights(joint_dim * pred_dim, 23, 0.2),
+        None,
+        joint_dim,
+        pred_dim,
+        4,
+    )
+    .expect("pred_proj");
+    // Bias joint output strongly toward non-blank token 2 with duration index 2 (d=2).
+    let mut out_bias = vec![-2.0_f32; total_out];
+    out_bias[2] = 6.0;
+    out_bias[vocab_size + 2] = 6.0;
+    let out_proj = Int4LinearBlock::from_f32(
+        &deterministic_weights(total_out * joint_dim, 29, 0.05),
+        Some(&out_bias),
+        total_out,
+        joint_dim,
+        4,
+    )
+    .expect("out_proj");
+    let joint = TdtJointNetwork::new(enc_proj, pred_proj, out_proj, vocab_size, num_durations)
+        .expect("joint");
+
+    let config = TransducerConfig {
+        vocab_size,
+        blank_id,
+        durations: vec![0, 1, 2, 3, 4],
+        max_symbols_per_step: 4,
+        frame_shift_secs: 0.08,
+        max_hotword_bias: 5.0,
+    };
+    let enc_frames: Vec<Vec<f32>> = (0..6)
+        .map(|frame| deterministic_weights(enc_dim, frame + 1, 0.3))
+        .collect();
+
+    let mut pred_state = predictor.init_state();
+    let (mut pred_out, next_state) = predictor.step(blank_id, &pred_state).expect("bos step");
+    pred_state = next_state;
+    let mut last_emitted_len = 0_usize;
+
+    let tokens = TdtDecoder::decode_greedy(
+        &config,
+        enc_frames.len(),
+        |frame, emitted| {
+            if emitted.len() > last_emitted_len {
+                let last_tok = *emitted.last().expect("emitted non-empty");
+                let (new_out, new_state) = predictor.step(last_tok, &pred_state)?;
+                pred_out = new_out;
+                pred_state = new_state;
+                last_emitted_len = emitted.len();
+            }
+            joint.forward(&enc_frames[frame], &pred_out, None)
+        },
+        None,
+    )
+    .expect("end-to-end greedy TDT decode");
+
+    // 6 frames with d=2 skips -> frames 0, 2, 4 -> 3 emitted tokens of id 2.
+    assert_eq!(tokens.len(), 3);
+    assert!(tokens.iter().all(|tok| tok.token_id == 2));
+    assert_eq!((tokens[0].start_frame, tokens[0].end_frame), (0, 2));
+    assert_eq!((tokens[1].start_frame, tokens[1].end_frame), (2, 4));
+    assert_eq!((tokens[2].start_frame, tokens[2].end_frame), (4, 6));
+}
