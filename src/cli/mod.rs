@@ -31,6 +31,8 @@ pub mod model_loader;
 pub mod output;
 pub mod parity;
 pub mod scoreboard;
+#[cfg(feature = "std")]
+pub mod tdt_cmd;
 pub(crate) mod transcribe_options;
 
 pub use args::{Args, Command};
