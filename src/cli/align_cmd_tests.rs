@@ -774,12 +774,42 @@ fn write_align_output_to_emits_json_even_with_quiet_and_normalizes_newline() {
     );
 
     let out_path = dir.path().join("report.json");
-    write_align_output_to(raw_json, Some(&out_path), &quiet_global, Vec::new())
-        .expect("file output write must succeed");
+    let mut file_stdout_buf = Vec::new();
+    write_align_output_to(
+        raw_json,
+        Some(&out_path),
+        &quiet_global,
+        &mut file_stdout_buf,
+    )
+    .expect("file output write must succeed");
+    assert!(
+        file_stdout_buf.is_empty(),
+        "--output must write 0 bytes to stdout"
+    );
     assert_eq!(
         fs::read_to_string(&out_path).expect("read output"),
         "{\"ok\":true}\n",
         "--output must match stdout single-newline normalization"
+    );
+
+    let mut verbose_global = loud_global;
+    verbose_global.verbose = true;
+    let out_path_verbose = dir.path().join("report_verbose.json");
+    let mut verbose_stdout_buf = Vec::new();
+    write_align_output_to(
+        raw_json,
+        Some(&out_path_verbose),
+        &verbose_global,
+        &mut verbose_stdout_buf,
+    )
+    .expect("verbose file output write must succeed");
+    assert!(
+        verbose_stdout_buf.is_empty(),
+        "verbose --output must keep stdout empty (diagnostics go to stderr)"
+    );
+    assert_eq!(
+        fs::read_to_string(&out_path_verbose).expect("read verbose output"),
+        "{\"ok\":true}\n"
     );
 }
 
