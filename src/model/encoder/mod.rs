@@ -715,14 +715,14 @@ impl Encoder {
         if let Some(ref mut frontend) = self.conv_frontend {
             frontend.finalize_weights();
         }
-        #[cfg(feature = "parallel")]
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         {
             use rayon::prelude::*;
             self.blocks
                 .par_iter_mut()
                 .for_each(EncoderBlock::finalize_weights);
         }
-        #[cfg(not(feature = "parallel"))]
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         for block in &mut self.blocks {
             block.finalize_weights();
         }
