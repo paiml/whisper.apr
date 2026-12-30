@@ -9,6 +9,7 @@ mod encoder;
 pub mod lfm2;
 pub mod moonshine;
 pub mod quantized;
+pub mod transducer;
 
 pub use attention::{
     flash_attention, flash_attention_simd, FlashAttentionConfig, LinearWeights, MultiHeadAttention,

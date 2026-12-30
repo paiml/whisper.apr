@@ -1,0 +1,112 @@
+metadata:
+  kind: specification
+  version: "1.0.0"
+  author: "Sovereign AI Stack"
+  description: "Pure-Rust per-speaker Transducer LoRA and STE INT4 QAT fine-tuning contract: zero-init identity at step 0, finite log-space TDT forward-backward gradients, STE INT4 QAT quantization bounds, and strict per-speaker adapter isolation"
+  crate: "whisper-apr"
+  references:
+    - "docs/specifications/WAPR-TDT-001-transducer-and-speaker-lora.md"
+    - "whisper.apr issue #249 (pure-Rust per-speaker LoRA fine-tuning WAPR-TDT-002)"
+    - "Hu et al. (2022) LoRA: Low-Rank Adaptation of Large Language Models"
+    - "Graves (2012) Sequence Transduction with Recurrent Neural Networks"
+    - "Xu et al. (2023) Efficient Sequence Transduction by Jointly Predicting Tokens and Durations"
+
+equations:
+  lora_zero_init_identity:
+    id: PV-TDT-LORA-001
+    formula: "y = (W + (alpha / r) * B * A) x; at step 0, B = 0 => y == W x"
+    domain: "W in R^{d_out x d_in}, A in R^{r x d_in}, B in R^{d_out x r}, r in [8, 16], alpha > 0"
+    codomain: "y in R^{d_out}"
+    invariants:
+      - "At initialization (step 0), B is identically zero so (alpha / r) * B * A == 0"
+      - "Forward pass with freshly initialized adapter produces bit-identical logits to base model"
+      - "Base weight matrix W is never mutated in place during training or inference"
+  tdt_logspace_forward_backward:
+    id: PV-TDT-LORA-002
+    formula: "L = -alpha(T, U) = -beta(0, 0), computed via logsumexp over blank transitions (t, u) -> (t + d, u) for d in D \\ {0} and label transitions (t, u) -> (t + d, u + 1) for d in D"
+    domain: "joint log-probs in R^{T x (U+1) x (V + |D|)}, target tokens y[1..U] with y_u != blank_id, T >= 1, U >= 0"
+    codomain: "loss L in [0, +inf), gradients dL/dlogits finite in R^{T x (U+1) x (V + |D|)}"
+    invariants:
+      - "All alpha(t, u) and beta(t, u) recurrences execute in log-space with max-shifted logsumexp"
+      - "Forward and backward total log-likelihoods agree: |alpha(T, U) - beta(0, 0)| <= 1e-4 * (1 + |alpha(T, U)|)"
+      - "Loss L >= 0 and every element of dL/dlogits is finite (no NaN, no Inf)"
+  ste_int4_qat_bound:
+    id: PV-TDT-LORA-003
+    formula: "q(w) = clamp(round(w / s), -8, 7) * s; dq/dw = 1 if -8*s <= w <= 7*s else 0"
+    domain: "w in R, group scale s = max(|w_group|) / 7.0 > 0"
+    codomain: "q(w) in [-8*s, 7*s], grad_in in R"
+    invariants:
+      - "Every fake-quantized weight satisfies -8 * s <= q(w) <= 7 * s"
+      - "Straight-through estimator gradient satisfies |grad_in| <= |grad_out| elementwise"
+      - "Zero-scale groups (all-zero block) map cleanly to 0.0 without division by zero or NaN"
+  speaker_adapter_isolation:
+    id: PV-TDT-LORA-004
+    formula: "lessons(train_s) ∩ lessons(dev_s) = ∅, lessons(train_s) ∩ lessons(holdout_s) = ∅, lessons(dev_s) ∩ lessons(holdout_s) = ∅, and forall s1 != s2: dataset(s1) ∩ dataset(s2) = ∅"
+    domain: "speaker profile s, lesson-grouped 80/10/10 split, unmerged sidecar <speaker>.lora"
+    codomain: "isolated per-speaker sidecar artifact with immutable base .apr digest"
+    invariants:
+      - "No recording/lesson ID appears in more than one of train, dev, or frozen holdout"
+      - "Speaker A's audio and transcripts never enter Speaker B's adapter training or evaluation"
+      - "Loading or unloading <speaker>.lora leaves base .apr weights and BLAKE3 digest unchanged"
+
+proof_obligations:
+  - type: identity
+    property: "Zero-init LoRA preserves base model outputs exactly at step 0"
+    formal: "B == 0 implies forall x: lora_forward(W, A, B, x) == base_forward(W, x)"
+    applies_to: all
+  - type: finiteness
+    property: "Log-space TDT forward-backward produces finite loss and gradients"
+    formal: "forall finite logits: is_finite(L) and L >= 0 and forall i: is_finite(grad[i]) and |L_fwd - L_bwd| <= 1e-4 * (1 + |L_fwd|)"
+    applies_to: all
+  - type: bound
+    property: "STE INT4 QAT outputs stay in symmetric 4-bit signed range with bounded gradient"
+    formal: "forall w, s > 0: -8 * s <= fake_quant_int4(w, s) <= 7 * s and |ste_grad(g, w, s)| <= |g|"
+    applies_to: all
+  - type: isolation
+    property: "Per-speaker adapters and lesson-grouped 80/10/10 splits are strictly disjoint"
+    formal: "disjoint(train_s, dev_s, holdout_s) and (s1 != s2 => disjoint(data(s1), data(s2))) and base_digest_after == base_digest_before"
+    applies_to: all
+
+falsification_tests:
+  - id: FALSIFY-TDT-LORA-001
+    rule: "Zero-init LoRA identity at step 0"
+    prediction: "verified"
+    test: "lora_zero_init_produces_bit_identical_logits_to_base"
+    if_fails: "Non-zero B initialization or scaling bug alters base model output at step 0"
+  - id: FALSIFY-TDT-LORA-002
+    rule: "Finite log-space TDT forward-backward loss and gradients"
+    prediction: "verified"
+    test: "tdt_logspace_forward_backward_matches_finite_differences_without_nan"
+    if_fails: "Underflow/overflow in probability space causes NaN/Inf or forward/backward mismatch"
+  - id: FALSIFY-TDT-LORA-003
+    rule: "STE INT4 QAT quantization and gradient bounds"
+    prediction: "verified"
+    test: "ste_int4_fake_quant_stays_in_signed_4bit_bounds_and_handles_zero_block"
+    if_fails: "Quantized weight escapes [-8s, 7s], zero block divides by zero, or STE amplifies gradient"
+  - id: FALSIFY-TDT-LORA-004
+    rule: "Per-speaker adapter and lesson-grouped 80/10/10 split isolation"
+    prediction: "verified"
+    test: "speaker_split_is_lesson_disjoint_and_adapter_does_not_mutate_base"
+    if_fails: "Same lesson leaks across train/dev/holdout, cross-speaker data mixes, or base weights mutate"
+
+kani_harnesses:
+  - id: tdt-lora-kani-001
+    obligation: "STE INT4 clamp stays within [-8, 7]"
+    bound: 16
+    strategy: bounded_int
+  - id: tdt-lora-kani-002
+    obligation: "Lesson-grouped 80/10/10 partition assigns each lesson ID to exactly one split"
+    bound: 16
+    strategy: bounded_int
+
+qa_gate:
+  id: QA-WHISPER-TDT-LORA
+  name: "Transducer LoRA and STE QAT contract"
+  certeza: "strict"
+  min_coverage: 0.90
+  max_complexity: 10
+  required_tests:
+    - lora_zero_init_produces_bit_identical_logits_to_base
+    - tdt_logspace_forward_backward_matches_finite_differences_without_nan
+    - ste_int4_fake_quant_stays_in_signed_4bit_bounds_and_handles_zero_block
+    - speaker_split_is_lesson_disjoint_and_adapter_does_not_mutate_base
