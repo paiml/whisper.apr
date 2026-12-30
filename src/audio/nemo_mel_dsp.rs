@@ -96,10 +96,15 @@ pub(super) fn normalize_per_feature(
     n_mels: usize,
     eps: f32,
 ) {
-    if n_frames <= 1 {
+    if n_frames <= 1 || n_mels == 0 {
         features.fill(0.0);
         return;
     }
+    let safe_eps = if eps.is_finite() && eps > 0.0 {
+        f64::from(eps)
+    } else {
+        1e-10
+    };
     let inv_n = 1.0 / n_frames as f64;
     let inv_ddof = 1.0 / (n_frames - 1) as f64;
     for mel_idx in 0..n_mels {
@@ -113,7 +118,7 @@ pub(super) fn normalize_per_feature(
             .map(|row| (f64::from(row[mel_idx]) - mean).powi(2))
             .sum::<f64>()
             * inv_ddof;
-        let inv_std = 1.0 / (var.sqrt() + f64::from(eps));
+        let inv_std = 1.0 / (var.max(0.0).sqrt() + safe_eps);
         for row in features.chunks_exact_mut(n_mels) {
             row[mel_idx] = ((f64::from(row[mel_idx]) - mean) * inv_std) as f32;
         }

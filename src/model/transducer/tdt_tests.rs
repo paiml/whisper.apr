@@ -7,6 +7,7 @@ fn small_config() -> TransducerConfig {
         durations: vec![0, 1, 2, 3, 4],
         max_symbols_per_step: 4,
         frame_shift_secs: 0.08,
+        max_hotword_bias: 5.0,
     }
 }
 
@@ -233,6 +234,34 @@ fn tdt_hotword_bias_never_modifies_blank_and_respects_b_max() {
     .expect("blank-inflation-reverted decode");
     assert_eq!(non_blank.len(), 2);
     assert!(non_blank.iter().all(|tok| tok.token_id == 2));
+
+    // Case 4: Non-blank bias exceeding B_max or negative/NaN must be clamped to [0, B_max].
+    let capped_cfg = TransducerConfig {
+        max_hotword_bias: 2.0,
+        ..cfg
+    };
+    let mut excessive_bias = |logits: &mut [f32], _emitted: &[u32]| {
+        logits[3] += 100.0; // exceeds B_max (2.0): clamped to 1.0 + 2.0 = 3.0
+        logits[1] -= 100.0; // negative delta: clamped to 0.0 -> stays 5.0
+        logits[2] = f32::NAN; // non-finite delta: neutralized to 0.0
+        logits[5] += 100.0; // blank must remain unmodified
+    };
+    let capped = TdtDecoder::decode_greedy(
+        &capped_cfg,
+        2,
+        |_frame, _emitted| {
+            let mut logits = vec![-10.0_f32; capped_cfg.vocab_size];
+            logits[1] = 5.0;
+            logits[2] = 0.0;
+            logits[3] = 1.0;
+            logits[5] = -1.0;
+            Ok((logits, one_hot(5, 1, 3.0)))
+        },
+        Some(&mut excessive_bias),
+    )
+    .expect("clamped B_max decode");
+    assert_eq!(capped.len(), 2);
+    assert!(capped.iter().all(|tok| tok.token_id == 1));
 }
 
 #[test]
@@ -258,6 +287,12 @@ fn invalid_config_and_step_outputs_are_refused() {
     assert!(bad_shift.validate().is_err());
     bad_shift.frame_shift_secs = f32::NAN;
     assert!(bad_shift.validate().is_err());
+
+    let mut bad_bias = small_config();
+    bad_bias.max_hotword_bias = -1.0;
+    assert!(bad_bias.validate().is_err());
+    bad_bias.max_hotword_bias = f32::NAN;
+    assert!(bad_bias.validate().is_err());
 
     let cfg = small_config();
     // Zero frames returns empty without calling joint_step.

@@ -125,3 +125,15 @@ fn test_normalize_per_feature_uses_bessel_ddof1() {
     assert!((feats[0] + expected).abs() < 1e-5);
     assert!((feats[1] - expected).abs() < 1e-5);
 }
+
+#[test]
+fn test_normalize_per_feature_guards_non_positive_and_non_finite_eps() {
+    for eps in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut feats = vec![3.5_f32; 6];
+        dsp::normalize_per_feature(&mut feats, 3, 2, eps);
+        assert!(
+            feats.iter().all(|val| val.is_finite() && val.abs() < 1e-6),
+            "constant frames with eps={eps} must stay finite and zero"
+        );
+    }
+}

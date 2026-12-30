@@ -16,6 +16,8 @@ pub struct TransducerConfig {
     pub max_symbols_per_step: usize,
     /// Duration of one subsampled encoder frame in seconds.
     pub frame_shift_secs: f32,
+    /// Maximum allowed positive hotword logit bias (`B_max >= 0`, finite).
+    pub max_hotword_bias: f32,
 }
 
 impl TransducerConfig {
@@ -28,6 +30,7 @@ impl TransducerConfig {
             durations: vec![0, 1, 2, 3, 4],
             max_symbols_per_step: 10,
             frame_shift_secs: 0.08,
+            max_hotword_bias: 5.0,
         }
     }
 
@@ -42,6 +45,9 @@ impl TransducerConfig {
         }
         if !self.frame_shift_secs.is_finite() || self.frame_shift_secs <= 0.0 {
             return Err("frame_shift_secs must be finite and > 0");
+        }
+        if !self.max_hotword_bias.is_finite() || self.max_hotword_bias < 0.0 {
+            return Err("max_hotword_bias must be finite and >= 0");
         }
         Ok(())
     }
@@ -112,7 +118,13 @@ impl TdtDecoder {
                 return Err("joint_step logits length mismatch");
             }
             if let Some(hook) = hotword_bias.as_deref_mut() {
-                apply_bias(&mut token_logits, blank_idx, &emitted_ids, hook);
+                apply_bias(
+                    &mut token_logits,
+                    blank_idx,
+                    config.max_hotword_bias,
+                    &emitted_ids,
+                    hook,
+                );
             }
             let token_idx = argmax(&token_logits)?;
             let dur_idx = argmax(&duration_logits)?;
@@ -141,13 +153,24 @@ impl TdtDecoder {
 fn apply_bias(
     logits: &mut [f32],
     blank_idx: usize,
+    max_bias: f32,
     emitted: &[u32],
     hook: &mut dyn FnMut(&mut [f32], &[u32]),
 ) {
-    let saved = logits.get(blank_idx).copied();
+    let original = Vec::from(logits);
     hook(logits, emitted);
-    if let (Some(orig), Some(slot)) = (saved, logits.get_mut(blank_idx)) {
-        *slot = orig;
+    for (idx, (slot, &orig)) in logits.iter_mut().zip(&original).enumerate() {
+        if idx == blank_idx {
+            *slot = orig;
+        } else {
+            let delta = *slot - orig;
+            let clamped = if delta.is_nan() {
+                0.0
+            } else {
+                delta.clamp(0.0, max_bias)
+            };
+            *slot = orig + clamped;
+        }
     }
 }
 
