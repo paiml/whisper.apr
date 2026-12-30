@@ -81,7 +81,7 @@ fn parse_hex4(s: &str) -> Res<(u16, &str)> {
     Ok((val, &s[4..]))
 }
 
-fn decode_unicode_escape<'a>(s: &'a str) -> Res<(char, &'a str)> {
+fn decode_unicode_escape(s: &str) -> Res<(char, &str)> {
     let (hi, rest) = parse_hex4(s)?;
     if (0xD800..=0xDBFF).contains(&hi) {
         let after_prefix = rest
@@ -102,7 +102,7 @@ fn decode_unicode_escape<'a>(s: &'a str) -> Res<(char, &'a str)> {
     Ok((ch, rest))
 }
 
-fn decode_escape<'a>(s: &'a str) -> Res<(char, &'a str)> {
+fn decode_escape(s: &str) -> Res<(char, &str)> {
     let Some(esc) = s.chars().next() else {
         return Err("unterminated escape in JSON string");
     };
