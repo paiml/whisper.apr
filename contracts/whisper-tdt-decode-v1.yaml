@@ -1,0 +1,139 @@
+metadata:
+  kind: specification
+  version: "1.0.0"
+  author: "Sovereign AI Stack"
+  description: "Token-and-Duration Transducer (TDT) greedy and hotword shallow-fusion decode contract: guaranteed termination, bounded frame advance, max_symbols_per_step cap, monotonic timestamps, deterministic parity, and non-blank hotword bounds"
+  crate: "whisper-apr"
+  references:
+    - "docs/specifications/WAPR-TDT-001-transducer-and-speaker-lora.md"
+    - "whisper.apr issue #248 (clean-room TransducerBackend & TDT runtime)"
+    - "whisper.apr issue #91 (speed parity & throughput targets)"
+    - "Xu et al. (2023) Efficient Sequence Transduction by Jointly Predicting Tokens and Durations"
+
+equations:
+  tdt_frame_advance:
+    id: PV-TDT-001
+    formula: "t_next = min(T, t + delta(v, d, m)), where delta(v, d, m) = max(1, d) if v == blank_id; else d if d > 0; else (1 if m + 1 >= max_symbols_per_step else 0)"
+    domain: "t in [0, T), T >= 0, d in D (non-negative u32 durations), m in [0, max_symbols_per_step), max_symbols_per_step >= 1"
+    codomain: "t_next in [t, T]"
+    invariants:
+      - "0 <= t_next <= T at every decode step"
+      - "blank emission always advances t by at least 1 frame (t_next >= min(T, t + 1))"
+      - "non-blank emission with d == 0 increments m; reaching max_symbols_per_step forces t_next = min(T, t + 1) and resets m = 0"
+  tdt_termination_bound:
+    id: PV-TDT-002
+    formula: "total_steps(T, max_symbols_per_step) <= T * (max_symbols_per_step + 1)"
+    domain: "T in Nat, max_symbols_per_step >= 1, finite joint logits"
+    codomain: "total_steps in Nat"
+    invariants:
+      - "at most max_symbols_per_step non-blank emissions occur at any single encoder frame t"
+      - "loop terminates for every finite logit tensor regardless of duration distribution"
+  monotonic_timestamps:
+    id: PV-TDT-003
+    formula: "start_i = t_i * frame_shift_ms, end_i = min(T, t_i + max(1, d_i)) * frame_shift_ms"
+    domain: "emitted non-blank tokens i = 0..N-1, frame_shift_ms > 0, audio_duration_ms = T * frame_shift_ms"
+    codomain: "(start_i, end_i) in [0, audio_duration_ms]^2"
+    invariants:
+      - "0 <= start_i <= end_i <= audio_duration_ms for all i"
+      - "start_{i+1} >= start_i for all i < N - 1"
+      - "t_i is non-decreasing across emitted tokens"
+  deterministic_greedy_parity:
+    id: PV-TDT-004
+    formula: "decode_greedy(H, theta, hw) == decode_greedy(H, theta, hw) and argmax_tie_break(x) = min { k : x[k] == max(x) }"
+    domain: "H in R^{T x d_enc}, deterministic backend weights theta, hotword table hw"
+    codomain: "Vec<EmittedToken> (token_id, frame_start, frame_end)"
+    invariants:
+      - "repeated runs on the same backend produce bit-identical token sequences and frame indices"
+      - "argmax tie-breaking selects the smallest token or duration index deterministically"
+      - "CPU (trueno) and CUDA (realizar) greedy outputs agree when max logit margin exceeds eps_parity"
+  hotword_non_blank_bound:
+    id: PV-TDT-005
+    formula: "logits'[v] = logits[v] + b(v), where b(blank_id) = 0 and forall v != blank_id: 0 <= b(v) <= B_max"
+    domain: "vocab logits in R^V, blank_id in [0, V), B_max >= 0 finite"
+    codomain: "biased logits' in R^V"
+    invariants:
+      - "blank token logit is strictly unmodified (b(blank_id) == 0.0)"
+      - "every non-blank bias is finite and bounded in [0.0, B_max]"
+      - "hotword biasing never introduces NaN/Inf or breaks the max_symbols_per_step termination bound"
+
+proof_obligations:
+  - type: bound
+    property: "Frame index stays within [0, T]"
+    formal: "forall t < T, v, d >= 0, m < M: 0 <= t_next(t, T, v, d, m, M) <= T"
+    applies_to: all
+  - type: termination
+    property: "TDT decode loop terminates in bounded steps"
+    formal: "forall T >= 0, M >= 1: steps(T, M) <= T * (M + 1)"
+    applies_to: all
+  - type: bound
+    property: "Per-frame emission count capped by max_symbols_per_step"
+    formal: "forall t in [0, T): emitted_at_frame(t) <= max_symbols_per_step"
+    applies_to: all
+  - type: monotonicity
+    property: "Emitted token and word timestamps are monotonic and bounded"
+    formal: "forall i: 0 <= start_i <= end_i <= T * frame_shift_ms and (i + 1 < N => start_i <= start_{i+1})"
+    applies_to: all
+  - type: determinism
+    property: "Greedy TDT decode is deterministic across runs and backends"
+    formal: "decode(H, theta, hw) is a pure function of (H, theta, hw) with lowest-index argmax tie-breaking"
+    applies_to: all
+  - type: bound
+    property: "Hotword shallow-fusion bias is zero on blank and bounded on non-blank"
+    formal: "b(blank_id) == 0.0 and forall v != blank_id: 0.0 <= b(v) <= B_max"
+    applies_to: all
+
+falsification_tests:
+  - id: FALSIFY-TDT-001
+    rule: "TDT duration-skip termination and max_symbols_per_step cap"
+    prediction: "verified"
+    test: "tdt_decode_terminates_under_adversarial_zero_duration_logits"
+    if_fails: "Decoder loops infinitely when duration d=0 and non-blank logits dominate"
+  - id: FALSIFY-TDT-002
+    rule: "Frame index stays within [0, T]"
+    prediction: "verified"
+    test: "tdt_frame_advance_clamps_to_encoder_length"
+    if_fails: "Large predicted duration d_max > T - t overshoots T and panics on H[t]"
+  - id: FALSIFY-TDT-003
+    rule: "Blank emission forces strict frame advance"
+    prediction: "verified"
+    test: "tdt_blank_with_zero_duration_still_advances_one_frame"
+    if_fails: "Predicting blank with d=0 stalls the cursor at frame t"
+  - id: FALSIFY-TDT-004
+    rule: "Monotonic timestamps within audio duration"
+    prediction: "verified"
+    test: "tdt_emitted_timestamps_are_monotonic_and_bounded"
+    if_fails: "Emitted token timestamps invert or extend past T * frame_shift_ms"
+  - id: FALSIFY-TDT-005
+    rule: "Deterministic greedy parity"
+    prediction: "verified"
+    test: "tdt_greedy_decode_is_deterministic_across_runs_and_backends"
+    if_fails: "Non-deterministic tie-breaking or backend divergence produces different transcripts"
+  - id: FALSIFY-TDT-006
+    rule: "Hotword shallow-fusion non-blank bound"
+    prediction: "verified"
+    test: "tdt_hotword_bias_never_modifies_blank_and_respects_b_max"
+    if_fails: "Hotword boost alters blank_id logit, exceeds B_max, or causes blank starvation"
+
+kani_harnesses:
+  - id: tdt-kani-001
+    obligation: "Frame index stays within [0, T] and blank forces strict progress"
+    bound: 16
+    strategy: bounded_int
+  - id: tdt-kani-002
+    obligation: "TDT decode loop terminates within T * (M + 1) steps"
+    bound: 16
+    strategy: bounded_int
+
+qa_gate:
+  id: QA-WHISPER-TDT-DECODE
+  name: "TDT decode contract"
+  certeza: "strict"
+  min_coverage: 0.90
+  max_complexity: 10
+  required_tests:
+    - tdt_decode_terminates_under_adversarial_zero_duration_logits
+    - tdt_frame_advance_clamps_to_encoder_length
+    - tdt_blank_with_zero_duration_still_advances_one_frame
+    - tdt_emitted_timestamps_are_monotonic_and_bounded
+    - tdt_greedy_decode_is_deterministic_across_runs_and_backends
+    - tdt_hotword_bias_never_modifies_blank_and_respects_b_max
