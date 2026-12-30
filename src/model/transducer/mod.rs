@@ -2,6 +2,12 @@
 
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
+#[cfg(feature = "std")]
+pub mod int4_linear;
+#[cfg(feature = "std")]
+pub mod joint;
+#[cfg(feature = "std")]
+mod lstm;
 
 /// Configuration for Token-and-Duration Transducer (TDT) decoding.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,7 +115,6 @@ impl TdtDecoder {
         let max_syms = config.max_symbols_per_step;
         let (mut tokens, mut emitted_ids) = (Vec::new(), Vec::new());
         let (mut frame, mut symbols) = (0_usize, 0_usize);
-
         while frame < n_frames {
             let (mut token_logits, duration_logits) = joint_step(frame, &emitted_ids)?;
             if token_logits.len() != config.vocab_size
@@ -213,6 +218,7 @@ fn log_prob_at(logits: &[f32], idx: usize) -> f32 {
 fn log_prob_at(logits: &[f32], idx: usize) -> f32 {
     logits.get(idx).copied().unwrap_or(f32::NEG_INFINITY)
 }
-
+#[cfg(all(test, feature = "std"))]
+mod joint_tests;
 #[cfg(test)]
 mod tdt_tests;
