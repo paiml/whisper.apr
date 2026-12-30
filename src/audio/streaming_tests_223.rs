@@ -438,6 +438,28 @@ fn test_223_push_exceeding_ring_capacity_slices_cleanly_and_fails_closed_when_fu
     assert!(calls >= 2, "expected >=2 chunks, got {calls}");
     assert_eq!(res.text, "p1 p2");
 
+    // Genuine full undrainable ring buffer: mark_error prevents process() from draining,
+    // so input_available_write() stays 0 and push_processor_with must fail closed with
+    // WhisperError::Audio instead of overwriting or spinning.
+    let mut full_proc = StreamingProcessor::new(config);
+    full_proc.mark_error("injected stall");
+    let cap = full_proc.input_available_write();
+    assert!(cap > 0);
+    full_proc.push_audio(&vec![0.1_f32; cap]);
+    assert_eq!(full_proc.input_available_write(), 0);
+    let mut full_partial = String::new();
+    let full_err = StreamingSession::push_processor_with(
+        &mut full_proc,
+        &mut full_partial,
+        "en",
+        &[0.2_f32; 16],
+        |_| Ok("unexpected".to_string()),
+    );
+    assert!(
+        matches!(full_err, Err(WhisperError::Audio(ref msg)) if msg.contains("full")),
+        "expected WhisperError::Audio for full undrainable ring buffer, got: {full_err:?}"
+    );
+
     // Non-finite / extreme overflow values in VAD frame_energy & is_speech_frame are rejected.
     let mut vad = VoiceActivityDetector::new(VadConfig::default());
     let inf_frame = vec![f32::INFINITY; 480];
