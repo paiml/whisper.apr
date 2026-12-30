@@ -485,6 +485,18 @@ impl WhisperApr {
         language: Option<&str>,
         config: &TeacherForceConfig,
     ) -> WhisperResult<AlignReport> {
+        let model_sha = self.model_sha256();
+        self.align_window_with_sha(audio, known_text, language, config, &model_sha)
+    }
+
+    pub(crate) fn align_window_with_sha(
+        &self,
+        audio: &[f32],
+        known_text: &str,
+        language: Option<&str>,
+        config: &TeacherForceConfig,
+        model_sha: &str,
+    ) -> WhisperResult<AlignReport> {
         if audio.is_empty() || audio.len() > MAX_WINDOW_SAMPLES {
             return Err(WhisperError::Audio(format!(
                 "align: bad audio len {}",
@@ -555,9 +567,8 @@ impl WhisperApr {
         let frame_energy = frame_rms_energy(audio, active);
         let mut tf_cfg = config.clone();
         tf_cfg.alignment_heads.clear();
-        let model_sha = self.model_sha256();
         let inp = TeacherForceInput {
-            model_sha256: &model_sha,
+            model_sha256: model_sha,
             total_samples: audio.len() as u64,
             decoder_logits: causal_logits,
             vocab_size: vocab,
