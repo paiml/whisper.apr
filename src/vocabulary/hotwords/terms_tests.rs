@@ -11,13 +11,14 @@ fn strip_initial_prefix_removes_prompt_and_sot_tokens() {
         WhisperApr::strip_initial_prefix(&full, initial_len),
         &[42, 43, 50257]
     );
+    let empty: &[u32] = &[];
     assert_eq!(
         WhisperApr::strip_initial_prefix(&full[..4], initial_len),
-        &[]
+        empty
     );
     assert_eq!(
         WhisperApr::strip_initial_prefix(&full[..6], initial_len),
-        &[]
+        empty
     );
 }
 
