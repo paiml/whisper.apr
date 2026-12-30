@@ -26,17 +26,26 @@ fn main() {
 
     // Parse arguments
     let args = Args::parse();
+    let error_exit_code = if matches!(args.command, whisper_apr::cli::Command::Align(_)) {
+        2
+    } else {
+        1
+    };
 
     // Run CLI and handle errors with Jidoka principle
     match run(args) {
         Ok(result) => {
-            if !result.success {
+            if let Some(code) = result.exit_code {
+                if code != 0 {
+                    std::process::exit(i32::from(code));
+                }
+            } else if !result.success {
                 std::process::exit(1);
             }
         }
         Err(e) => {
             eprintln!("Error: {e}");
-            std::process::exit(1);
+            std::process::exit(error_exit_code);
         }
     }
 }

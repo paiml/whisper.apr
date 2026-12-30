@@ -22,6 +22,7 @@
 //! └── output.rs    # Output formatters (txt, srt, vtt, json)
 //! ```
 
+pub mod align_cmd;
 pub mod apr_args;
 pub mod apr_commands;
 pub mod args;
@@ -33,6 +34,7 @@ pub mod parity;
 pub mod scoreboard;
 pub(crate) mod transcribe_options;
 
+pub use align_cmd::AlignArgs;
 pub use args::{Args, Command};
 pub use commands::{run, CliError, CliResult};
 pub use output::OutputFormat;

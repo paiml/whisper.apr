@@ -108,6 +108,8 @@ pub struct CommandResult {
     pub timings: Option<Timings>,
     /// RTF (if applicable)
     pub rtf: Option<f64>,
+    /// Explicit process exit code override (when `Some`, takes precedence over `success`)
+    pub exit_code: Option<u8>,
 }
 
 impl CommandResult {
@@ -119,6 +121,7 @@ impl CommandResult {
             message: message.into(),
             timings: None,
             rtf: None,
+            exit_code: None,
         }
     }
 
@@ -130,6 +133,7 @@ impl CommandResult {
             message: message.into(),
             timings: None,
             rtf: None,
+            exit_code: None,
         }
     }
 
@@ -144,6 +148,13 @@ impl CommandResult {
     #[must_use]
     pub fn with_rtf(mut self, rtf: f64) -> Self {
         self.rtf = Some(rtf);
+        self
+    }
+
+    /// Attach an explicit process exit code override
+    #[must_use]
+    pub fn with_exit_code(mut self, exit_code: u8) -> Self {
+        self.exit_code = Some(exit_code);
         self
     }
 }
@@ -183,6 +194,7 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
             "--reference-kind needs --reference or --set".into(),
         )),
         Command::Score(s) => run_score(s.clone(), &args),
+        Command::Align(a) => crate::cli::align_cmd::run_align(a.clone(), &args),
     }
 }
 
