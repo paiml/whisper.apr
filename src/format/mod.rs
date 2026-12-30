@@ -49,6 +49,8 @@ mod compress;
 pub mod export;
 #[cfg(all(feature = "cli", feature = "converter"))]
 pub mod gguf_loader;
+pub mod parakeet_convert;
+pub mod parakeet_safetensors;
 pub mod safetensors_loader;
 pub mod validation;
 pub mod whisper_metadata;
