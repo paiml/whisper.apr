@@ -72,7 +72,7 @@ pub fn swoosh_r(x: f32) -> f32 {
     if x.is_nan() {
         return f32::NAN;
     }
-    softplus_f32(x - 1.0) - 0.08 * x - 0.313_261_68
+    softplus_f32(x - 1.0) - 0.08 * x - 0.313_261_7
 }
 
 /// Zipformer2 SwooshL activation: `ln(1 + exp(x - 4)) - 0.08 * x - 0.035`.
