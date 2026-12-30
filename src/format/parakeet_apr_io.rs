@@ -19,7 +19,7 @@ const MIN_HEADER_AND_TRAILER_BYTES: usize = 16;
 const MIN_F32_ENTRY_BYTES: usize = 25;
 /// Minimum serialized size of a valid non-empty INT4 tensor entry:
 /// 4+1 (name) + 4+8 (rank-1 shape) + 4 (group_size) + 4+4 (1 scale) + 4+1 (1 data byte).
-const MIN_INT4_ENTRY_BYTES: usize = 38;
+const MIN_INT4_ENTRY_BYTES: usize = 34;
 
 /// Provenance and architecture metadata stored in an `APR2_TDT` header.
 #[derive(Debug, Clone, PartialEq, Eq)]

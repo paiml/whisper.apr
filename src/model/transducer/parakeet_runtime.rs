@@ -175,6 +175,14 @@ impl ParakeetTdtModel {
             return Err("audio duration is non-finite");
         }
         let (mel_flat, raw_frames) = self.mel_extractor.extract(pcm)?;
+        if raw_frames == 0 {
+            return Ok(ParakeetTranscript {
+                tokens: Vec::new(),
+                encoder_frames: 0,
+                padded_mel_frames: 0,
+                duration_secs,
+            });
+        }
         let n_mels = self.mel_config.n_mels;
         let expected_mel = raw_frames
             .checked_mul(n_mels)

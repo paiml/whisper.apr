@@ -286,3 +286,27 @@ fn test_fail_closed_oom_dos_and_overflow_headers() {
     bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
     assert!(read_parakeet_apr_bytes(&sign_body(bad_utf8)).is_err());
 }
+
+#[test]
+fn roundtrip_minimal_34_byte_int4_entry() {
+    let tiny_int4 = PackedInt4Tensor {
+        shape: vec![1],
+        group_size: INT4_GROUP_SIZE,
+        scales: vec![0.5],
+        data: vec![0x01],
+    };
+    let bundle = ParakeetAprBundle {
+        metadata: ParakeetAprMetadata {
+            arch: String::from("parakeet-tdt-0.6b-v3"),
+            license: String::from("CC-BY-4.0"),
+            attribution: String::from("test-attribution"),
+            quant: String::from("int4_g32"),
+            num_tensors: 1,
+        },
+        f32_tensors: Vec::new(),
+        int4_tensors: vec![(String::from("w"), tiny_int4)],
+    };
+    let bytes = write_parakeet_apr_bytes(&bundle).expect("write minimal 34-byte int4 entry");
+    let decoded = read_parakeet_apr_bytes(&bytes).expect("read minimal 34-byte int4 entry");
+    assert_eq!(decoded, bundle);
+}

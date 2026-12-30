@@ -248,8 +248,53 @@ fn transcribe_pcm_forwards_hotword_bias_with_blank_protection() {
         !transcript.tokens.is_empty(),
         "strong non-blank bias should emit target tokens"
     );
+    let cfg = model.decoder_config();
     for tok in &transcript.tokens {
         assert_eq!(tok.token_id, target_id as u32);
+        assert_ne!(tok.token_id, cfg.blank_id);
+        assert!(tok.start_frame <= tok.end_frame);
         assert!(tok.end_frame <= transcript.encoder_frames);
+        assert!(tok.log_prob.is_finite());
+        let start_s = tok.start_secs(cfg.frame_shift_secs);
+        let end_s = tok.end_secs(cfg.frame_shift_secs);
+        assert!(start_s.is_finite() && end_s.is_finite());
+        assert!(0.0 <= start_s && start_s <= end_s);
     }
+}
+
+#[test]
+fn transcribe_pcm_short_inputs_and_zero_duration_termination() {
+    let model = ParakeetTdtModel::tiny_test().expect("tiny test model");
+    for &len in &[1_usize, 80, 159, 255] {
+        let pcm = synthetic_pcm(len);
+        let out = model
+            .transcribe_pcm(&pcm, None)
+            .expect("very short non-empty pcm must succeed");
+        assert!(out.duration_secs.is_finite() && out.duration_secs > 0.0);
+        assert_eq!(out.padded_mel_frames % DEFAULT_BUCKET_MULTIPLE, 0);
+    }
+
+    // Force non-blank emissions on every step while keeping duration logits untouched;
+    // greedy TDT decoding must still terminate within encoder_frames * max_symbols_per_step.
+    let pcm = synthetic_pcm(1_600);
+    let target_id = 1_usize;
+    let mut step_count = 0_usize;
+    let mut bias_fn = |logits: &mut [f32], _emitted: &[u32]| {
+        step_count += 1;
+        if let Some(slot) = logits.get_mut(target_id) {
+            *slot += 50.0;
+        }
+    };
+    let out = model
+        .transcribe_pcm(&pcm, Some(&mut bias_fn))
+        .expect("termination under repeated non-blank bias");
+    assert!(step_count > 0);
+    assert!(!out.tokens.is_empty());
+    let max_possible = out.encoder_frames * model.decoder_config().max_symbols_per_step;
+    assert!(
+        out.tokens.len() <= max_possible,
+        "emitted {} tokens, exceeding max_symbols_per_step bound {}",
+        out.tokens.len(),
+        max_possible
+    );
 }
