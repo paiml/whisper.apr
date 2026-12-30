@@ -29,8 +29,12 @@ impl LatticeSpec<'_> {
         {
             return Err("targets must be in 0..vocab_size and distinct from blank_id");
         }
-        if self.log_probs.iter().any(|val| !val.is_finite()) {
-            return Err("log_probs must be finite");
+        if self
+            .log_probs
+            .iter()
+            .any(|val| !val.is_finite() || *val > 0.0)
+        {
+            return Err("log_probs must be finite and <= 0.0");
         }
         Ok(())
     }
@@ -151,3 +155,76 @@ fn compute_grad(spec: &LatticeSpec<'_>, alpha: &[f32], beta: &[f32], log_prob: f
     }
     grad
 }
+
+/// Output of log-space Token-and-Duration Transducer (TDT) forward-backward.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TdtLossOutput {
+    /// Negative log-likelihood `-log P(y | x) >= 0.0`.
+    pub loss: f32,
+    /// Analytical gradient w.r.t. `token_log_probs` `[t_len, targets.len()+1, vocab_size]`.
+    pub token_grad: Vec<f32>,
+    /// Analytical gradient w.r.t. `dur_log_probs` `[t_len, targets.len()+1, durations.len()]`.
+    pub dur_grad: Vec<f32>,
+}
+
+struct TdtSpec<'a> {
+    tok_lp: &'a [f32],
+    dur_lp: &'a [f32],
+    t_len: usize,
+    targets: &'a [usize],
+    vocab_size: usize,
+    durations: &'a [usize],
+    blank_id: usize,
+    u_states: usize,
+}
+
+impl TdtSpec<'_> {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.t_len == 0
+            || self.vocab_size == 0
+            || self.blank_id >= self.vocab_size
+            || self.durations.is_empty()
+        {
+            return Err(
+                "t_len, vocab_size, durations must be non-empty with blank_id < vocab_size",
+            );
+        }
+        let states = self
+            .t_len
+            .checked_mul(self.u_states)
+            .ok_or("tdt state count overflow")?;
+        let tok_expected = states
+            .checked_mul(self.vocab_size)
+            .ok_or("tdt token tensor overflow")?;
+        let dur_expected = states
+            .checked_mul(self.durations.len())
+            .ok_or("tdt duration tensor overflow")?;
+        if self.tok_lp.len() != tok_expected || self.dur_lp.len() != dur_expected {
+            return Err("tdt log_probs length mismatch");
+        }
+        if self
+            .targets
+            .iter()
+            .any(|&tok| tok >= self.vocab_size || tok == self.blank_id)
+        {
+            return Err("targets must be in 0..vocab_size and distinct from blank_id");
+        }
+        if self.tok_lp.iter().any(|v| !v.is_finite() || *v > 0.0)
+            || self.dur_lp.iter().any(|v| !v.is_finite() || *v > 0.0)
+        {
+            return Err("tdt log_probs must be finite and <= 0.0");
+        }
+        Ok(())
+    }
+
+    fn tok(&self, state: usize, idx: usize) -> f32 {
+        self.tok_lp[state * self.vocab_size + idx]
+    }
+
+    fn dur(&self, state: usize, idx: usize) -> f32 {
+        self.dur_lp[state * self.durations.len() + idx]
+    }
+}
+
+/// Compute exact log-space TDT negative log-likelihood and analytical gradients
+/// over factorized token `[T, U+1, V]` and duration `[T, U+1, |D|]` log-probs.
