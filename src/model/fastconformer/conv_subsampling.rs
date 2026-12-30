@@ -1,9 +1,11 @@
-//! 8x depthwise-separable 2D convolutional subsampling for FastConformer (`WAPR-TDT-001`).
+//! 8x convolutional subsampling for FastConformer (`WAPR-TDT-001`).
+//!
+//! Matches NeMo FastConformer `dw_striding`: Stage 0 is a standard `Conv2d(1, C, k=3, s=2, p=1)`,
+//! followed by two depthwise-separable `DwSepConv2d(C, C, k=3, s=2, p=1)` stages and linear proj.
 
-#[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
-
-use super::sqrt_f32;
+use super::weights::{
+    Conv2dStageWeights, ConvSubsamplingWeights, DwSepConv2dWeights, LinearWeights,
+};
 
 const KERNEL_SIZE: usize = 3;
 const KERNEL_AREA: usize = KERNEL_SIZE * KERNEL_SIZE;
@@ -17,14 +19,31 @@ pub(crate) struct LinearLayer {
 }
 
 impl LinearLayer {
-    pub(crate) fn new(in_dim: usize, out_dim: usize, seed: u64) -> Self {
-        let scale = 1.0 / sqrt_f32(in_dim.max(1) as f32);
-        Self {
-            weight: init_weights(out_dim * in_dim, scale, seed),
+    pub(crate) fn new(in_dim: usize, out_dim: usize, seed: u64) -> Result<Self, &'static str> {
+        let len = out_dim
+            .checked_mul(in_dim)
+            .ok_or("linear weight size overflow")?;
+        let scale = 1.0 / (in_dim.max(1) as f32).sqrt();
+        Ok(Self {
+            weight: init_weights(len, scale, seed),
             bias: vec![0.0; out_dim],
             in_dim,
             out_dim,
-        }
+        })
+    }
+
+    pub(crate) fn from_weights(
+        weights: LinearWeights,
+        exp_in: usize,
+        exp_out: usize,
+    ) -> Result<Self, &'static str> {
+        weights.validate(exp_in, exp_out)?;
+        Ok(Self {
+            weight: weights.weight,
+            bias: weights.bias,
+            in_dim: weights.in_dim,
+            out_dim: weights.out_dim,
+        })
     }
 
     pub(crate) fn apply(&self, input: &[f32]) -> Vec<f32> {
@@ -51,6 +70,116 @@ pub(crate) fn init_weights(len: usize, scale: f32, seed: u64) -> Vec<f32> {
     out
 }
 
+fn relu_finite_inplace(buf: &mut [f32]) -> Result<(), &'static str> {
+    for val in buf.iter_mut() {
+        if !val.is_finite() {
+            return Err("non-finite activation in conv subsampling");
+        }
+        if *val < 0.0 {
+            *val = 0.0;
+        }
+    }
+    Ok(())
+}
+
+/// Standard 2D convolution (`k=3, s=2, p=1`) + ReLU for Stage 0 (`1 -> conv_ch`).
+#[derive(Debug, Clone)]
+struct Conv2dStage {
+    in_channels: usize,
+    out_channels: usize,
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl Conv2dStage {
+    fn new(in_channels: usize, out_channels: usize, seed: u64) -> Result<Self, &'static str> {
+        let len = out_channels
+            .checked_mul(in_channels)
+            .and_then(|val| val.checked_mul(KERNEL_AREA))
+            .ok_or("conv2d weight size overflow")?;
+        let fan_in = in_channels
+            .checked_mul(KERNEL_AREA)
+            .ok_or("conv2d fan_in overflow")?;
+        let scale = 1.0 / (fan_in.max(1) as f32).sqrt();
+        Ok(Self {
+            in_channels,
+            out_channels,
+            weight: init_weights(len, scale, seed),
+            bias: vec![0.0; out_channels],
+        })
+    }
+
+    fn from_weights(
+        weights: Conv2dStageWeights,
+        exp_in: usize,
+        exp_out: usize,
+    ) -> Result<Self, &'static str> {
+        weights.validate(exp_in, exp_out)?;
+        Ok(Self {
+            in_channels: weights.in_channels,
+            out_channels: weights.out_channels,
+            weight: weights.weight,
+            bias: weights.bias,
+        })
+    }
+
+    fn forward(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+    ) -> Result<(Vec<f32>, usize, usize), &'static str> {
+        let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
+        let cap = out_frames
+            .checked_mul(out_freq)
+            .and_then(|val| val.checked_mul(self.out_channels))
+            .ok_or("conv2d output size overflow")?;
+        let mut out = Vec::with_capacity(cap);
+        for out_t in 0..out_frames {
+            for out_f in 0..out_freq {
+                self.convolve_pixel(input, n_frames, n_freq, out_t, out_f, &mut out);
+            }
+        }
+        relu_finite_inplace(&mut out)?;
+        Ok((out, out_frames, out_freq))
+    }
+
+    fn convolve_pixel(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+        out_t: usize,
+        out_f: usize,
+        out: &mut Vec<f32>,
+    ) {
+        let (in_ch, base_t, base_f) = (self.in_channels, out_t * 2, out_f * 2);
+        let oc_stride = in_ch * KERNEL_AREA;
+        for oc in 0..self.out_channels {
+            let mut acc = self.bias[oc];
+            let oc_base = oc * oc_stride;
+            for kt in 0..KERNEL_SIZE {
+                let Some(in_t) = (base_t + kt).checked_sub(1).filter(|&idx| idx < n_frames) else {
+                    continue;
+                };
+                for kf in 0..KERNEL_SIZE {
+                    let Some(in_f) = (base_f + kf).checked_sub(1).filter(|&idx| idx < n_freq)
+                    else {
+                        continue;
+                    };
+                    let in_base = (in_t * n_freq + in_f) * in_ch;
+                    let k_off = kt * KERNEL_SIZE + kf;
+                    for ic in 0..in_ch {
+                        acc +=
+                            input[in_base + ic] * self.weight[oc_base + ic * KERNEL_AREA + k_off];
+                    }
+                }
+            }
+            out.push(acc);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DwSepConv2dStage {
     in_channels: usize,
@@ -60,29 +189,54 @@ struct DwSepConv2dStage {
 }
 
 impl DwSepConv2dStage {
-    fn new(in_channels: usize, out_channels: usize, seed: u64) -> Self {
-        let scale = 1.0 / sqrt_f32(KERNEL_AREA as f32);
-        Self {
+    fn new(in_channels: usize, out_channels: usize, seed: u64) -> Result<Self, &'static str> {
+        let dw_len = in_channels
+            .checked_mul(KERNEL_AREA)
+            .ok_or("dwsep weight size overflow")?;
+        let scale = 1.0 / (KERNEL_AREA as f32).sqrt();
+        Ok(Self {
             in_channels,
-            dw_weight: init_weights(in_channels * KERNEL_AREA, scale, seed),
+            dw_weight: init_weights(dw_len, scale, seed),
             dw_bias: vec![0.0; in_channels],
-            pw_proj: LinearLayer::new(in_channels, out_channels, seed.wrapping_add(17)),
-        }
+            pw_proj: LinearLayer::new(in_channels, out_channels, seed.wrapping_add(17))?,
+        })
     }
 
-    fn forward(&self, input: &[f32], n_frames: usize, n_freq: usize) -> (Vec<f32>, usize, usize) {
+    fn from_weights(
+        weights: DwSepConv2dWeights,
+        exp_in: usize,
+        exp_out: usize,
+    ) -> Result<Self, &'static str> {
+        weights.validate(exp_in, exp_out)?;
+        let pw_proj = LinearLayer::from_weights(weights.pw, exp_in, exp_out)?;
+        Ok(Self {
+            in_channels: weights.in_channels,
+            dw_weight: weights.dw_weight,
+            dw_bias: weights.dw_bias,
+            pw_proj,
+        })
+    }
+
+    fn forward(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+    ) -> Result<(Vec<f32>, usize, usize), &'static str> {
         let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
-        let mut dw_out = Vec::with_capacity(out_frames * out_freq * self.in_channels);
+        let cap = out_frames
+            .checked_mul(out_freq)
+            .and_then(|val| val.checked_mul(self.in_channels))
+            .ok_or("dwsep output size overflow")?;
+        let mut dw_out = Vec::with_capacity(cap);
         for out_t in 0..out_frames {
             for out_f in 0..out_freq {
                 self.convolve_pixel(input, n_frames, n_freq, out_t, out_f, &mut dw_out);
             }
         }
         let mut pw_out = self.pw_proj.apply(&dw_out);
-        for val in &mut pw_out {
-            *val = val.max(0.0);
-        }
-        (pw_out, out_frames, out_freq)
+        relu_finite_inplace(&mut pw_out)?;
+        Ok((pw_out, out_frames, out_freq))
     }
 
     fn convolve_pixel(
@@ -96,7 +250,7 @@ impl DwSepConv2dStage {
     ) {
         let (ch_count, base_t, base_f) = (self.in_channels, out_t * 2, out_f * 2);
         for ch_idx in 0..ch_count {
-            let mut acc = self.dw_bias.get(ch_idx).copied().unwrap_or(0.0);
+            let mut acc = self.dw_bias[ch_idx];
             for kt in 0..KERNEL_SIZE {
                 let Some(in_t) = (base_t + kt).checked_sub(1).filter(|&idx| idx < n_frames) else {
                     continue;
@@ -108,9 +262,7 @@ impl DwSepConv2dStage {
                     };
                     let in_pos = (in_t * n_freq + in_f) * ch_count + ch_idx;
                     let w_pos = ch_idx * KERNEL_AREA + kt * KERNEL_SIZE + kf;
-                    let sample = input.get(in_pos).copied().unwrap_or(0.0);
-                    let weight = self.dw_weight.get(w_pos).copied().unwrap_or(0.0);
-                    acc += sample * weight;
+                    acc += input[in_pos] * self.dw_weight[w_pos];
                 }
             }
             out.push(acc);
@@ -118,12 +270,14 @@ impl DwSepConv2dStage {
     }
 }
 
-/// Three stride-2 depthwise-separable 2D conv stages (`T -> ceil(T / 8)`) plus linear projection.
+/// Three stride-2 2D conv stages (`Conv2d` + 2x `DwSepConv2d`, `T -> ceil(T / 8)`) + linear proj.
 #[derive(Debug, Clone)]
 pub struct ConvSubsampling8x {
     n_mels: usize,
     d_model: usize,
-    stages: [DwSepConv2dStage; 3],
+    stage0: Conv2dStage,
+    stage1: DwSepConv2dStage,
+    stage2: DwSepConv2dStage,
     out_proj: LinearLayer,
 }
 
@@ -131,22 +285,53 @@ impl ConvSubsampling8x {
     /// Construct an 8x convolutional subsampling frontend mapping `n_mels` to `d_model`.
     ///
     /// # Errors
-    /// Returns an error if `n_mels == 0` or `d_model == 0`.
+    /// Returns an error if `n_mels == 0`, `d_model == 0`, or derived sizes overflow.
     pub fn new(n_mels: usize, d_model: usize) -> Result<Self, &'static str> {
         if n_mels == 0 || d_model == 0 {
             return Err("n_mels and d_model must be > 0");
         }
         let conv_ch = d_model.min(256);
-        let stages = [
-            DwSepConv2dStage::new(1, conv_ch, 101),
-            DwSepConv2dStage::new(conv_ch, conv_ch, 202),
-            DwSepConv2dStage::new(conv_ch, conv_ch, 303),
-        ];
-        let out_proj = LinearLayer::new(n_mels.div_ceil(8) * conv_ch, d_model, 404);
+        let proj_in = n_mels
+            .div_ceil(8)
+            .checked_mul(conv_ch)
+            .ok_or("subsampling projection size overflow")?;
         Ok(Self {
             n_mels,
             d_model,
-            stages,
+            stage0: Conv2dStage::new(1, conv_ch, 101)?,
+            stage1: DwSepConv2dStage::new(conv_ch, conv_ch, 202)?,
+            stage2: DwSepConv2dStage::new(conv_ch, conv_ch, 303)?,
+            out_proj: LinearLayer::new(proj_in, d_model, 404)?,
+        })
+    }
+
+    /// Construct an 8x convolutional subsampling frontend from validated trained weights.
+    ///
+    /// # Errors
+    /// Returns an error if any dimension mismatches or any weight is non-finite.
+    pub fn from_weights(
+        n_mels: usize,
+        d_model: usize,
+        weights: ConvSubsamplingWeights,
+    ) -> Result<Self, &'static str> {
+        if n_mels == 0 || d_model == 0 {
+            return Err("n_mels and d_model must be > 0");
+        }
+        let conv_ch = d_model.min(256);
+        let proj_in = n_mels
+            .div_ceil(8)
+            .checked_mul(conv_ch)
+            .ok_or("subsampling projection size overflow")?;
+        let stage0 = Conv2dStage::from_weights(weights.stage0, 1, conv_ch)?;
+        let stage1 = DwSepConv2dStage::from_weights(weights.stage1, conv_ch, conv_ch)?;
+        let stage2 = DwSepConv2dStage::from_weights(weights.stage2, conv_ch, conv_ch)?;
+        let out_proj = LinearLayer::from_weights(weights.out_proj, proj_in, d_model)?;
+        Ok(Self {
+            n_mels,
+            d_model,
+            stage0,
+            stage1,
+            stage2,
             out_proj,
         })
     }
@@ -163,10 +348,10 @@ impl ConvSubsampling8x {
         self.d_model
     }
 
-    /// Run 3 stride-2 depthwise-separable conv stages and project each frame to `d_model`.
+    /// Run 3 stride-2 conv stages and project each frame to `d_model`.
     ///
     /// # Errors
-    /// Returns an error if `n_frames == 0` or `mel.len() != n_frames * n_mels`.
+    /// Returns an error if `n_frames == 0`, length mismatches, or inputs/activations are non-finite.
     pub fn forward(&self, mel: &[f32], n_frames: usize) -> Result<(Vec<f32>, usize), &'static str> {
         let expected = n_frames
             .checked_mul(self.n_mels)
@@ -174,9 +359,16 @@ impl ConvSubsampling8x {
         if n_frames == 0 || mel.len() != expected {
             return Err("mel length must equal n_frames * n_mels with n_frames > 0");
         }
-        let (buf_1, frames_1, freq_1) = self.stages[0].forward(mel, n_frames, self.n_mels);
-        let (buf_2, frames_2, freq_2) = self.stages[1].forward(&buf_1, frames_1, freq_1);
-        let (buf_3, frames_3, _freq_3) = self.stages[2].forward(&buf_2, frames_2, freq_2);
-        Ok((self.out_proj.apply(&buf_3), frames_3))
+        if !mel.iter().all(|val| val.is_finite()) {
+            return Err("mel input contains non-finite values");
+        }
+        let (buf_1, frames_1, freq_1) = self.stage0.forward(mel, n_frames, self.n_mels)?;
+        let (buf_2, frames_2, freq_2) = self.stage1.forward(&buf_1, frames_1, freq_1)?;
+        let (buf_3, frames_3, _freq_3) = self.stage2.forward(&buf_2, frames_2, freq_2)?;
+        let out = self.out_proj.apply(&buf_3);
+        if !out.iter().all(|val| val.is_finite()) {
+            return Err("non-finite subsampling output");
+        }
+        Ok((out, frames_3))
     }
 }
