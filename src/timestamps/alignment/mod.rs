@@ -19,6 +19,9 @@
 /// Deterministic output schema, invariants, and exit codes for `align` (#236).
 pub mod align_output;
 /// Exact integer-cost monotonic DTW path search (#236, #176).
+/// Single-window end-to-end forced alignment (#236).
+#[cfg(feature = "std")]
+pub mod align_window;
 pub mod dtw;
 /// Single-window CPU teacher-forced alignment (#236).
 #[cfg(feature = "std")]
