@@ -9,7 +9,6 @@
 
 use core::fmt;
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -402,25 +401,19 @@ pub fn format_token_ids(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
 }
 
-fn normalize_lexical_path(path: &Path) -> Result<PathBuf, &'static str> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(c) => out.push(c),
-            Component::ParentDir => {
-                if !out.pop() {
-                    return Err("path traverses above root directory");
-                }
-            }
+fn resolve_existing_prefix(cur: &mut PathBuf) -> Result<(), &'static str> {
+    match fs::symlink_metadata(cur.as_path()) {
+        Ok(_) => {
+            *cur = fs::canonicalize(cur.as_path())
+                .map_err(|_| "cannot canonicalize ancestor for adapter_out")?;
+            Ok(())
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("cannot inspect ancestor metadata for adapter_out"),
     }
-    Ok(out)
 }
 
-fn resolve_normalized_and_canonical(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
+fn resolve_posix_canonical(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -428,48 +421,49 @@ fn resolve_normalized_and_canonical(path: &Path) -> Result<(PathBuf, PathBuf), &
             .map_err(|_| "cannot resolve current working directory for adapter_out")?;
         cwd.join(path)
     };
-    let normalized = normalize_lexical_path(&abs)?;
-    let mut cur = normalized.clone();
-    let mut suffix: Vec<OsString> = Vec::new();
-    loop {
-        match fs::symlink_metadata(&cur) {
-            Ok(_) => break,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let name = cur
-                    .file_name()
-                    .ok_or("cannot resolve existing ancestor for adapter_out")?;
-                suffix.push(name.to_os_string());
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(c) => {
+                cur.push(c);
+                resolve_existing_prefix(&mut cur)?;
+            }
+            Component::ParentDir => {
+                resolve_existing_prefix(&mut cur)?;
                 if !cur.pop() {
-                    return Err("cannot resolve existing ancestor for adapter_out");
+                    return Err("path traverses above root directory");
                 }
             }
-            Err(_) => return Err("cannot inspect ancestor metadata for adapter_out"),
         }
     }
-    let mut canonical =
-        fs::canonicalize(&cur).map_err(|_| "cannot canonicalize ancestor for adapter_out")?;
-    for part in suffix.into_iter().rev() {
-        canonical.push(part);
+    Ok((abs, cur))
+}
+
+fn check_ancestor_not_git_root(ancestor: &Path) -> Result<(), &'static str> {
+    if ancestor.as_os_str().is_empty() {
+        return Ok(());
     }
-    Ok((normalized, canonical))
+    match fs::symlink_metadata(ancestor) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if !meta.is_dir() => return Ok(()),
+        Ok(_) => {}
+        Err(_) => {
+            return Err("cannot verify git repository boundary for private speaker adapter_out");
+        }
+    }
+    match fs::symlink_metadata(ancestor.join(".git")) {
+        Ok(_) => Err("private speaker adapter_out must not reside inside a git repository"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("cannot verify git repository boundary for private speaker adapter_out"),
+    }
 }
 
 fn check_no_git_ancestor(path: &Path) -> Result<(), &'static str> {
     for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        match fs::symlink_metadata(ancestor.join(".git")) {
-            Ok(_) => {
-                return Err("private speaker adapter_out must not reside inside a git repository");
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(
-                    "cannot verify git repository boundary for private speaker adapter_out",
-                );
-            }
-        }
+        check_ancestor_not_git_root(ancestor)?;
     }
     Ok(())
 }
@@ -485,8 +479,8 @@ pub fn validate_adapter_output_path(
     if !scope.is_private() {
         return Ok(());
     }
-    let (normalized, canonical) = resolve_normalized_and_canonical(out_path)?;
-    check_no_git_ancestor(&normalized)?;
+    let (raw_abs, canonical) = resolve_posix_canonical(out_path)?;
+    check_no_git_ancestor(&raw_abs)?;
     check_no_git_ancestor(&canonical)?;
     Ok(())
 }

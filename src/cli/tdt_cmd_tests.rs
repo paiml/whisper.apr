@@ -528,9 +528,18 @@ fn adapter_path_blocks_symlink_and_dotdot_traversal_into_git_repo() {
     let via_symlink = link_path.join("adapter.lora");
     assert!(validate_adapter_output_path(&speaker_a(), &via_symlink).is_err());
 
+    // Symlink followed by `..` resolves to repo_root/adapter.lora in POSIX and must be rejected.
+    let via_symlink_dotdot = link_path.join("../adapter.lora");
+    assert!(validate_adapter_output_path(&speaker_a(), &via_symlink_dotdot).is_err());
+
     // Parent traversal (..) into a git repo must also be rejected.
     let via_dotdot = clean_dir.join("../repo/nested/adapter.lora");
     assert!(validate_adapter_output_path(&speaker_a(), &via_dotdot).is_err());
+
+    // Existing clean regular file outside any git repo must be allowed (no ENOTDIR false reject).
+    let existing_clean_file = clean_dir.join("existing_adapter.lora");
+    fs::write(&existing_clean_file, b"prev").expect("create existing clean regular file");
+    assert!(validate_adapter_output_path(&speaker_a(), &existing_clean_file).is_ok());
 
     // Public showcase scope remains allowed.
     assert!(validate_adapter_output_path(&SpeakerScope::PublicShowcase, &via_symlink).is_ok());
