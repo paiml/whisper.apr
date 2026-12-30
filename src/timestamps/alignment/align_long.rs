@@ -306,19 +306,17 @@ fn compute_commit_count(
     let handoff_local = handoff_global.saturating_sub(eff_ws) as u64;
     let mut commit = 0usize;
     for (i, w) in rep_words.iter().enumerate() {
-        if w.state != WordState::Missing {
-            if w.end_sample.is_some_and(|e| e <= handoff_local) {
-                commit = i + 1;
-            } else {
-                break;
-            }
-        } else {
+        if w.state == WordState::Missing {
             let next_aligned_before = rep_words.get(i + 1).is_some_and(|nw| {
                 nw.state == WordState::Aligned && nw.end_sample.is_some_and(|e| e <= handoff_local)
             });
             if !next_aligned_before {
                 break;
             }
+        } else if w.end_sample.is_some_and(|e| e <= handoff_local) {
+            commit = i + 1;
+        } else {
+            break;
         }
     }
     commit
