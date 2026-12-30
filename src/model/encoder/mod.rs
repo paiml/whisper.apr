@@ -93,33 +93,9 @@ impl Encoder {
                 (whisper_blocks, Vec::new(), None)
             }
             AttentionType::Gqa { kv_heads } => {
-                // Moonshine: MHA + GELU MLP blocks with RoPE
-                let head_dim = d_model / n_heads;
-                // HF Moonshine config: intermediate_size = 4 * hidden_size
-                let intermediate_size = d_model * 4;
-                let mut moon_blocks = Vec::with_capacity(n_layers);
-                for _ in 0..n_layers {
-                    match MoonshineEncoderBlock::new(
-                        d_model,
-                        n_heads,
-                        kv_heads as usize,
-                        intermediate_size,
-                    ) {
-                        Ok(block) => moon_blocks.push(block),
-                        Err(_) => return Self::fallback_encoder(config),
-                    }
-                }
-                // Moonshine partial_rotary_factor=0.9: rotate first 32 of 36 head dims
-                let rotary_dim = (head_dim as f64 * 0.9).floor() as usize;
-                let rotary_dim = rotary_dim - (rotary_dim % 2);
-                // RoPE uses padded head_dim (36→40) so it accepts padded Q/K
-                let padded_hd = head_dim.div_ceil(8) * 8;
-                let Ok(rope_emb) = RotaryEmbedding::new(RopeConfig {
-                    head_dim: padded_hd,
-                    base: 10000.0,
-                    max_seq_len: 2048,
-                    rotary_dim: Some(rotary_dim),
-                }) else {
+                let Some((moon_blocks, rope_emb)) =
+                    Self::build_moonshine_blocks(n_layers, d_model, n_heads, kv_heads as usize)
+                else {
                     return Self::fallback_encoder(config);
                 };
                 (Vec::new(), moon_blocks, Some(rope_emb))
@@ -155,6 +131,37 @@ impl Encoder {
             audio_frontend: config.audio_frontend,
             positional_encoding: config.positional_encoding,
         }
+    }
+
+    /// Build Moonshine GQA encoder blocks and partial-RoPE embedding.
+    fn build_moonshine_blocks(
+        n_layers: usize,
+        d_model: usize,
+        n_heads: usize,
+        kv_heads: usize,
+    ) -> Option<(Vec<MoonshineEncoderBlock>, RotaryEmbedding)> {
+        let head_dim = d_model / n_heads;
+        // HF Moonshine config: intermediate_size = 4 * hidden_size
+        let intermediate_size = d_model * 4;
+        let mut moon_blocks = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            moon_blocks.push(
+                MoonshineEncoderBlock::new(d_model, n_heads, kv_heads, intermediate_size).ok()?,
+            );
+        }
+        // Moonshine partial_rotary_factor=0.9: rotate first 32 of 36 head dims
+        let rotary_dim = (head_dim as f64 * 0.9).floor() as usize;
+        let rotary_dim = rotary_dim - (rotary_dim % 2);
+        // RoPE uses padded head_dim (36→40) so it accepts padded Q/K
+        let padded_hd = head_dim.div_ceil(8) * 8;
+        let rope_emb = RotaryEmbedding::new(RopeConfig {
+            head_dim: padded_hd,
+            base: 10000.0,
+            max_seq_len: 2048,
+            rotary_dim: Some(rotary_dim),
+        })
+        .ok()?;
+        Some((moon_blocks, rope_emb))
     }
 
     /// Fallback encoder when Moonshine block creation fails (should not happen with valid config)
@@ -708,6 +715,14 @@ impl Encoder {
         if let Some(ref mut frontend) = self.conv_frontend {
             frontend.finalize_weights();
         }
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            use rayon::prelude::*;
+            self.blocks
+                .par_iter_mut()
+                .for_each(EncoderBlock::finalize_weights);
+        }
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         for block in &mut self.blocks {
             block.finalize_weights();
         }

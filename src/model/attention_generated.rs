@@ -33,7 +33,6 @@ use crate::error::{WhisperError, WhisperResult};
 use crate::parallel::parallel_map;
 use crate::parallel::parallel_try_map;
 use crate::simd;
-use trueno::Matrix;
 
 // Import realizar's FlashAttention when feature is enabled
 #[cfg(feature = "realizar-inference")]
@@ -66,12 +65,8 @@ pub struct LinearWeights {
     pub in_features: usize,
     /// Output features
     pub out_features: usize,
-    /// Cached transposed weight matrix (in_features x out_features) for SIMD matmul
-    /// Pre-computed by finalize_weights() to avoid runtime transpose
-    weight_transposed: Option<Vec<f32>>,
-    /// Cached trueno Matrix for zero-copy matmul (WAPR-BENCH-001 optimization)
-    /// This avoids repeated Matrix::from_vec() calls in the hot path
-    weight_matrix: Option<Matrix<f32>>,
+    /// Whether `finalize_weights` or `finalize_weights_encoder` has been run
+    finalized: bool,
     /// fp16 weight storage: when set, forward_simd uses fp16 path for single-token inference.
     /// Halves DRAM reads (2 bytes/weight vs 4) — the dominant bottleneck in decoder inference.
     weight_f16: Option<Vec<u16>>,
@@ -98,9 +93,8 @@ impl Clone for LinearWeights {
             bias: self.bias.clone(),
             in_features: self.in_features,
             out_features: self.out_features,
-            weight_transposed: self.weight_transposed.clone(),
-            // Don't clone the Matrix/PrepackedB caches - rebuilt on finalize_weights()
-            weight_matrix: None,
+            // Don't clone the PrepackedB cache - rebuilt on finalize_weights()
+            finalized: false,
             weight_f16: self.weight_f16.clone(),
             weight_i8: self.weight_i8.clone(),
             weight_i8_scales: self.weight_i8_scales.clone(),
@@ -118,8 +112,7 @@ impl std::fmt::Debug for LinearWeights {
             .field("out_features", &self.out_features)
             .field("weight_len", &self.weight.len())
             .field("bias_len", &self.bias.len())
-            .field("is_finalized", &self.weight_transposed.is_some())
-            .field("has_matrix_cache", &self.weight_matrix.is_some())
+            .field("is_finalized", &self.finalized)
             .field("has_f16", &self.weight_f16.is_some())
             .field("has_i8", &self.weight_i8.is_some())
             .finish()
@@ -135,8 +128,7 @@ impl LinearWeights {
             bias: vec![0.0; out_features],
             in_features,
             out_features,
-            weight_transposed: None,
-            weight_matrix: None,
+            finalized: false,
             weight_f16: None,
             weight_i8: None,
             weight_i8_scales: None,
@@ -162,15 +154,12 @@ impl LinearWeights {
         }
     }
 
-    /// Pre-compute and cache transposed weight matrix for SIMD matmul
+    /// Pre-compute and cache pre-packed weights for SIMD matmul
     ///
-    /// Call this after loading weights to avoid runtime transpose overhead.
-    /// The transposed matrix is used by `forward_simd()` for efficient matmul.
-    ///
-    /// Also caches a trueno Matrix for zero-copy matmul operations.
+    /// Call this after loading weights to avoid runtime packing overhead.
     /// Skips caching if weights are stored as fp16 (fp16 path uses tiled_matvec_f16 directly).
     pub fn finalize_weights(&mut self) {
-        // fp16 weights use tiled_matvec_f16 directly — no transpose/Matrix cache needed.
+        // fp16 weights use tiled_matvec_f16 directly — no prepack cache needed.
         // Caching f32 dequanted weights would add ~75MB for decoder, causing L3 cache pressure
         // that hurts fp16 matvec performance for the 23 subsequent single-token decodes.
         if self.weight_f16.is_some() {
@@ -183,10 +172,6 @@ impl LinearWeights {
         // weight_t is (in_features × out_features), which is the B matrix for
         // input [batch × in_features] @ weight_t [in_features × out_features].
         // Pre-packing eliminates redundant B packing in parallel GEMM.
-        //
-        // Only prepack large weight matrices (>256K elements). Small attention
-        // weights (384×384 = 147K) pack quickly and prepacking adds cache pressure
-        // without measurable benefit. FFN weights (384×1536 = 589K) benefit.
         const PREPACK_THRESHOLD: usize = 0;
         if self.in_features * self.out_features >= PREPACK_THRESHOLD {
             self.weight_prepacked_b = Some(trueno::blis::PrepackedB::pack(
@@ -196,42 +181,27 @@ impl LinearWeights {
             ));
         }
 
-        // Create trueno Matrix from transposed weights (WAPR-BENCH-001 optimization)
-        // This avoids repeated Matrix::from_vec() calls in forward_simd()
-        self.weight_matrix = Some(
-            Matrix::from_vec(self.in_features, self.out_features, weight_t.clone())
-                .expect("failed to create matrix from weights"),
-        );
-
-        self.weight_transposed = Some(weight_t);
+        self.finalized = true;
     }
 
-    /// Same as finalize_weights but forces caching of f32 weights for encoder.
-    /// The encoder runs large batch matrix multiplications which are compute bound,
-    /// so caching the f32 transposed weights avoids repeated dequant+transpose overhead.
+    /// Finalize weights for the encoder.
+    ///
+    /// Encoder f32 forward uses `tiled_matmul_into` directly on `&self.weight`
+    /// without prepacking or transposed copies, so this avoids allocating
+    /// unused transposed weight buffers during model load.
     pub fn finalize_weights_encoder(&mut self) {
         if self.weight_f16.is_some() {
             return; // fp16 weights use tiled_matmul_f16_into directly
         }
 
-        let weight_t = crate::simd::transpose(&self.weight, self.out_features, self.in_features);
-
-        // Disabled prepacking for now because it seems to be killing parallel scaling
-        // Using tiled_matmul_into is faster for the encoder's large batch sequence lengths
         self.weight_prepacked_b = None;
-
-        self.weight_matrix = Some(
-            trueno::Matrix::from_vec(self.in_features, self.out_features, weight_t.clone())
-                .expect("failed to create matrix from weights"),
-        );
-
-        self.weight_transposed = Some(weight_t);
+        self.finalized = true;
     }
 
     /// Check if weights have been finalized
     #[must_use]
     pub fn is_finalized(&self) -> bool {
-        self.weight_transposed.is_some()
+        self.finalized
     }
 
     /// Get fp16 weight storage, if present.
@@ -240,10 +210,9 @@ impl LinearWeights {
         self.weight_f16.as_deref()
     }
 
-    /// Clear cached transposed weights (useful after modifying weights)
+    /// Clear cached weights (useful after modifying weights)
     pub fn invalidate_cache(&mut self) {
-        self.weight_transposed = None;
-        self.weight_matrix = None;
+        self.finalized = false;
         self.weight_prepacked_b = None;
     }
 
@@ -487,16 +456,6 @@ impl LinearWeights {
                     self.in_features,
                     self.out_features,
                 )
-            } else if let Some(weight_matrix) = &self.weight_matrix {
-                simd::matmul_with_matrix(input, weight_matrix, total_tokens, self.in_features)
-            } else if let Some(weight_t) = &self.weight_transposed {
-                simd::matmul(
-                    input,
-                    weight_t,
-                    total_tokens,
-                    self.in_features,
-                    self.out_features,
-                )
             } else {
                 // Large batch (encoder): dequant once + matmul (compute-bound)
                 let mut buf = vec![0.0_f32; w_f16.len()];
@@ -526,15 +485,6 @@ impl LinearWeights {
             simd::matmul_with_prepacked(
                 input,
                 prepacked,
-                total_tokens,
-                self.in_features,
-                self.out_features,
-            )
-        } else if let Some(prepacked_b) = &self.weight_prepacked_b {
-            // Use pre-packed B for SIMD GEMM
-            simd::matmul_with_prepacked(
-                input,
-                prepacked_b,
                 total_tokens,
                 self.in_features,
                 self.out_features,
@@ -648,19 +598,6 @@ impl LinearWeights {
                     self.out_features,
                 );
                 output[..tmp.len()].copy_from_slice(&tmp);
-            } else if let Some(weight_matrix) = &self.weight_matrix {
-                let tmp =
-                    simd::matmul_with_matrix(input, weight_matrix, total_tokens, self.in_features);
-                output[..tmp.len()].copy_from_slice(&tmp);
-            } else if let Some(weight_t) = &self.weight_transposed {
-                let tmp = simd::matmul(
-                    input,
-                    weight_t,
-                    total_tokens,
-                    self.in_features,
-                    self.out_features,
-                );
-                output[..tmp.len()].copy_from_slice(&tmp);
             } else {
                 let mut buf = vec![0.0_f32; w_f16.len()];
                 simd::dequant_f16_row(w_f16, &mut buf);
@@ -692,15 +629,6 @@ impl LinearWeights {
             let tmp = simd::matmul_with_prepacked(
                 input,
                 prepacked,
-                total_tokens,
-                self.in_features,
-                self.out_features,
-            );
-            output[..tmp.len()].copy_from_slice(&tmp);
-        } else if let Some(prepacked_b) = &self.weight_prepacked_b {
-            let tmp = simd::matmul_with_prepacked(
-                input,
-                prepacked_b,
                 total_tokens,
                 self.in_features,
                 self.out_features,
@@ -2693,6 +2621,27 @@ mod tests {
                 "Finalized and unfinalized should match"
             );
         }
+    }
+
+    #[test]
+    fn test_linear_finalize_weights_encoder_matches_unfinalized() {
+        let mut linear = LinearWeights::new(4, 4);
+        for i in 0..16 {
+            linear.weight[i] = (i as f32) * 0.1;
+        }
+        linear.bias = vec![0.1, 0.2, 0.3, 0.4];
+
+        let input = vec![1.0, 2.0, 3.0, 4.0, 0.5, -1.0, 2.0, 0.25];
+        assert!(!linear.is_finalized());
+        let before = linear.forward_simd(&input, 2).expect("before");
+
+        linear.finalize_weights_encoder();
+        assert!(linear.is_finalized());
+        let after = linear.forward_simd(&input, 2).expect("after");
+
+        assert_eq!(before, after);
+        linear.invalidate_cache();
+        assert!(!linear.is_finalized());
     }
 
     #[test]
