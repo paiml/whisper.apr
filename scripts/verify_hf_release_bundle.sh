@@ -541,10 +541,70 @@ run_self_test() {
   write_blake3sums "$d" "model"
   assert_must_fail "12-missing-frontmatter-license" "$d" "GATE-2-ATTRIBUTION"
 
+  # Negative 13: missing CERTIFICATES.json only.
+  d="${tmp_root}/bad-no-cert"; make_valid_bundle "$d"
+  rm -f "${d}/CERTIFICATES.json"
+  assert_must_fail "13-missing-certificates-json" "$d" "GATE-4-CERT"
+
+  # Negative 14: missing BLAKE3SUMS.txt only.
+  d="${tmp_root}/bad-no-sums"; make_valid_bundle "$d"
+  rm -f "${d}/BLAKE3SUMS.txt"
+  assert_must_fail "14-missing-blake3sums-txt" "$d" "GATE-3-BLAKE3"
+
+  # Negative 15: malformed BLAKE3SUMS.txt.
+  d="${tmp_root}/bad-sums-fmt"; make_valid_bundle "$d"
+  printf 'not-a-blake3-hash  README.md\n' > "${d}/BLAKE3SUMS.txt"
+  assert_must_fail "15-bad-blake3sums-txt" "$d" "GATE-3-BLAKE3"
+
+  # Negative 16: sorry_count: 1.
+  d="${tmp_root}/bad-sorry-1"; make_valid_bundle "$d"
+  sed -i 's/"sorry_count": 0/"sorry_count": 1/' "${d}/CERTIFICATES.json"
+  write_blake3sums "$d" "model"
+  assert_must_fail "16-sorry-count-1" "$d" "GATE-4-CERT"
+
+  # Negative 17: fractional sorry_count: 0.5.
+  d="${tmp_root}/bad-sorry-frac"; make_valid_bundle "$d"
+  sed -i 's/"sorry_count": 0/"sorry_count": 0.5/' "${d}/CERTIFICATES.json"
+  write_blake3sums "$d" "model"
+  assert_must_fail "17-sorry-count-0.5" "$d" "GATE-4-CERT"
+
+  # Negative 18: duplicate sorry_count key.
+  d="${tmp_root}/bad-sorry-dup"; make_valid_bundle "$d"
+  sed -i 's/"sorry_count": 0,/"sorry_count": 0,\n  "sorry_count": 2,/' "${d}/CERTIFICATES.json"
+  write_blake3sums "$d" "model"
+  assert_must_fail "18-sorry-count-duplicate" "$d" "GATE-4-CERT"
+
+  # Negative 19: telemetry_enabled: true.
+  d="${tmp_root}/bad-telemetry"; make_valid_bundle "$d"
+  sed -i 's/"telemetry_enabled": false/"telemetry_enabled": true/' "${d}/CERTIFICATES.json"
+  write_blake3sums "$d" "model"
+  assert_must_fail "19-telemetry-enabled-true" "$d" "GATE-4-AIRGAP"
+
+  # Negative 20: missing Lean module (substring spoof).
+  d="${tmp_root}/bad-mod"; make_valid_bundle "$d"
+  sed -i 's/TdtDecode/TdtDecode_DISABLED/' "${d}/CERTIFICATES.json"
+  write_blake3sums "$d" "model"
+  assert_must_fail "20-missing-lean-module" "$d" "GATE-4-CERT"
+
+  # Negative 21: unresolved [PENDING_HW_RECEIPT] at depth 5.
+  d="${tmp_root}/bad-pending"; make_valid_bundle "$d"
+  mkdir -p "${d}/a/b/c/d"
+  printf 'WER: [PENDING_HW_RECEIPT]\n' > "${d}/a/b/c/d/report.md"
+  assert_must_fail "21-pending-hw-receipt" "$d" "GATE-3-RECEIPT"
+
+  # Negative 22: unknown CLI flag must exit 2.
+  local cli_rc=0
+  bash "$0" --self-tests >/dev/null 2>&1 || cli_rc=$?
+  if [[ "$cli_rc" -ne 2 ]]; then
+    printf 'SELF-TEST FAIL: unknown CLI flag exited %s (expected 2)\n' "$cli_rc" >&2
+    return 1
+  fi
+  printf 'SELF-TEST PASS (expected exit 2): 22-unknown-cli-flag\n'
+
   cleanup_self_test_tmp
   SELF_TEST_TMP_ROOT=""
   trap - EXIT
-  printf 'SELF-TEST COMPLETE: 2 positive + 12 negative assertions passed\n'
+  printf 'SELF-TEST COMPLETE: 2 positive + 22 negative assertions passed\n'
   return 0
 }
 
