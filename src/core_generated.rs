@@ -2676,6 +2676,16 @@ impl WhisperApr {
         &self.decoder
     }
 
+    /// Get model configuration (crate-internal).
+    pub(crate) fn model_config(&self) -> &model::ModelConfig {
+        &self.config
+    }
+
+    /// Get unified tokenizer (crate-internal).
+    pub(crate) fn raw_tokenizer(&self) -> &tokenizer::Tokenizer {
+        &self.tokenizer
+    }
+
     /// Convert to CUDA-accelerated model.
     ///
     /// Consumes self and returns a `WhisperCuda` wrapper for GPU inference.

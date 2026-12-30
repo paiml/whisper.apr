@@ -324,3 +324,79 @@ fn align_teacher_forced_refuses_overflow_non_monotonic_words_and_bad_empty_confi
     bad_thr.energy_threshold = f32::NAN;
     assert!(align_teacher_forced(&empty_ok, &bad_thr, synthetic_label).is_err());
 }
+#[test]
+fn decoder_forward_with_cross_attention_feeds_align_teacher_forced_end_to_end() {
+    use crate::model::{Decoder, ModelConfig};
+    let mut cfg = ModelConfig::tiny();
+    cfg.n_vocab = 32;
+    cfg.n_text_ctx = 16;
+    cfg.n_text_state = 16;
+    cfg.n_text_head = 2;
+    cfg.n_text_layer = 2;
+    cfg.n_audio_state = 16;
+    cfg.n_audio_head = 2;
+    cfg.n_audio_layer = 2;
+    let decoder = Decoder::new(&cfg);
+    let tokens = [1u32, 2, 3];
+    let n_frames = 5usize;
+    let d_model = cfg.n_text_state as usize;
+    let encoder_output: Vec<f32> = (0..(n_frames * d_model))
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+        .collect();
+    let heads = [(1usize, 0usize), (1, 1)];
+    let base_logits = decoder.forward(&tokens, &encoder_output).unwrap();
+    let (logits, head_weights) = decoder
+        .forward_with_cross_attention(&tokens, &encoder_output, &heads)
+        .unwrap();
+    assert_eq!(logits.len(), base_logits.len());
+    for (a, b) in logits.iter().zip(base_logits.iter()) {
+        assert!((a - b).abs() < 1e-5, "logit mismatch: {a} vs {b}");
+    }
+    assert_eq!(head_weights.len(), heads.len());
+    for w in &head_weights {
+        assert_eq!(w.len(), tokens.len() * n_frames);
+        for row in w.chunks(n_frames) {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "row sum != 1.0: {sum}");
+        }
+    }
+    // Out-of-range (layer, head) is refused.
+    assert!(decoder
+        .forward_with_cross_attention(&tokens, &encoder_output, &[(2, 0)])
+        .is_err());
+    assert!(decoder
+        .forward_with_cross_attention(&tokens, &encoder_output, &[(0, 2)])
+        .is_err());
+    // Feed into align_teacher_forced and verify valid AlignReport.
+    let cross_attn = vec![head_weights];
+    let energy = vec![0.8f32; n_frames];
+    let words = [
+        WordTokenSpan {
+            word: "alpha".to_string(),
+            token_start: 0,
+            token_end: 1,
+        },
+        WordTokenSpan {
+            word: "beta".to_string(),
+            token_start: 1,
+            token_end: 3,
+        },
+    ];
+    let sha = "d".repeat(64);
+    let inp = TeacherForceInput {
+        model_sha256: &sha,
+        total_samples: (n_frames as u64) * SAMPLES_PER_FRAME,
+        decoder_logits: &logits,
+        vocab_size: cfg.n_vocab as usize,
+        prompt_len: 0,
+        text_tokens: &tokens,
+        words: &words,
+        cross_attn: &cross_attn,
+        frame_energy: &energy,
+    };
+    let mut tf_cfg = synthetic_cfg();
+    tf_cfg.alignment_heads.clear();
+    let report = align_teacher_forced(&inp, &tf_cfg, synthetic_label).unwrap();
+    assert!(report.validate().is_ok());
+    assert_eq!(report.words.len(), 2);
+}

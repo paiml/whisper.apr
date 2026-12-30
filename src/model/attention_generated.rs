@@ -351,6 +351,56 @@ impl LinearWeights {
         self.weight_i8.is_some()
     }
 
+    /// Stream all weight and bias parameters into a byte sink for deterministic fingerprinting.
+    pub(crate) fn hash_weights(&self, feed: &mut impl FnMut(&[u8])) {
+        feed(&(self.in_features as u64).to_le_bytes());
+        feed(&(self.out_features as u64).to_le_bytes());
+        feed(&(self.weight.len() as u64).to_le_bytes());
+        for &w in &self.weight {
+            feed(&w.to_bits().to_le_bytes());
+        }
+        feed(&(self.bias.len() as u64).to_le_bytes());
+        for &b in &self.bias {
+            feed(&b.to_bits().to_le_bytes());
+        }
+        match &self.weight_f16 {
+            Some(f16s) => {
+                feed(&[1u8]);
+                feed(&(f16s.len() as u64).to_le_bytes());
+                for &v in f16s {
+                    feed(&v.to_le_bytes());
+                }
+            }
+            None => feed(&[0u8]),
+        }
+        match (&self.weight_i8, &self.weight_i8_scales) {
+            (Some(q), Some(sc)) => {
+                feed(&[1u8]);
+                feed(&(q.len() as u64).to_le_bytes());
+                for &v in q {
+                    feed(&[v as u8]);
+                }
+                feed(&(sc.len() as u64).to_le_bytes());
+                for &s in sc {
+                    feed(&s.to_bits().to_le_bytes());
+                }
+            }
+            _ => feed(&[0u8]),
+        }
+        match (&self.weight_i4, &self.weight_i4_scales) {
+            (Some(q), Some(sc)) => {
+                feed(&[1u8]);
+                feed(&(q.len() as u64).to_le_bytes());
+                feed(q);
+                feed(&(sc.len() as u64).to_le_bytes());
+                for &s in sc {
+                    feed(&s.to_bits().to_le_bytes());
+                }
+            }
+            _ => feed(&[0u8]),
+        }
+    }
+
     /// Get weight storage type
     #[must_use]
     pub fn storage_type(&self) -> WeightStorage {
@@ -1394,6 +1444,103 @@ impl MultiHeadAttention {
         self.w_o.forward(&concat, seq_len)
     }
 
+    /// Scaled dot-product attention returning `(output, post_softmax_weights)`.
+    fn scaled_dot_product_attention_with_weights(
+        &self,
+        query: &[f32],
+        key: &[f32],
+        value: &[f32],
+    ) -> WhisperResult<(Vec<f32>, Vec<f32>)> {
+        let seq_len = query.len() / self.d_head;
+        let kv_len = key.len() / self.d_head;
+        if query.len() % self.d_head != 0
+            || key.len() % self.d_head != 0
+            || key.len() != value.len()
+        {
+            return Err(WhisperError::Model("attention q/k/v size mismatch".into()));
+        }
+        let mut scores = vec![0.0_f32; seq_len * kv_len];
+        for q_idx in 0..seq_len {
+            for k_idx in 0..kv_len {
+                let mut dot = 0.0_f32;
+                for d in 0..self.d_head {
+                    dot += query[q_idx * self.d_head + d] * key[k_idx * self.d_head + d];
+                }
+                scores[q_idx * kv_len + k_idx] = dot * self.scale;
+            }
+        }
+        Self::apply_row_softmax(&mut scores, seq_len, kv_len);
+        let mut output = vec![0.0_f32; seq_len * self.d_head];
+        for q_idx in 0..seq_len {
+            for d in 0..self.d_head {
+                let mut sum = 0.0_f32;
+                for k_idx in 0..kv_len {
+                    sum += scores[q_idx * kv_len + k_idx] * value[k_idx * self.d_head + d];
+                }
+                output[q_idx * self.d_head + d] = sum;
+            }
+        }
+        Ok((output, scores))
+    }
+
+    /// Cross-attention returning `(output, selected_head_weights)` in `selected_heads` order.
+    pub fn forward_cross_with_weights(
+        &self,
+        query: &[f32],
+        encoder_output: &[f32],
+        selected_heads: &[usize],
+    ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
+        if self.d_model == 0
+            || query.is_empty()
+            || encoder_output.is_empty()
+            || query.len() % self.d_model != 0
+            || encoder_output.len() % self.d_model != 0
+        {
+            return Err(WhisperError::Model(
+                "cross-attention input size mismatch".into(),
+            ));
+        }
+        if let Some(&h) = selected_heads.iter().find(|&&h| h >= self.n_heads) {
+            return Err(WhisperError::Config(format!(
+                "head {h} >= n_heads {}",
+                self.n_heads
+            )));
+        }
+        let (seq_len, kv_len) = (
+            query.len() / self.d_model,
+            encoder_output.len() / self.d_model,
+        );
+        let (q, k, v) = (
+            self.w_q.forward(query, seq_len)?,
+            self.w_k.forward(encoder_output, kv_len)?,
+            self.w_v.forward(encoder_output, kv_len)?,
+        );
+        let mut head_outputs = Vec::with_capacity(self.n_heads);
+        let mut captured: Vec<Option<Vec<f32>>> = vec![None; self.n_heads];
+        for head in 0..self.n_heads {
+            let (qh, kh, vh) = (
+                self.extract_head(&q, seq_len, head),
+                self.extract_head(&k, kv_len, head),
+                self.extract_head(&v, kv_len, head),
+            );
+            if selected_heads.contains(&head) {
+                let (out, weights) =
+                    self.scaled_dot_product_attention_with_weights(&qh, &kh, &vh)?;
+                head_outputs.push(out);
+                captured[head] = Some(weights);
+            } else {
+                head_outputs.push(self.scaled_dot_product_attention(&qh, &kh, &vh, None)?);
+            }
+        }
+        let concat = self.concat_heads(&head_outputs, seq_len);
+        let output = self.w_o.forward(&concat, seq_len)?;
+        let weights = selected_heads
+            .iter()
+            .map(|&h| captured[h].clone().unwrap_or_default())
+            .collect();
+        Ok((output, weights))
+    }
+
     /// SIMD-accelerated forward pass
     fn forward_cross_simd(
         &self,
@@ -1996,6 +2143,36 @@ impl MultiHeadAttention {
     /// Get mutable output weights reference (for loading weights)
     pub fn w_o_mut(&mut self) -> &mut LinearWeights {
         &mut self.w_o
+    }
+
+    /// Stream all attention projection weights into a byte sink for deterministic fingerprinting.
+    pub(crate) fn hash_weights(&self, feed: &mut impl FnMut(&[u8])) {
+        feed(&(self.n_heads as u64).to_le_bytes());
+        feed(&(self.d_model as u64).to_le_bytes());
+        self.w_q.hash_weights(feed);
+        self.w_k.hash_weights(feed);
+        self.w_v.hash_weights(feed);
+        self.w_o.hash_weights(feed);
+        match &self.w_qkv_f16 {
+            Some(f16s) => {
+                feed(&[1u8]);
+                feed(&(f16s.len() as u64).to_le_bytes());
+                for &v in f16s {
+                    feed(&v.to_le_bytes());
+                }
+            }
+            None => feed(&[0u8]),
+        }
+        match &self.b_qkv {
+            Some(b) => {
+                feed(&[1u8]);
+                feed(&(b.len() as u64).to_le_bytes());
+                for &v in b {
+                    feed(&v.to_bits().to_le_bytes());
+                }
+            }
+            None => feed(&[0u8]),
+        }
     }
 
     /// Fuse Q, K, V fp16 weights into a single contiguous `W_qkv` matrix (pv:fused-qkv-projection-v1).
