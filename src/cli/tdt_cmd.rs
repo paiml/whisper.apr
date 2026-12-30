@@ -9,7 +9,10 @@
 
 use core::fmt;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 /// Minimum public replay ratio required for public showcase fine-tuning.
 pub const MIN_PUBLIC_SHOWCASE_REPLAY: f32 = 0.70;
@@ -226,6 +229,10 @@ pub struct TdtFinetunePlan {
     pub train_count: usize,
     /// Number of holdout split take identifiers.
     pub holdout_count: usize,
+    /// Validated, deduplicated training split take identifiers.
+    pub train_ids: Vec<String>,
+    /// Validated, deduplicated holdout split take identifiers.
+    pub holdout_ids: Vec<String>,
 }
 
 /// Top-level TDT CLI subcommand specification before validation.
@@ -328,6 +335,9 @@ pub fn validate_tdt_convert(spec: &TdtConvertSpec) -> Result<TdtConvertPlan, &'s
         spec.vocab_path.as_deref(),
         "vocab_path must not be empty when specified",
     )?;
+    if spec.vocab_path.as_deref() == Some(spec.output_path.as_path()) {
+        return Err("output_path must differ from vocab_path");
+    }
     Ok(TdtConvertPlan {
         input_path: spec.input_path.clone(),
         output_path: spec.output_path.clone(),
@@ -347,6 +357,9 @@ pub fn validate_tdt_transcribe(
         spec.vocab_path.as_deref(),
         "vocab_path must not be empty when specified",
     )?;
+    if spec.vocab_path.as_deref() == Some(spec.output_path.as_path()) {
+        return Err("output_path must differ from vocab_path");
+    }
     validate_optional_path(
         spec.adapter_path.as_deref(),
         "adapter_path must not be empty when specified",
@@ -389,8 +402,81 @@ pub fn format_token_ids(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
 }
 
+fn normalize_lexical_path(path: &Path) -> Result<PathBuf, &'static str> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(c) => out.push(c),
+            Component::ParentDir => {
+                if !out.pop() {
+                    return Err("path traverses above root directory");
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_normalized_and_canonical(path: &Path) -> Result<(PathBuf, PathBuf), &'static str> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|_| "cannot resolve current working directory for adapter_out")?;
+        cwd.join(path)
+    };
+    let normalized = normalize_lexical_path(&abs)?;
+    let mut cur = normalized.clone();
+    let mut suffix: Vec<OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = cur
+                    .file_name()
+                    .ok_or("cannot resolve existing ancestor for adapter_out")?;
+                suffix.push(name.to_os_string());
+                if !cur.pop() {
+                    return Err("cannot resolve existing ancestor for adapter_out");
+                }
+            }
+            Err(_) => return Err("cannot inspect ancestor metadata for adapter_out"),
+        }
+    }
+    let mut canonical =
+        fs::canonicalize(&cur).map_err(|_| "cannot canonicalize ancestor for adapter_out")?;
+    for part in suffix.into_iter().rev() {
+        canonical.push(part);
+    }
+    Ok((normalized, canonical))
+}
+
+fn check_no_git_ancestor(path: &Path) -> Result<(), &'static str> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                return Err("private speaker adapter_out must not reside inside a git repository");
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(
+                    "cannot verify git repository boundary for private speaker adapter_out",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates that the adapter output path is non-empty and, for private
-/// speaker scopes, does not reside inside any git repository.
+/// speaker scopes, does not reside inside any git repository (including via
+/// relative paths, `..` traversal, or symlinks).
 pub fn validate_adapter_output_path(
     scope: &SpeakerScope,
     out_path: &Path,
@@ -399,18 +485,9 @@ pub fn validate_adapter_output_path(
     if !scope.is_private() {
         return Ok(());
     }
-    let resolved = if out_path.is_absolute() {
-        out_path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(out_path)
-    } else {
-        out_path.to_path_buf()
-    };
-    for ancestor in resolved.ancestors() {
-        if !ancestor.as_os_str().is_empty() && ancestor.join(".git").exists() {
-            return Err("private speaker adapter_out must not reside inside a git repository");
-        }
-    }
+    let (normalized, canonical) = resolve_normalized_and_canonical(out_path)?;
+    check_no_git_ancestor(&normalized)?;
+    check_no_git_ancestor(&canonical)?;
     Ok(())
 }
 
@@ -418,36 +495,43 @@ fn collect_non_empty_ids<'a>(
     ids: &'a [String],
     empty_list_err: &'static str,
     blank_item_err: &'static str,
-) -> Result<HashSet<&'a str>, &'static str> {
+    dup_item_err: &'static str,
+) -> Result<(Vec<String>, HashSet<&'a str>), &'static str> {
     if ids.is_empty() {
         return Err(empty_list_err);
     }
     let mut set = HashSet::with_capacity(ids.len());
+    let mut cleaned = Vec::with_capacity(ids.len());
     for id in ids {
         let trimmed = id.trim();
         if trimmed.is_empty() {
             return Err(blank_item_err);
         }
-        set.insert(trimmed);
+        if !set.insert(trimmed) {
+            return Err(dup_item_err);
+        }
+        cleaned.push(trimmed.to_string());
     }
-    Ok(set)
+    Ok((cleaned, set))
 }
 
 /// Validates that `train_ids` and `holdout_ids` are both non-empty, contain no
-/// blank identifiers, and share no overlapping take identifiers.
+/// blank or duplicate identifiers, and share no overlapping take identifiers.
 pub fn validate_holdout_disjoint(
     train_ids: &[String],
     holdout_ids: &[String],
 ) -> Result<(), &'static str> {
-    let train_set = collect_non_empty_ids(
+    let (_train_vec, train_set) = collect_non_empty_ids(
         train_ids,
         "train_ids must not be empty",
         "train_ids must not contain empty identifiers",
+        "train_ids must not contain duplicate identifiers",
     )?;
-    let holdout_set = collect_non_empty_ids(
+    let (_holdout_vec, holdout_set) = collect_non_empty_ids(
         holdout_ids,
         "holdout_ids must not be empty",
         "holdout_ids must not contain empty identifiers",
+        "holdout_ids must not contain duplicate identifiers",
     )?;
     if train_set.is_disjoint(&holdout_set) {
         Ok(())
@@ -507,13 +591,26 @@ pub fn build_tdt_finetune_plan(spec: &TdtFinetuneSpec) -> Result<TdtFinetunePlan
     if spec.base_model == spec.adapter_out {
         return Err("adapter_out must differ from base_model");
     }
-    validate_holdout_disjoint(&spec.train_ids, &spec.holdout_ids)?;
+    let (train_ids, train_set) = collect_non_empty_ids(
+        &spec.train_ids,
+        "train_ids must not be empty",
+        "train_ids must not contain empty identifiers",
+        "train_ids must not contain duplicate identifiers",
+    )?;
+    let (holdout_ids, holdout_set) = collect_non_empty_ids(
+        &spec.holdout_ids,
+        "holdout_ids must not be empty",
+        "holdout_ids must not contain empty identifiers",
+        "holdout_ids must not contain duplicate identifiers",
+    )?;
+    if !train_set.is_disjoint(&holdout_set) {
+        return Err("train_ids and holdout_ids must be disjoint");
+    }
     validate_replay_policy(&spec.scope, spec.public_replay_ratio)?;
     validate_hyperparams(spec.rank, spec.alpha, spec.steps, spec.lr)?;
-    let _total_examples = spec
-        .train_ids
+    let _total_examples = train_ids
         .len()
-        .checked_add(spec.holdout_ids.len())
+        .checked_add(holdout_ids.len())
         .ok_or("dataset split size overflow")?;
 
     Ok(TdtFinetunePlan {
@@ -526,8 +623,10 @@ pub fn build_tdt_finetune_plan(spec: &TdtFinetuneSpec) -> Result<TdtFinetunePlan
         lr: spec.lr,
         public_replay_ratio: spec.public_replay_ratio,
         quant_aware: spec.quant_aware,
-        train_count: spec.train_ids.len(),
-        holdout_count: spec.holdout_ids.len(),
+        train_count: train_ids.len(),
+        holdout_count: holdout_ids.len(),
+        train_ids,
+        holdout_ids,
     })
 }
 
@@ -542,41 +641,46 @@ pub fn validate_tdt_command(cmd: &TdtCommand) -> Result<TdtDispatchPlan, &'stati
     }
 }
 
-fn validate_dispatch_output(output: &TdtDispatchOutput) -> Result<(), &'static str> {
-    match output {
-        TdtDispatchOutput::Converted { .. } => Ok(()),
-        TdtDispatchOutput::Transcribed(transcript) => {
+fn validate_dispatch_output(
+    plan: &TdtDispatchPlan,
+    output: &TdtDispatchOutput,
+) -> Result<(), &'static str> {
+    match (plan, output) {
+        (TdtDispatchPlan::Convert(_), TdtDispatchOutput::Converted { .. }) => Ok(()),
+        (TdtDispatchPlan::Transcribe(_), TdtDispatchOutput::Transcribed(transcript)) => {
             if !transcript.duration_secs.is_finite() || transcript.duration_secs < 0.0 {
                 return Err("backend returned non-finite or negative transcript duration");
             }
             Ok(())
         }
-        TdtDispatchOutput::Finetuned { final_loss, .. } => {
+        (TdtDispatchPlan::Finetune(_), TdtDispatchOutput::Finetuned { final_loss, .. }) => {
             if !final_loss.is_finite() || *final_loss < 0.0 {
                 return Err("backend returned non-finite or negative final_loss");
             }
             Ok(())
         }
+        _ => Err("backend returned mismatched output variant for TDT command"),
     }
 }
 
 /// Validates `cmd` fail-closed and dispatches the resulting immutable plan to `backend`.
 ///
-/// If validation fails, `backend` is never invoked. Backend outputs are also
-/// checked for finite, non-negative numerical fields before returning.
+/// If validation fails, `backend` is never invoked. Backend outputs are checked
+/// for command-variant agreement and finite, non-negative numerical fields
+/// before returning.
 pub fn dispatch_tdt_command<B: TdtBackend>(
     cmd: &TdtCommand,
     backend: &mut B,
 ) -> Result<TdtDispatchOutput, &'static str> {
     let plan = validate_tdt_command(cmd)?;
-    let output = match plan {
-        TdtDispatchPlan::Convert(convert_plan) => backend.execute_convert(&convert_plan)?,
+    let output = match &plan {
+        TdtDispatchPlan::Convert(convert_plan) => backend.execute_convert(convert_plan)?,
         TdtDispatchPlan::Transcribe(transcribe_plan) => {
-            backend.execute_transcribe(&transcribe_plan)?
+            backend.execute_transcribe(transcribe_plan)?
         }
-        TdtDispatchPlan::Finetune(finetune_plan) => backend.execute_finetune(&finetune_plan)?,
+        TdtDispatchPlan::Finetune(finetune_plan) => backend.execute_finetune(finetune_plan)?,
     };
-    validate_dispatch_output(&output)?;
+    validate_dispatch_output(&plan, &output)?;
     Ok(output)
 }
 

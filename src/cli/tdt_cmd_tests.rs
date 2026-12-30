@@ -507,3 +507,109 @@ fn dispatch_rejects_non_finite_or_negative_backend_metrics() {
         assert!(res.is_err());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn adapter_path_blocks_symlink_and_dotdot_traversal_into_git_repo() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDirGuard::new("symlink_git_guard");
+    let repo_root = tmp.path().join("repo");
+    let repo_sub = repo_root.join("nested");
+    let clean_dir = tmp.path().join("clean");
+    fs::create_dir_all(repo_root.join(".git")).expect("create .git dir");
+    fs::create_dir_all(&repo_sub).expect("create repo subdir");
+    fs::create_dir_all(&clean_dir).expect("create clean dir");
+
+    let link_path = clean_dir.join("link_to_repo_sub");
+    symlink(&repo_sub, &link_path).expect("create symlink into git repo");
+
+    // Symlink target resides inside a git repo even though lexical path does not.
+    let via_symlink = link_path.join("adapter.lora");
+    assert!(validate_adapter_output_path(&speaker_a(), &via_symlink).is_err());
+
+    // Parent traversal (..) into a git repo must also be rejected.
+    let via_dotdot = clean_dir.join("../repo/nested/adapter.lora");
+    assert!(validate_adapter_output_path(&speaker_a(), &via_dotdot).is_err());
+
+    // Public showcase scope remains allowed.
+    assert!(validate_adapter_output_path(&SpeakerScope::PublicShowcase, &via_symlink).is_ok());
+}
+
+#[test]
+fn finetune_plan_preserves_validated_ids_and_rejects_duplicates() {
+    let tmp = TempDirGuard::new("finetune_ids_dedup");
+    let out = tmp.path().join("adapter.lora");
+
+    let mut dup_train = sample_finetune_spec(speaker_a(), out.clone());
+    dup_train.train_ids = vec!["t1".to_string(), " t1 ".to_string()];
+    assert!(build_tdt_finetune_plan(&dup_train).is_err());
+
+    let mut dup_holdout = sample_finetune_spec(speaker_a(), out.clone());
+    dup_holdout.holdout_ids = vec!["h1".to_string(), "h1".to_string()];
+    assert!(build_tdt_finetune_plan(&dup_holdout).is_err());
+
+    let mut clean = sample_finetune_spec(speaker_a(), out);
+    clean.train_ids = vec![" t1 ".to_string(), "t2".to_string()];
+    clean.holdout_ids = vec![" h1 ".to_string()];
+    let plan = build_tdt_finetune_plan(&clean).expect("valid finetune plan");
+    assert_eq!(plan.train_ids, vec!["t1".to_string(), "t2".to_string()]);
+    assert_eq!(plan.holdout_ids, vec!["h1".to_string()]);
+    assert_eq!(plan.train_count, 2);
+    assert_eq!(plan.holdout_count, 1);
+}
+
+#[test]
+fn dispatch_rejects_mismatched_backend_output_variant() {
+    struct MismatchedBackend;
+
+    impl TdtBackend for MismatchedBackend {
+        fn execute_convert(
+            &mut self,
+            _plan: &TdtConvertPlan,
+        ) -> Result<TdtDispatchOutput, &'static str> {
+            Ok(TdtDispatchOutput::Transcribed(TdtCliTranscript {
+                text: "wrong".to_string(),
+                token_count: 1,
+                encoder_frames: 1,
+                duration_secs: 0.1,
+            }))
+        }
+
+        fn execute_transcribe(
+            &mut self,
+            _plan: &TdtTranscribePlan,
+        ) -> Result<TdtDispatchOutput, &'static str> {
+            Ok(TdtDispatchOutput::Converted {
+                output_path: PathBuf::from("/tmp/wrong.apr"),
+                tensor_count: 1,
+                quant: TdtQuantMode::Int4Group32,
+            })
+        }
+
+        fn execute_finetune(
+            &mut self,
+            _plan: &TdtFinetunePlan,
+        ) -> Result<TdtDispatchOutput, &'static str> {
+            Ok(TdtDispatchOutput::Converted {
+                output_path: PathBuf::from("/tmp/wrong.apr"),
+                tensor_count: 1,
+                quant: TdtQuantMode::Int4Group32,
+            })
+        }
+    }
+
+    let tmp = TempDirGuard::new("mismatch_variant");
+    let out = tmp.path().join("adapter.lora");
+    let mut bad = MismatchedBackend;
+
+    assert!(dispatch_tdt_command(&TdtCommand::Convert(sample_convert_spec()), &mut bad).is_err());
+    assert!(
+        dispatch_tdt_command(&TdtCommand::Transcribe(sample_transcribe_spec()), &mut bad).is_err()
+    );
+    assert!(dispatch_tdt_command(
+        &TdtCommand::Finetune(sample_finetune_spec(speaker_a(), out)),
+        &mut bad
+    )
+    .is_err());
+}
