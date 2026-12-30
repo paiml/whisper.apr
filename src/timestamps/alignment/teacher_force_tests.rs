@@ -1,6 +1,5 @@
 use super::*;
-#[cfg(not(feature = "std"))]
-use alloc::string::ToString;
+use crate::timestamps::alignment::align_output::ExtraSpan;
 
 fn synthetic_cfg() -> TeacherForceConfig {
     TeacherForceConfig {
@@ -109,7 +108,14 @@ fn align_teacher_forced_produces_valid_all_aligned_report_with_extra_span() {
     assert_eq!(report.words[0].start_sample, Some(0));
     assert_eq!(report.words[0].end_sample, Some(640));
     assert_eq!(report.words[1].start_sample, Some(640));
-    assert_eq!(report.words[1].end_sample, Some(2_560));
+    assert_eq!(report.words[1].end_sample, Some(1_280));
+    assert_eq!(
+        report.extra,
+        vec![ExtraSpan {
+            start_sample: 1_920,
+            end_sample: 2_560,
+        }]
+    );
     assert!(report.to_deterministic_json().is_ok());
 }
 
@@ -161,4 +167,160 @@ fn align_teacher_forced_marks_silent_word_missing_and_low_margin_unclear() {
     assert_eq!(report.words[1].state, WordState::Unclear);
     assert_eq!(report.words[1].start_sample, Some(960));
     assert_eq!(report.words[1].end_sample, Some(1_920));
+}
+
+#[test]
+fn score_token_logits_avoids_cancellation_and_clamps_extreme_ranges() {
+    let sc = score_token_logits(&[1e20_f32, 1e20_f32], 0).unwrap();
+    let expected = -2.0_f32.ln();
+    assert!((sc.expected_log_prob - expected).abs() < 1e-5);
+    assert!((sc.best_other_log_prob - expected).abs() < 1e-5);
+
+    let extreme = score_token_logits(&[-3.0e38_f32, 3.0e38_f32], 0).unwrap();
+    assert!(extreme.expected_log_prob.is_finite());
+    assert_eq!(extreme.expected_log_prob, f32::MIN);
+    assert!(extreme.best_other_log_prob.is_finite());
+}
+
+#[test]
+fn average_alignment_heads_accumulates_in_f64_without_overflow() {
+    let attn = vec![
+        vec![vec![2.0e38_f32, 2.0e38_f32]],
+        vec![vec![2.0e38_f32, 2.0e38_f32]],
+    ];
+    let avg = average_alignment_heads(&attn, 1, 2, &[]).unwrap();
+    assert!(avg.iter().all(|v| v.is_finite()));
+    assert!((avg[0] - 2.0e38_f32).abs() < 1e32);
+}
+
+#[test]
+fn align_teacher_forced_prompt_len_two_multitoken_best_other_and_clamping() {
+    let vocab = 4;
+    let tokens = [1u32, 2];
+    // prompt_len = 2 -> bs = 1: row 0 is skipped prompt, rows 1..3 predict tokens[0..2].
+    // Token 0: expected=1 (logit 5), best_other=0 (logit -1) -> low competitor.
+    // Token 1: expected=2 (logit 5), best_other=3 (logit 3) -> higher competitor ("gamma").
+    let logits = [
+        9.0f32, 9.0, 9.0, 9.0, // skipped prompt row
+        -1.0, 5.0, -5.0, -5.0, // token 0
+        -5.0, -5.0, 5.0, 3.0, // token 1
+    ];
+    let n_frames = 4;
+    let mut map = vec![0.01f32; 2 * n_frames];
+    map[0] = 0.95;
+    map[n_frames + 2] = 0.95;
+    let cross_attn = vec![vec![map]];
+    let energy = [0.8, 0.8, 0.8, 0.8];
+    let words = [WordTokenSpan {
+        word: "combo".to_string(),
+        token_start: 0,
+        token_end: 2,
+    }];
+    let sha = "d".repeat(64);
+    let inp = TeacherForceInput {
+        model_sha256: &sha,
+        total_samples: 1_000, // non-multiple of 320 -> clamps end_sample
+        decoder_logits: &logits,
+        vocab_size: vocab,
+        prompt_len: 2,
+        text_tokens: &tokens,
+        words: &words,
+        cross_attn: &cross_attn,
+        frame_energy: &energy,
+    };
+    let mut cfg = synthetic_cfg();
+    cfg.alignment_heads.clear();
+    let report = align_teacher_forced(&inp, &cfg, synthetic_label).unwrap();
+    assert_eq!(report.words[0].start_sample, Some(0));
+    assert_eq!(report.words[0].end_sample, Some(1_000));
+    assert_eq!(report.words[0].best_other, "gamma");
+    let tok1_sc = score_token_logits(&logits[2 * vocab..3 * vocab], 2).unwrap();
+    assert!((report.words[0].best_other_score - tok1_sc.best_other_log_prob).abs() < 1e-6);
+}
+
+#[test]
+fn align_teacher_forced_refuses_overflow_non_monotonic_words_and_bad_empty_config() {
+    let sha = "e".repeat(64);
+    let logits = [0.0f32, 4.0, 0.0, 4.0];
+    let tokens = [1u32, 1];
+    let attn = vec![vec![vec![0.9f32, 0.1, 0.1, 0.9]]];
+    let energy = [0.8f32, 0.8];
+    let words = [
+        WordTokenSpan {
+            word: "a".to_string(),
+            token_start: 0,
+            token_end: 2,
+        },
+        WordTokenSpan {
+            word: "b".to_string(),
+            token_start: 1,
+            token_end: 2,
+        },
+    ];
+    let mut cfg = synthetic_cfg();
+    cfg.alignment_heads.clear();
+
+    // Non-monotonic / overlapping WordTokenSpans are refused.
+    let overlap = TeacherForceInput {
+        model_sha256: &sha,
+        total_samples: 640,
+        decoder_logits: &logits,
+        vocab_size: 2,
+        prompt_len: 1,
+        text_tokens: &tokens,
+        words: &words,
+        cross_attn: &attn,
+        frame_energy: &energy,
+    };
+    assert!(align_teacher_forced(&overlap, &cfg, synthetic_label).is_err());
+
+    // prompt_len = usize::MAX triggers checked_add overflow refusal.
+    let overflow = TeacherForceInput {
+        prompt_len: usize::MAX,
+        words: &words[..1],
+        ..overlap
+    };
+    assert!(align_teacher_forced(&overflow, &cfg, synthetic_label).is_err());
+
+    // Empty words still validates vocab_size, cost_scale, energy_threshold, and logits bounds.
+    let empty_ok = TeacherForceInput {
+        model_sha256: &sha,
+        total_samples: 640,
+        decoder_logits: &[],
+        vocab_size: 2,
+        prompt_len: 0,
+        text_tokens: &[],
+        words: &[],
+        cross_attn: &[],
+        frame_energy: &energy,
+    };
+    let rep = align_teacher_forced(&empty_ok, &cfg, synthetic_label).unwrap();
+    assert_eq!(rep.exit_code(), 1);
+    assert_eq!(
+        rep.extra,
+        vec![ExtraSpan {
+            start_sample: 0,
+            end_sample: 640,
+        }]
+    );
+
+    let bad_vocab = TeacherForceInput {
+        vocab_size: 1,
+        ..empty_ok
+    };
+    assert!(align_teacher_forced(&bad_vocab, &cfg, synthetic_label).is_err());
+
+    let bad_logits = TeacherForceInput {
+        text_tokens: &tokens,
+        ..empty_ok
+    };
+    assert!(align_teacher_forced(&bad_logits, &cfg, synthetic_label).is_err());
+
+    let mut bad_scale = cfg.clone();
+    bad_scale.cost_scale = 0;
+    assert!(align_teacher_forced(&empty_ok, &bad_scale, synthetic_label).is_err());
+
+    let mut bad_thr = cfg;
+    bad_thr.energy_threshold = f32::NAN;
+    assert!(align_teacher_forced(&empty_ok, &bad_thr, synthetic_label).is_err());
 }
