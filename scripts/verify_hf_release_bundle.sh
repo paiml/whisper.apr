@@ -201,6 +201,50 @@ verify_bundle() {
   if [[ ! -s "$sums_path" ]]; then
     fail_gate "GATE-3-BLAKE3" "missing or empty BLAKE3SUMS.txt in ${bundle_dir}" || true
     errors=$((errors + 1))
+  else
+    local sum_line sum_target sum_non_empty=0 sum_bad_fmt=0
+    local sum_has_readme=0 sum_has_cert=0 sum_has_model=0
+    while IFS= read -r sum_line || [[ -n "$sum_line" ]]; do
+      [[ -z "$sum_line" ]] && continue
+      sum_non_empty=$((sum_non_empty + 1))
+      if ! grep -Eq -e '^[0-9a-f]{64}  .+' <<< "$sum_line"; then
+        fail_gate "GATE-3-BLAKE3" "malformed BLAKE3SUMS.txt line: ${sum_line}" || true
+        sum_bad_fmt=1
+        errors=$((errors + 1))
+        continue
+      fi
+      sum_target="${sum_line#*  }"
+      sum_target="${sum_target#./}"
+      case "$sum_target" in
+        README.md) sum_has_readme=1 ;;
+        CERTIFICATES.json) sum_has_cert=1 ;;
+        int4-qat.apr) sum_has_model=1 ;;
+        *) ;;
+      esac
+    done < "$sums_path"
+
+    if [[ "$sum_non_empty" -eq 0 ]]; then
+      fail_gate "GATE-3-BLAKE3" "BLAKE3SUMS.txt contains no checksum entries" || true
+      errors=$((errors + 1))
+    fi
+    if [[ "$sum_has_readme" -eq 0 ]]; then
+      fail_gate "GATE-3-BLAKE3" "BLAKE3SUMS.txt missing required README.md entry" || true
+      errors=$((errors + 1))
+    fi
+    if [[ "$sum_has_cert" -eq 0 ]]; then
+      fail_gate "GATE-3-BLAKE3" "BLAKE3SUMS.txt missing required CERTIFICATES.json entry" || true
+      errors=$((errors + 1))
+    fi
+    if [[ "$bundle_type" == "model" && "$sum_has_model" -eq 0 ]]; then
+      fail_gate "GATE-3-BLAKE3" "BLAKE3SUMS.txt missing required int4-qat.apr entry" || true
+      errors=$((errors + 1))
+    fi
+    if [[ "$sum_bad_fmt" -eq 0 ]] && command -v b3sum >/dev/null 2>&1; then
+      if ! (cd -- "$bundle_dir" && b3sum --check --quiet BLAKE3SUMS.txt >/dev/null 2>&1); then
+        fail_gate "GATE-3-BLAKE3" "b3sum digest verification failed for BLAKE3SUMS.txt" || true
+        errors=$((errors + 1))
+      fi
+    fi
   fi
 
   # Gate 4: Lean Proof Certificate & Air-Gap Telemetry Gate
@@ -209,6 +253,34 @@ verify_bundle() {
     fail_gate "GATE-4-CERT" "missing or empty CERTIFICATES.json in ${bundle_dir}" || true
     errors=$((errors + 1))
   else
+    local req_field
+    for req_field in spec repo lean_repo lean_toolchain; do
+      if ! grep -Eq -e "\"${req_field}\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" -- "$cert_path"; then
+        fail_gate "GATE-4-CERT" "CERTIFICATES.json missing required string field \"${req_field}\"" || true
+        errors=$((errors + 1))
+      fi
+    done
+
+    if ! grep -Eq -e '"lean_commit"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{7,40}"' -- "$cert_path"; then
+      fail_gate "GATE-4-CERT" "CERTIFICATES.json missing valid \"lean_commit\" hex SHA" || true
+      errors=$((errors + 1))
+    fi
+
+    if [[ "$bundle_type" == "model" ]]; then
+      if ! grep -Eq -e '"model_blake3"[[:space:]]*:[[:space:]]*"[0-9a-f]{64}"' -- "$cert_path"; then
+        fail_gate "GATE-4-CERT" "CERTIFICATES.json missing 64-hex \"model_blake3\" digest" || true
+        errors=$((errors + 1))
+      fi
+    elif ! grep -Eq -e '"model_blake3"[[:space:]]*:[[:space:]]*"[^"]+"' -- "$cert_path"; then
+      fail_gate "GATE-4-CERT" "CERTIFICATES.json missing \"model_blake3\" field" || true
+      errors=$((errors + 1))
+    fi
+
+    if ! grep -Eq -e '"theorem_count"[[:space:]]*:[[:space:]]*[1-9][0-9]*([[:space:]]*([^0-9.a-zA-Z_]|$))' -- "$cert_path"; then
+      fail_gate "GATE-4-CERT" "CERTIFICATES.json missing positive integer \"theorem_count\"" || true
+      errors=$((errors + 1))
+    fi
+
     local mod
     for mod in \
       "AprenderLeanCore.Speech.TdtDecode" \
@@ -216,20 +288,26 @@ verify_bundle() {
       "AprenderLeanCore.Speech.ChunkCursor" \
       "AprenderLeanCore.Speech.LoraAdapter" \
       "AprenderLeanCore.Speech.ReleaseGate"; do
-      if ! grep -Fq "$mod" "$cert_path"; then
-        fail_gate "GATE-4-CERT" "CERTIFICATES.json missing required Lean module ${mod}" || true
+      if ! grep -Fq -e "\"${mod}\"" -- "$cert_path"; then
+        fail_gate "GATE-4-CERT" "CERTIFICATES.json missing exact quoted Lean module \"${mod}\"" || true
         errors=$((errors + 1))
       fi
     done
 
-    if ! grep -Eq '"sorry_count"[[:space:]]*:[[:space:]]*0([^0-9]|$)' "$cert_path"; then
-      fail_gate "GATE-4-CERT" "CERTIFICATES.json must assert \"sorry_count\": 0" || true
+    local sorry_key_count
+    sorry_key_count="$(awk '{ c += gsub(/"sorry_count"[[:space:]]*:/, "&") } END { print c + 0 }' "$cert_path")"
+    if [[ "$sorry_key_count" -ne 1 ]] \
+      || ! grep -Eq -e '"sorry_count"[[:space:]]*:[[:space:]]*0([[:space:]]*([^0-9.a-zA-Z_]|$))' -- "$cert_path"; then
+      fail_gate "GATE-4-CERT" "CERTIFICATES.json must assert unique integer \"sorry_count\": 0" || true
       errors=$((errors + 1))
     fi
 
-    if grep -Eq '"telemetry_enabled"[[:space:]]*:[[:space:]]*true' "$cert_path" \
-      || ! grep -Eq '"telemetry_enabled"[[:space:]]*:[[:space:]]*false' "$cert_path"; then
-      fail_gate "GATE-4-AIRGAP" "CERTIFICATES.json must assert \"telemetry_enabled\": false" || true
+    local telemetry_key_count
+    telemetry_key_count="$(awk '{ c += gsub(/"telemetry_enabled"[[:space:]]*:/, "&") } END { print c + 0 }' "$cert_path")"
+    if [[ "$telemetry_key_count" -ne 1 ]] \
+      || grep -Eq -e '"telemetry_enabled"[[:space:]]*:[[:space:]]*true' -- "$cert_path" \
+      || ! grep -Eq -e '"telemetry_enabled"[[:space:]]*:[[:space:]]*false([[:space:]]*([^0-9a-zA-Z_]|$))' -- "$cert_path"; then
+      fail_gate "GATE-4-AIRGAP" "CERTIFICATES.json must assert unique \"telemetry_enabled\": false" || true
       errors=$((errors + 1))
     fi
   fi
@@ -241,6 +319,31 @@ verify_bundle() {
   printf 'PASS: %s cleared all 4 WAPR-HF-SHOWCASE-001 release gates (%s files checked)\n' \
     "$bundle_dir" "$file_count"
   return 0
+}
+
+write_blake3sums() {
+  local dir="$1"
+  local btype="${2:-model}"
+  if command -v b3sum >/dev/null 2>&1; then
+    if [[ "$btype" == "model" ]]; then
+      (cd -- "$dir" && b3sum int4-qat.apr CERTIFICATES.json README.md > BLAKE3SUMS.txt)
+    else
+      (cd -- "$dir" && b3sum CERTIFICATES.json README.md > BLAKE3SUMS.txt)
+    fi
+  else
+    if [[ "$btype" == "model" ]]; then
+      cat > "${dir}/BLAKE3SUMS.txt" <<'EOF'
+0000000000000000000000000000000000000000000000000000000000000001  int4-qat.apr
+0000000000000000000000000000000000000000000000000000000000000002  CERTIFICATES.json
+0000000000000000000000000000000000000000000000000000000000000003  README.md
+EOF
+    else
+      cat > "${dir}/BLAKE3SUMS.txt" <<'EOF'
+0000000000000000000000000000000000000000000000000000000000000002  CERTIFICATES.json
+0000000000000000000000000000000000000000000000000000000000000003  README.md
+EOF
+    fi
+  fi
 }
 
 make_valid_bundle() {
@@ -266,18 +369,20 @@ EOF
 
   truncate -s 4096 "${dir}/int4-qat.apr"
 
-  cat > "${dir}/BLAKE3SUMS.txt" <<'EOF'
-0000000000000000000000000000000000000000000000000000000000000001  int4-qat.apr
-0000000000000000000000000000000000000000000000000000000000000002  CERTIFICATES.json
-0000000000000000000000000000000000000000000000000000000000000003  README.md
-EOF
+  local model_hash="0000000000000000000000000000000000000000000000000000000000000001"
+  if command -v b3sum >/dev/null 2>&1; then
+    model_hash="$(b3sum --no-names "${dir}/int4-qat.apr")"
+  fi
 
-  cat > "${dir}/CERTIFICATES.json" <<'EOF'
+  cat > "${dir}/CERTIFICATES.json" <<EOF
 {
   "spec": "WAPR-HF-SHOWCASE-001",
   "repo": "paiml/parakeet-tdt-0.6b-v3-code-apr",
   "lean_repo": "paiml/aprender-lean",
+  "lean_commit": "0123456789abcdef0123456789abcdef01234567",
   "lean_toolchain": "leanprover/lean4:v4.38.0-rc2",
+  "model_blake3": "${model_hash}",
+  "theorem_count": 27,
   "sorry_count": 0,
   "telemetry_enabled": false,
   "modules": [
@@ -289,6 +394,8 @@ EOF
   ]
 }
 EOF
+
+  write_blake3sums "$dir" "model"
 }
 
 assert_must_fail() {
