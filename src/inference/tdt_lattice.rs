@@ -228,6 +228,7 @@ impl TdtSpec<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum StepTarget {
     State(usize),
     Terminal,
