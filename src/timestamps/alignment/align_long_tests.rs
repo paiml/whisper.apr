@@ -191,3 +191,32 @@ fn stitch_window_reports_two_and_three_windows_with_offsets_and_extra() {
         ]
     );
 }
+
+#[test]
+fn align_audio_multi_window_end_to_end_synthetic_tiny() {
+    let model = WhisperApr::tiny();
+    let cfg = AlignLongConfig {
+        window_samples: 16_000,
+        overlap_samples: 3_200,
+        teacher_force: TeacherForceConfig::default(),
+    };
+
+    // Refuses empty, non-finite, and blank text.
+    assert!(model.align_audio(&[], "alpha beta", &cfg).is_err());
+    assert!(model
+        .align_audio(&[0.0, f32::NAN, 0.0], "alpha beta", &cfg)
+        .is_err());
+    assert!(model.align_audio(&[0.1; 320], "   ", &cfg).is_err());
+
+    // 2.5s synthetic audio (40_000 samples) -> 3 windows: [0,16000), [12800,28800), [25600,40000).
+    let audio: Vec<f32> = (0..40_000)
+        .map(|i| ((i as f32) * 0.08).sin() * 0.25)
+        .collect();
+    let text = "alpha beta gamma delta epsilon zeta";
+    let report = model.align_audio(&audio, text, &cfg).unwrap();
+    assert!(report.validate().is_ok());
+    assert_eq!(report.total_samples, 40_000);
+    assert_eq!(report.words.len(), 6);
+    assert_eq!(report.words[0].word, "alpha");
+    assert_eq!(report.words[5].word, "zeta");
+}
