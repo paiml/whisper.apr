@@ -9,6 +9,7 @@ pub mod decode;
 #[path = "mel_filterbank_data_generated.rs"]
 #[allow(clippy::all)]
 pub mod mel_filterbank_data;
+#[cfg(feature = "std")]
 pub mod nemo_mel;
 mod pad;
 mod resampler;

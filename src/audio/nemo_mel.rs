@@ -137,7 +137,7 @@ impl NemoMelExtractor {
         let mut features = vec![0.0_f32; n_frames * cfg.n_mels];
         let mut real = vec![0.0_f32; cfg.n_fft];
         let mut imag = vec![0.0_f32; cfg.n_fft];
-        let mut power = vec![0.0_f32; n_bins];
+        let mut power = vec![0.0_f64; n_bins];
         for (frame_idx, out_row) in features.chunks_exact_mut(cfg.n_mels).enumerate() {
             let start = frame_idx * cfg.hop_len + left;
             real.fill(0.0);
@@ -150,11 +150,18 @@ impl NemoMelExtractor {
             }
             dsp::fft_radix2_in_place(&mut real, &mut imag);
             for (slot, (&re, &im)) in power.iter_mut().zip(real.iter().zip(&imag)) {
-                *slot = re * re + im * im;
+                let re64 = f64::from(re);
+                let im64 = f64::from(im);
+                *slot = re64 * re64 + im64 * im64;
             }
             for (fb_row, slot) in self.filterbank.chunks_exact(n_bins).zip(out_row.iter_mut()) {
-                let energy: f32 = fb_row.iter().zip(&power).map(|(&wt, &pw)| wt * pw).sum();
-                *slot = (energy + cfg.log_zero_guard).ln();
+                let energy: f64 = fb_row
+                    .iter()
+                    .zip(&power)
+                    .filter(|&(&wt, _)| wt != 0.0)
+                    .map(|(&wt, &pw)| f64::from(wt) * pw)
+                    .sum();
+                *slot = (energy + f64::from(cfg.log_zero_guard)).ln() as f32;
             }
         }
         Ok((features, n_frames))

@@ -104,3 +104,24 @@ fn test_invalid_configs_and_inputs_refused() {
     assert!(extractor.extract(&[]).is_err());
     assert!(extractor.extract(&[0.0, f32::NAN, 0.1]).is_err());
 }
+
+#[test]
+fn test_large_finite_audio_does_not_produce_nan() {
+    let extractor = NemoMelExtractor::new(NemoMelConfig::parakeet_128()).unwrap();
+    let loud: Vec<f32> = (0..1600)
+        .map(|idx| if idx % 2 == 0 { 1e20_f32 } else { -1e20_f32 })
+        .collect();
+    let (feats, n_frames) = extractor.extract(&loud).unwrap();
+    assert!(n_frames > 0);
+    assert!(feats.iter().all(|val| val.is_finite()));
+}
+
+#[test]
+fn test_normalize_per_feature_uses_bessel_ddof1() {
+    let mut feats = vec![1.0_f32, 3.0];
+    dsp::normalize_per_feature(&mut feats, 2, 1, 0.0);
+    // Mean = 2.0, sample std (ddof=1) = sqrt(((1-2)^2 + (3-2)^2) / 1) = sqrt(2).
+    let expected = 1.0_f32 / 2.0_f32.sqrt();
+    assert!((feats[0] + expected).abs() < 1e-5);
+    assert!((feats[1] - expected).abs() < 1e-5);
+}
