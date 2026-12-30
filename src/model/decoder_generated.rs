@@ -1739,6 +1739,32 @@ impl DecoderBlock {
         Ok(residual)
     }
 
+    /// Forward pass returning `(hidden_states, selected_cross_attention_weights)`.
+    pub fn forward_with_cross_attention(
+        &self,
+        x: &[f32],
+        encoder_output: &[f32],
+        causal_mask: Option<&[f32]>,
+        selected_heads: &[usize],
+    ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
+        let normed = self.ln1.forward(x)?;
+        let attn_out = self.self_attn.forward(&normed, causal_mask)?;
+        let mut residual: Vec<f32> = x.iter().zip(attn_out.iter()).map(|(a, b)| a + b).collect();
+        let normed = self.ln2.forward(&residual)?;
+        let (cross_out, weights) =
+            self.cross_attn
+                .forward_cross_with_weights(&normed, encoder_output, selected_heads)?;
+        for (r, c) in residual.iter_mut().zip(cross_out.iter()) {
+            *r += c;
+        }
+        let normed = self.ln3.forward(&residual)?;
+        let ffn_out = self.ffn.forward(&normed)?;
+        for (r, f) in residual.iter_mut().zip(ffn_out.iter()) {
+            *r += f;
+        }
+        Ok((residual, weights))
+    }
+
     /// Forward pass through decoder block using fused FFN
     ///
     /// This is identical to `forward()` but uses FusedFFN for the FFN step,
@@ -2197,6 +2223,82 @@ impl Decoder {
 
         // Project to vocabulary (x @ embedding.T)
         Ok(self.project_to_vocab(&x, seq_len))
+    }
+
+    fn heads_for_layer(alignment_heads: &[(usize, usize)], layer_idx: usize) -> Vec<usize> {
+        let mut heads = Vec::new();
+        for &(l, h) in alignment_heads {
+            if l == layer_idx && !heads.contains(&h) {
+                heads.push(h);
+            }
+        }
+        heads
+    }
+
+    /// Teacher-forced forward pass returning `(logits, selected_head_weights)` in `alignment_heads` order.
+    ///
+    /// Layers with no requested alignment heads use the normal fast `DecoderBlock::forward` path.
+    pub fn forward_with_cross_attention(
+        &self,
+        tokens: &[u32],
+        encoder_output: &[f32],
+        alignment_heads: &[(usize, usize)],
+    ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
+        let seq_len = tokens.len();
+        if seq_len == 0 || seq_len > self.max_len || encoder_output.len() % self.d_model != 0 {
+            return Err(WhisperError::Model(
+                "invalid tokens or encoder output size".into(),
+            ));
+        }
+        if self.rope.is_some() {
+            return Err(WhisperError::Model(
+                "cross-attention weights require Whisper MHA decoder".into(),
+            ));
+        }
+        if let Some(&(l, h)) = alignment_heads
+            .iter()
+            .find(|&&(l, h)| l >= self.n_layers || h >= self.n_heads)
+        {
+            return Err(WhisperError::Config(format!(
+                "alignment head ({l},{h}) out of bounds"
+            )));
+        }
+        let mut x = self.embed_tokens(tokens)?;
+        let pe = &self.positional_embedding[..seq_len * self.d_model];
+        for (dst, &p) in x.iter_mut().zip(pe) {
+            *dst += p;
+        }
+        let causal_mask = MultiHeadAttention::causal_mask(seq_len);
+        let mut captured: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(alignment_heads.len());
+        for (layer_idx, block) in self.blocks.iter().enumerate() {
+            let layer_heads = Self::heads_for_layer(alignment_heads, layer_idx);
+            if layer_heads.is_empty() {
+                x = block.forward(&x, encoder_output, Some(&causal_mask))?;
+            } else {
+                let (nx, w) = block.forward_with_cross_attention(
+                    &x,
+                    encoder_output,
+                    Some(&causal_mask),
+                    &layer_heads,
+                )?;
+                x = nx;
+                let it = layer_heads.into_iter().zip(w);
+                captured.extend(it.map(|(h, w)| (layer_idx, h, w)));
+            }
+        }
+        x = self.ln_post.forward(&x)?;
+        let logits = self.project_to_vocab(&x, seq_len);
+        let ordered = alignment_heads
+            .iter()
+            .map(|&(l, h)| {
+                captured
+                    .iter()
+                    .find(|(cl, ch, _)| *cl == l && *ch == h)
+                    .map(|(_, _, w)| w.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        Ok((logits, ordered))
     }
 
     /// Forward pass with activation probing
