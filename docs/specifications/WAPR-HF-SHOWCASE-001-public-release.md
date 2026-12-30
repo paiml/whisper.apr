@@ -45,7 +45,10 @@ Every public release bundle MUST include `CERTIFICATES.json` binding the publish
   "spec": "WAPR-HF-SHOWCASE-001",
   "repo": "paiml/parakeet-tdt-0.6b-v3-code-apr",
   "lean_repo": "paiml/aprender-lean",
+  "lean_commit": "0123456789abcdef0123456789abcdef01234567",
   "lean_toolchain": "leanprover/lean4:v4.38.0-rc2",
+  "model_blake3": "0000000000000000000000000000000000000000000000000000000000000000",
+  "theorem_count": 27,
   "sorry_count": 0,
   "telemetry_enabled": false,
   "modules": [
@@ -95,20 +98,21 @@ A release bundle `<bundle_dir>` is cleared for `huggingface-cli upload` / `apr p
 
 | Gate | Requirement | Formal Proof | Mechanical Check (`verify_hf_release_bundle.sh`) |
 | :--- | :--- | :--- | :--- |
-| **Gate 1: Data Wall** | Non-empty bundle; zero `Privacy Policy` private speaker tokens or adapters. | `private_speaker_always_blocked` | Anti-vacuity file count `>= 1` + filename & content scan for private speaker tokens. |
-| **Gate 2: License & Attribution** | Permissive license (`CC-BY-4.0` / `MIT` / `Apache-2.0`), zero GPL/copyleft strings, explicit NVIDIA `nvidia/parakeet-tdt-0.6b-v3` + `CC-BY-4.0` attribution. | `gpl_always_blocked` | Rejects GPL/AGPL/LGPL strings; requires `CC-BY-4.0` and `NVIDIA` attribution in `README.md`. |
-| **Gate 3: Size & Receipts** | `int4-qat.apr` exists, `0 < size <= 350 MiB` (`367001600` bytes); `BLAKE3SUMS.txt` present and non-empty; zero `[PENDING_HW_RECEIPT]` markers. | `oversized_int4_blocked` | Exact byte-size check + `BLAKE3SUMS.txt` check + pending-marker grep. |
-| **Gate 4: Proof Cert & Air-Gap** | `CERTIFICATES.json` present, binds all 5 `AprenderLeanCore.Speech.*` modules, `"sorry_count": 0`, `"telemetry_enabled": false`. | `missing_cert_blocked`, `airgap_telemetry_blocked`, `clean_public_release_allowed` | Validates `CERTIFICATES.json` module bindings, zero-sorry assertion, and zero-telemetry assertion. |
+| **Gate 1: Data Wall** | Non-empty bundle; zero symlinks; zero `Privacy Policy` private speaker tokens or adapters at any directory depth. | `private_speaker_always_blocked` | Anti-vacuity file count `>= 1` + symlink rejection (`-type l`) + unbounded-depth filename & text/license content scan for private speaker tokens. |
+| **Gate 2: License & Attribution** | Permissive license (`CC-BY-4.0` / `MIT` / `Apache-2.0`), zero GPL/copyleft strings, zero Python/ONNX/PyTorch runtime artifacts, explicit YAML frontmatter `license:` plus NVIDIA `nvidia/parakeet-tdt-0.6b-v3` + `CC-BY-4.0` attribution (for `model` bundles). | `gpl_always_blocked` | Rejects GPL/AGPL/LGPL strings (including `LICENSE*`/`NOTICE*`/`COPYING*`) and `*.py`/`requirements*.txt`/`*.onnx`/`*.pt`/`*.pth`/`*.whl`; validates `README.md` YAML frontmatter `license:` and `model` vs `eval` attribution. |
+| **Gate 3: Size & Receipts** | For `model` bundles: `int4-qat.apr` exists, `0 < size <= 350 MiB` (`367001600` bytes). For all bundles: `BLAKE3SUMS.txt` valid 64-hex format listing required artifacts (verified via `b3sum` when available); zero `[PENDING_HW_RECEIPT]` markers. | `oversized_int4_blocked` | Exact byte-size check + `BLAKE3SUMS.txt` schema/entry/`b3sum --check` validation + unbounded-depth pending-marker grep. |
+| **Gate 4: Proof Cert & Air-Gap** | `CERTIFICATES.json` present, binds required provenance fields (`spec`, `repo`, `lean_repo`, `lean_commit`, `lean_toolchain`, `model_blake3`, `theorem_count`), all 5 exact quoted `AprenderLeanCore.Speech.*` modules, exact integer `"sorry_count": 0`, `"telemetry_enabled": false`. | `missing_cert_blocked`, `airgap_telemetry_blocked`, `clean_public_release_allowed` | Validates `CERTIFICATES.json` required fields, exact quoted module bindings, unique integer zero-sorry assertion, and unique zero-telemetry assertion. |
 
 ---
 
 ## 7. Pre-Publish Verification Protocol
 
-Before pushing any artifact to `paiml/parakeet-tdt-0.6b-v3-code-apr` or `paiml/tech-asr-eval-v1`, run both the verifier's own self-test (1 positive + 7 negative failure assertions including anti-vacuity) and the bundle check:
+Before pushing any artifact to `paiml/parakeet-tdt-0.6b-v3-code-apr` (`--bundle-type model`, default) or `paiml/tech-asr-eval-v1` (`--bundle-type eval`), run both the verifier's own self-test and the bundle check:
 
 ```bash
 scripts/verify_hf_release_bundle.sh --self-test
-scripts/verify_hf_release_bundle.sh /path/to/staged-hf-bundle
+scripts/verify_hf_release_bundle.sh --bundle-type model /path/to/staged-model-bundle
+scripts/verify_hf_release_bundle.sh --bundle-type eval /path/to/staged-eval-bundle
 ```
 
-Both commands MUST exit `0`. Any non-zero exit code halts publication immediately (Jidoka stop-the-line).
+All commands MUST exit `0`. Any non-zero exit code halts publication immediately (Jidoka stop-the-line).
