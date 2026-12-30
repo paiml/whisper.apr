@@ -52,7 +52,7 @@ pub fn scores_to_int_costs(weights: &[f32], scale: i64) -> WhisperResult<Vec<i64
             return Err(cfg_err(format!("dtw: non-finite weight at index {idx}")));
         }
         let scaled = f64::from(w) * scale_f;
-        if !scaled.is_finite() || scaled < -MAX_EXACT_F64_INT || scaled > MAX_EXACT_F64_INT {
+        if !scaled.is_finite() || !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&scaled) {
             return Err(cfg_err(format!("dtw: cost overflow at index {idx}")));
         }
         let trunc_i = scaled as i64;
