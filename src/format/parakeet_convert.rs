@@ -9,6 +9,8 @@ pub const INT4_GROUP_SIZE: usize = 32;
 /// Target quantization mode for Parakeet APR conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParakeetQuantMode {
+    /// 32-bit IEEE floating-point weights (unquantized).
+    Fp32,
     /// 16-bit IEEE floating-point weights.
     Fp16,
     /// 8-bit symmetric integer weights.
@@ -22,6 +24,7 @@ impl ParakeetQuantMode {
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
+            Self::Fp32 => "fp32",
             Self::Fp16 => "fp16",
             Self::Int8 => "int8",
             Self::Int4Group32 => "int4_group32",
@@ -32,6 +35,7 @@ impl ParakeetQuantMode {
     #[must_use]
     pub const fn bits_per_weight(&self) -> u8 {
         match self {
+            Self::Fp32 => 32,
             Self::Fp16 => 16,
             Self::Int8 => 8,
             Self::Int4Group32 => 4,

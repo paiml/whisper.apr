@@ -7,6 +7,8 @@ use super::{
 
 #[test]
 fn test_quant_mode_labels_and_bits() {
+    assert_eq!(ParakeetQuantMode::Fp32.as_str(), "fp32");
+    assert_eq!(ParakeetQuantMode::Fp32.bits_per_weight(), 32);
     assert_eq!(ParakeetQuantMode::Fp16.as_str(), "fp16");
     assert_eq!(ParakeetQuantMode::Fp16.bits_per_weight(), 16);
     assert_eq!(ParakeetQuantMode::Int8.as_str(), "int8");
@@ -91,7 +93,7 @@ fn test_group32_int4_round_trip_error_bound() {
     let restored = dequantize_group32_int4(&packed).expect("dequantize should succeed");
     assert_eq!(restored.len(), weights.len());
 
-    let tol = 0.15 * max_abs;
+    let tol = max_abs / 14.0 + 1e-5;
     for (orig, rec) in weights.iter().zip(restored.iter()) {
         assert!(
             (orig - rec).abs() < tol,

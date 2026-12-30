@@ -46,25 +46,108 @@ pub struct SafetensorEntry {
     pub data_end: usize,
 }
 
-fn take_str<'a>(s: &mut &'a str) -> Res<&'a str> {
-    let r = s
-        .trim_start()
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn trim_json_ws_start(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && is_json_ws(bytes[i]) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+fn trim_json_ws(s: &str) -> &str {
+    let s = trim_json_ws_start(s);
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && is_json_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn parse_hex4(s: &str) -> Res<(u16, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return Err("truncated \\uXXXX escape in JSON string");
+    }
+    if !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+        return Err("invalid hex digit in \\uXXXX escape");
+    }
+    let val = u16::from_str_radix(&s[..4], 16).map_err(|_| "invalid \\uXXXX escape")?;
+    Ok((val, &s[4..]))
+}
+
+fn decode_unicode_escape<'a>(s: &'a str) -> Res<(char, &'a str)> {
+    let (hi, rest) = parse_hex4(s)?;
+    if (0xD800..=0xDBFF).contains(&hi) {
+        let after_prefix = rest
+            .strip_prefix("\\u")
+            .ok_or("missing low surrogate in JSON string")?;
+        let (lo, rest2) = parse_hex4(after_prefix)?;
+        if !(0xDC00..=0xDFFF).contains(&lo) {
+            return Err("invalid low surrogate in JSON string");
+        }
+        let cp = 0x10000u32 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
+        let ch = char::from_u32(cp).ok_or("invalid surrogate scalar value")?;
+        return Ok((ch, rest2));
+    }
+    if (0xDC00..=0xDFFF).contains(&hi) {
+        return Err("lone low surrogate in JSON string");
+    }
+    let ch = char::from_u32(u32::from(hi)).ok_or("invalid unicode escape")?;
+    Ok((ch, rest))
+}
+
+fn decode_escape<'a>(s: &'a str) -> Res<(char, &'a str)> {
+    let Some(esc) = s.chars().next() else {
+        return Err("unterminated escape in JSON string");
+    };
+    let rest = &s[esc.len_utf8()..];
+    match esc {
+        '"' => Ok(('"', rest)),
+        '\\' => Ok(('\\', rest)),
+        '/' => Ok(('/', rest)),
+        'b' => Ok(('\u{0008}', rest)),
+        'f' => Ok(('\u{000C}', rest)),
+        'n' => Ok(('\n', rest)),
+        'r' => Ok(('\r', rest)),
+        't' => Ok(('\t', rest)),
+        'u' => decode_unicode_escape(rest),
+        _ => Err("invalid JSON escape sequence"),
+    }
+}
+
+fn take_str(s: &mut &str) -> Res<String> {
+    let mut cur = trim_json_ws_start(s)
         .strip_prefix('"')
         .ok_or("expected JSON string")?;
-    let mut esc = false;
-    for (i, b) in r.bytes().enumerate() {
-        if b == b'"' && !esc {
-            *s = &r[i + 1..];
-            return Ok(&r[..i]);
+    let mut out = String::new();
+    while let Some(c) = cur.chars().next() {
+        cur = &cur[c.len_utf8()..];
+        if c == '"' {
+            *s = cur;
+            return Ok(out);
         }
-        esc = b == b'\\' && !esc;
+        if (c as u32) <= 0x1F {
+            return Err("unescaped control character in JSON string");
+        }
+        if c == '\\' {
+            let (decoded, next) = decode_escape(cur)?;
+            out.push(decoded);
+            cur = next;
+        } else {
+            out.push(c);
+        }
     }
     Err("unterminated JSON string")
 }
 
 fn take_obj<'a>(s: &mut &'a str) -> Res<&'a str> {
-    let start = s
-        .trim_start()
+    let start = trim_json_ws_start(s)
         .strip_prefix('{')
         .ok_or("expected '{' in JSON")?;
     let mut cur = start;
@@ -96,45 +179,73 @@ fn take_obj<'a>(s: &mut &'a str) -> Res<&'a str> {
     Err("unterminated JSON object")
 }
 
+fn parse_json_usize(raw: &str) -> Res<usize> {
+    let trimmed = trim_json_ws(raw);
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return Err("empty element in JSON integer array");
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return Err("leading zero in JSON integer");
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return Err("invalid unsigned integer in JSON array");
+    }
+    trimmed
+        .parse::<usize>()
+        .map_err(|_| "unsigned integer overflow in JSON array")
+}
+
 fn take_usize_array(s: &mut &str) -> Res<Vec<usize>> {
-    let after_open = s
-        .trim_start()
+    let after_open = trim_json_ws_start(s)
         .strip_prefix('[')
         .ok_or("expected '[' for JSON array")?;
     let (raw, rest) = after_open
         .split_once(']')
         .ok_or("unterminated JSON array")?;
     *s = rest;
-    if raw.trim().is_empty() {
+    if trim_json_ws(raw).is_empty() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for item in raw.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            return Err("empty element in JSON integer array");
-        }
-        let val = trimmed
-            .parse::<usize>()
-            .map_err(|_| "invalid unsigned integer in JSON array")?;
-        out.push(val);
+        out.push(parse_json_usize(item)?);
     }
     Ok(out)
 }
 
 fn expect_comma_or_end(s: &mut &str) -> Res<bool> {
-    *s = s.trim_start();
+    *s = trim_json_ws_start(s);
     if s.is_empty() {
         return Ok(false);
     }
     let rest = s
         .strip_prefix(',')
         .ok_or("expected ',' between JSON fields")?;
-    *s = rest.trim_start();
+    *s = trim_json_ws_start(rest);
     if s.is_empty() {
         return Err("trailing comma in JSON object");
     }
     Ok(true)
+}
+
+fn validate_metadata_obj(mut body: &str) -> Res<()> {
+    let mut seen_keys: Vec<String> = Vec::new();
+    while !trim_json_ws(body).is_empty() {
+        let key = take_str(&mut body)?;
+        if seen_keys.iter().any(|k| k == &key) {
+            return Err("duplicate key in __metadata__ object");
+        }
+        seen_keys.push(key);
+        body = trim_json_ws_start(body)
+            .strip_prefix(':')
+            .ok_or("expected ':' in __metadata__ object")?;
+        let _val = take_str(&mut body)?;
+        if !expect_comma_or_end(&mut body)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn parse_dtype(label: &str) -> Res<SafetensorDtype> {
@@ -153,18 +264,17 @@ fn checked_byte_len(shape: &[usize], dtype: SafetensorDtype) -> Res<usize> {
         .ok_or("tensor byte size overflow")
 }
 
-fn parse_entry(mut body: &str, name: &str, base: usize, file_len: usize) -> Res<SafetensorEntry> {
+fn parse_entry(mut body: &str, name: String, base: usize, file_len: usize) -> Res<SafetensorEntry> {
     let mut dtype = None;
     let mut shape = None;
     let mut offsets = None;
-    while !body.trim().is_empty() {
+    while !trim_json_ws(body).is_empty() {
         let key = take_str(&mut body)?;
-        body = body
-            .trim_start()
+        body = trim_json_ws_start(body)
             .strip_prefix(':')
             .ok_or("expected ':' in tensor entry")?;
-        match key {
-            "dtype" if dtype.is_none() => dtype = Some(parse_dtype(take_str(&mut body)?)?),
+        match key.as_str() {
+            "dtype" if dtype.is_none() => dtype = Some(parse_dtype(&take_str(&mut body)?)?),
             "shape" if shape.is_none() => shape = Some(take_usize_array(&mut body)?),
             "data_offsets" if offsets.is_none() => offsets = Some(take_usize_array(&mut body)?),
             _ => return Err("unexpected or duplicate field in tensor entry"),
@@ -178,7 +288,7 @@ fn parse_entry(mut body: &str, name: &str, base: usize, file_len: usize) -> Res<
     let offsets = offsets.ok_or("missing data_offsets field")?;
     let (data_start, data_end) = validate_entry_offsets(&offsets, &shape, dtype, base, file_len)?;
     Ok(SafetensorEntry {
-        name: String::from(name),
+        name,
         dtype,
         shape,
         data_start,
@@ -215,6 +325,50 @@ fn validate_entry_offsets(
     Ok((start, end))
 }
 
+fn validate_non_overlapping_offsets(entries: &[SafetensorEntry]) -> Res<()> {
+    let mut spans: Vec<(usize, usize)> = entries
+        .iter()
+        .filter(|e| e.data_start < e.data_end)
+        .map(|e| (e.data_start, e.data_end))
+        .collect();
+    spans.sort_unstable_by_key(|&(start, end)| (start, end));
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping tensor data_offsets in safetensors header");
+        }
+    }
+    Ok(())
+}
+
+fn parse_header_entries(mut body: &str, base: usize, file_len: usize) -> Res<Vec<SafetensorEntry>> {
+    let mut seen_metadata = false;
+    let mut entries: Vec<SafetensorEntry> = Vec::new();
+    while !trim_json_ws(body).is_empty() {
+        let key = take_str(&mut body)?;
+        body = trim_json_ws_start(body)
+            .strip_prefix(':')
+            .ok_or("expected ':' in safetensors header")?;
+        let blk = take_obj(&mut body)?;
+        if key == "__metadata__" {
+            if seen_metadata {
+                return Err("duplicate __metadata__ key in safetensors header");
+            }
+            seen_metadata = true;
+            validate_metadata_obj(blk)?;
+        } else {
+            if entries.iter().any(|e| e.name == key) {
+                return Err("duplicate tensor key in safetensors header");
+            }
+            entries.push(parse_entry(blk, key, base, file_len)?);
+        }
+        if !expect_comma_or_end(&mut body)? {
+            break;
+        }
+    }
+    validate_non_overlapping_offsets(&entries)?;
+    Ok(entries)
+}
+
 /// Parse a `.safetensors` binary header and return `(entries, data_base)`.
 pub fn parse_safetensors_header(
     bytes: &[u8],
@@ -232,28 +386,11 @@ pub fn parse_safetensors_header(
         .get(8..base)
         .ok_or("truncated safetensors header payload")?;
     let mut hdr = core::str::from_utf8(hdr_bytes).map_err(|_| "non-UTF-8 safetensors header")?;
-    let mut body = take_obj(&mut hdr)?;
-    if !hdr.trim().is_empty() {
+    let body = take_obj(&mut hdr)?;
+    if !trim_json_ws(hdr).is_empty() {
         return Err("trailing data after safetensors JSON header");
     }
-    let mut entries: Vec<SafetensorEntry> = Vec::new();
-    while !body.trim().is_empty() {
-        let key = take_str(&mut body)?;
-        body = body
-            .trim_start()
-            .strip_prefix(':')
-            .ok_or("expected ':' in safetensors header")?;
-        let blk = take_obj(&mut body)?;
-        if key != "__metadata__" {
-            if entries.iter().any(|e| e.name == key) {
-                return Err("duplicate tensor key in safetensors header");
-            }
-            entries.push(parse_entry(blk, key, base, bytes.len())?);
-        }
-        if !expect_comma_or_end(&mut body)? {
-            break;
-        }
-    }
+    let entries = parse_header_entries(body, base, bytes.len())?;
     Ok((entries, base))
 }
 
@@ -325,20 +462,28 @@ pub struct ParakeetVocab(Vec<String>);
 
 impl ParakeetVocab {
     /// Parse a `\t`-separated SentencePiece `.vocab` TSV table.
+    ///
+    /// Strips at most one trailing EOF newline (`\r\n` or `\n`) and rejects any
+    /// blank line so SentencePiece token IDs can never silently shift.
     pub fn from_vocab_tsv(tsv: &str) -> Result<Self, &'static str> {
+        let trimmed = tsv
+            .strip_suffix("\r\n")
+            .or_else(|| tsv.strip_suffix('\n'))
+            .unwrap_or(tsv);
+        if trimmed.is_empty() {
+            return Err("empty vocab TSV");
+        }
         let mut tokens = Vec::new();
-        for line in tsv.lines() {
+        for raw_line in trimmed.split('\n') {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             if line.is_empty() {
-                continue;
+                return Err("blank line in vocab TSV");
             }
             let piece = line.split('\t').next().unwrap_or(line);
             if piece.is_empty() {
                 return Err("empty token piece in vocab TSV");
             }
             tokens.push(String::from(piece));
-        }
-        if tokens.is_empty() {
-            return Err("empty vocab TSV");
         }
         Ok(Self(tokens))
     }
@@ -392,21 +537,36 @@ pub struct ConvertedParakeetBundle {
 }
 
 /// Parse, remap, and convert a Parakeet-TDT `.safetensors` buffer into an APR bundle.
+///
+/// Only [`ParakeetQuantMode::Fp32`] and [`ParakeetQuantMode::Int4Group32`] are supported;
+/// [`ParakeetQuantMode::Fp16`] and [`ParakeetQuantMode::Int8`] are rejected fail-closed so
+/// FP32 payloads are never mislabeled.
 pub fn convert_safetensors_buffer(
     bytes: &[u8],
     quant: ParakeetQuantMode,
     arch: &str,
 ) -> Result<ConvertedParakeetBundle, &'static str> {
+    if matches!(quant, ParakeetQuantMode::Fp16 | ParakeetQuantMode::Int8) {
+        return Err("unsupported Parakeet quantization mode (only Fp32 and Int4Group32 supported)");
+    }
     let (entries, base) = parse_safetensors_header(bytes)?;
     let metadata = pc::build_parakeet_apr_metadata(arch, quant, entries.len())?;
     let (mut f32_tensors, mut int4_tensors) = (Vec::new(), Vec::new());
     for entry in entries {
         let apr_key = ParakeetKeyMapper::map_key(&entry.name)?;
         let values = extract_tensor_f32(bytes, base, &entry)?;
-        if quant == ParakeetQuantMode::Int4Group32 {
-            int4_tensors.push((apr_key, pc::quantize_group32_int4(&values, entry.shape)?));
-        } else {
-            f32_tensors.push((apr_key, entry.shape, values));
+        match quant {
+            ParakeetQuantMode::Int4Group32 => {
+                int4_tensors.push((apr_key, pc::quantize_group32_int4(&values, entry.shape)?));
+            }
+            ParakeetQuantMode::Fp32 => {
+                f32_tensors.push((apr_key, entry.shape, values));
+            }
+            ParakeetQuantMode::Fp16 | ParakeetQuantMode::Int8 => {
+                return Err(
+                    "unsupported Parakeet quantization mode (only Fp32 and Int4Group32 supported)",
+                );
+            }
         }
     }
     Ok(ConvertedParakeetBundle {

@@ -169,7 +169,7 @@ fn test_extract_and_convert_refuse_nan_and_inf_tensors() {
     let (entries, base) = parse_safetensors_header(&f32_nan).expect("header valid");
     assert!(extract_tensor_f32(&f32_nan, base, &entries[0]).is_err());
     assert!(
-        convert_safetensors_buffer(&f32_nan, ParakeetQuantMode::Fp16, "parakeet-tdt-0.6b-v3")
+        convert_safetensors_buffer(&f32_nan, ParakeetQuantMode::Fp32, "parakeet-tdt-0.6b-v3")
             .is_err()
     );
 
@@ -208,7 +208,7 @@ fn test_parakeet_vocab_sentencepiece_roundtrip_and_refusals() {
 }
 
 #[test]
-fn test_convert_safetensors_buffer_int4_and_fp16_and_unknown_key() {
+fn test_convert_safetensors_buffer_int4_fp32_and_refusals() {
     let weights = [0.0f32, 1.0, -2.0, 3.5];
     let mut payload = Vec::new();
     for &w in &weights {
@@ -234,18 +234,26 @@ fn test_convert_safetensors_buffer_int4_and_fp16_and_unknown_key() {
     // max_abs = 3.5 => scale = 0.5; all weights [0.0, 1.0, -2.0, 3.5] are exact multiples of 0.5!
     assert_eq!(restored, weights.to_vec());
 
-    let fp16_bundle =
-        convert_safetensors_buffer(&buf, ParakeetQuantMode::Fp16, "parakeet-tdt-0.6b-v3")
-            .expect("FP16 conversion should succeed");
-    assert_eq!(fp16_bundle.metadata.quant, "fp16");
-    assert!(fp16_bundle.int4_tensors.is_empty());
-    assert_eq!(fp16_bundle.f32_tensors.len(), 1);
+    let fp32_bundle =
+        convert_safetensors_buffer(&buf, ParakeetQuantMode::Fp32, "parakeet-tdt-0.6b-v3")
+            .expect("FP32 conversion should succeed");
+    assert_eq!(fp32_bundle.metadata.quant, "fp32");
+    assert!(fp32_bundle.int4_tensors.is_empty());
+    assert_eq!(fp32_bundle.f32_tensors.len(), 1);
     assert_eq!(
-        fp16_bundle.f32_tensors[0].0,
+        fp32_bundle.f32_tensors[0].0,
         "parakeet.encoder.pre_encode.w"
     );
-    assert_eq!(fp16_bundle.f32_tensors[0].1, vec![2, 2]);
-    assert_eq!(fp16_bundle.f32_tensors[0].2, weights.to_vec());
+    assert_eq!(fp32_bundle.f32_tensors[0].1, vec![2, 2]);
+    assert_eq!(fp32_bundle.f32_tensors[0].2, weights.to_vec());
+
+    // Fail-closed: Fp16 and Int8 must be refused rather than mislabeling FP32 payloads.
+    assert!(
+        convert_safetensors_buffer(&buf, ParakeetQuantMode::Fp16, "parakeet-tdt-0.6b-v3").is_err()
+    );
+    assert!(
+        convert_safetensors_buffer(&buf, ParakeetQuantMode::Int8, "parakeet-tdt-0.6b-v3").is_err()
+    );
 
     let bad_key_buf = build_safetensors(
         r#"{"unknown.layer.weight":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#,
@@ -253,8 +261,194 @@ fn test_convert_safetensors_buffer_int4_and_fp16_and_unknown_key() {
     );
     assert!(convert_safetensors_buffer(
         &bad_key_buf,
-        ParakeetQuantMode::Fp16,
+        ParakeetQuantMode::Fp32,
         "parakeet-tdt-0.6b-v3",
     )
     .is_err());
+}
+
+#[test]
+fn test_json_string_unescaping_and_escape_duplicate_key_detection() {
+    // Valid JSON escapes in tensor key & metadata value (including surrogate pair U+1F600).
+    let valid_escapes = build_safetensors(
+        r#"{"\u005f_metadata__":{"note":"\"\\\/\b\f\n\r\t\uD83D\uDE00"},"joint.\u0077":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    let (entries, _) =
+        parse_safetensors_header(&valid_escapes).expect("valid RFC 8259 escapes should parse");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "joint.w");
+
+    // Duplicate tensor key via \uXXXX escape bypass must be rejected.
+    let esc_dup = build_safetensors(
+        r#"{"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"joint.\u0077":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#,
+        &[0u8; 8],
+    );
+    assert!(parse_safetensors_header(&esc_dup).is_err());
+
+    // Duplicate __metadata__ (literal + literal, and literal + escaped) must be rejected.
+    let dup_meta_lit = build_safetensors(
+        r#"{"__metadata__":{"a":"1"},"__metadata__":{"b":"2"},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&dup_meta_lit).is_err());
+
+    let dup_meta_esc = build_safetensors(
+        r#"{"__metadata__":{"a":"1"},"\u005f_metadata__":{"b":"2"},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&dup_meta_esc).is_err());
+
+    // Unescaped ASCII control characters (0x00..=0x1F) inside strings must be rejected.
+    let ctrl_char = build_safetensors(
+        "{\"__metadata__\":{\"a\":\"bad\x01char\"},\"joint.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&ctrl_char).is_err());
+
+    let raw_newline = build_safetensors(
+        "{\"__metadata__\":{\"a\":\"bad\nline\"},\"joint.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&raw_newline).is_err());
+
+    // Invalid escapes and lone UTF-16 surrogates must be rejected.
+    let bad_esc = build_safetensors(
+        r#"{"__metadata__":{"a":"\x41"},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&bad_esc).is_err());
+
+    let lone_high = build_safetensors(
+        r#"{"__metadata__":{"a":"\uD83D"},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&lone_high).is_err());
+
+    let lone_low = build_safetensors(
+        r#"{"__metadata__":{"a":"\uDE00"},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&lone_low).is_err());
+}
+
+#[test]
+fn test_metadata_validation_and_trailing_garbage_and_depth_limit() {
+    // Malformed __metadata__ body must be rejected.
+    let malformed_meta = build_safetensors(
+        r#"{"__metadata__":{ @@@ [ : , },"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&malformed_meta).is_err());
+
+    // Non-string value in __metadata__ must be rejected.
+    let non_str_meta = build_safetensors(
+        r#"{"__metadata__":{"k":123},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&non_str_meta).is_err());
+
+    // Duplicate key inside __metadata__ (via escape) must be rejected.
+    let dup_inner_meta = build_safetensors(
+        r#"{"__metadata__":{"a":"1","\u0061":"2"},"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&dup_inner_meta).is_err());
+
+    // Trailing non-whitespace garbage after root JSON object must be rejected.
+    let trailing_garbage = build_safetensors(
+        r#"{"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}} garbage"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&trailing_garbage).is_err());
+
+    let trailing_nbsp = build_safetensors(
+        "{\"joint.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}\u{00A0}",
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&trailing_nbsp).is_err());
+
+    // Deeply nested JSON exceeding MAX_JSON_DEPTH (64) must be rejected.
+    let mut deep = String::new();
+    for _ in 0..65 {
+        deep.push('{');
+    }
+    for _ in 0..65 {
+        deep.push('}');
+    }
+    let deep_buf = build_safetensors(&deep, &[]);
+    assert!(parse_safetensors_header(&deep_buf).is_err());
+}
+
+#[test]
+fn test_strict_json_integers_whitespace_and_non_overlapping_offsets() {
+    // Reject "+4", leading zero "04", "00", and non-ASCII whitespace (\u{00A0}).
+    let plus_sign = build_safetensors(
+        r#"{"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[0,+4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&plus_sign).is_err());
+
+    let leading_zero = build_safetensors(
+        r#"{"joint.w":{"dtype":"F32","shape":[01],"data_offsets":[0,04]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&leading_zero).is_err());
+
+    let double_zero = build_safetensors(
+        r#"{"joint.w":{"dtype":"F32","shape":[1],"data_offsets":[00,4]}}"#,
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&double_zero).is_err());
+
+    let unicode_ws = build_safetensors(
+        "\u{00A0}{\"joint.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&unicode_ws).is_err());
+
+    let unicode_ws_in_array = build_safetensors(
+        "{\"joint.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,\u{00A0}4]}}",
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_header(&unicode_ws_in_array).is_err());
+
+    // Overlapping data_offsets (partial overlap and identical range) must be rejected.
+    let partial_overlap = build_safetensors(
+        r#"{"joint.a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"joint.b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#,
+        &[0u8; 12],
+    );
+    assert!(parse_safetensors_header(&partial_overlap).is_err());
+
+    let identical_overlap = build_safetensors(
+        r#"{"joint.a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"joint.b":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        &[0u8; 8],
+    );
+    assert!(parse_safetensors_header(&identical_overlap).is_err());
+
+    // Out-of-order non-overlapping spans [8, 16) then [0, 8) must be accepted.
+    let unordered_disjoint = build_safetensors(
+        r#"{"joint.b":{"dtype":"F32","shape":[2],"data_offsets":[8,16]},"joint.a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+        &[0u8; 16],
+    );
+    let (entries, _) = parse_safetensors_header(&unordered_disjoint)
+        .expect("out-of-order disjoint spans should parse");
+    assert_eq!(entries.len(), 2);
+}
+
+#[test]
+fn test_vocab_tsv_rejects_blank_interior_lines_and_preserves_crlf() {
+    // Valid CRLF with single trailing newline preserves exact token IDs.
+    let crlf_tsv = "<unk>\t0.0\r\n\u{2581}hi\t-1.0\r\n";
+    let vocab = ParakeetVocab::from_vocab_tsv(crlf_tsv).expect("valid CRLF vocab TSV");
+    assert_eq!(vocab.len(), 2);
+    assert_eq!(vocab.token(0), Some("<unk>"));
+    assert_eq!(vocab.token(1), Some("\u{2581}hi"));
+
+    // Blank interior line must be rejected (never silently shift token IDs).
+    assert!(ParakeetVocab::from_vocab_tsv("<unk>\t0.0\n\n\u{2581}hi\t-1.0\n").is_err());
+    assert!(ParakeetVocab::from_vocab_tsv("<unk>\t0.0\r\n\r\n\u{2581}hi\t-1.0\r\n").is_err());
+    // Leading blank line and extra trailing blank line must also be rejected.
+    assert!(ParakeetVocab::from_vocab_tsv("\n<unk>\t0.0\n").is_err());
+    assert!(ParakeetVocab::from_vocab_tsv("<unk>\t0.0\n\n").is_err());
 }
