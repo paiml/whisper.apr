@@ -378,3 +378,112 @@ fn test_hotword_booster_multiple_add_same_first_token() {
     // Should handle multiple hotwords starting with same token
     assert_eq!(booster.len(), 2);
 }
+
+#[test]
+fn test_hotword_booster_shared_first_token_does_not_accumulate() {
+    // Regression test: N hotwords sharing a single-character BPE first token
+    // must NOT sum their first-token biases to max_bias (5.0) and hijack
+    // decoding into a 1-token loop across timestamps.
+    let mut booster = HotwordBooster::new();
+    let shared_prefix: u32 = 327;
+    for i in 0..10u32 {
+        booster.add_hotword_with_tokens_default(&format!("term_{i}"), vec![shared_prefix, 100 + i]);
+    }
+
+    // Empty context (start of window) and post-timestamp context (no prefix match)
+    for context in [&[][..], &[50364u32][..]] {
+        let mut logits = vec![0.0f32; 600];
+        logits[500] = 12.0; // true acoustic winner
+        logits[shared_prefix as usize] = 9.0; // unrelated shared-prefix token (3.0 margin below)
+
+        booster.apply_bias(&mut logits, context);
+
+        // Exact expected bias: default_bias (1.0) * partial_match_decay (0.9) = 0.9
+        let applied = logits[shared_prefix as usize] - 9.0;
+        assert!(
+            (applied - 0.9).abs() < 1e-6,
+            "shared first-token bias must be 0.9, got {applied}"
+        );
+        // True acoustic winner must still beat the biased prefix token (12.0 > 9.9)
+        assert!(logits[500] > logits[shared_prefix as usize]);
+    }
+}
+
+#[test]
+fn test_hotword_booster_shared_continuation_token_takes_strongest_bias() {
+    let mut booster = HotwordBooster::new();
+    // Four hotwords sharing prefix [100] and continuation token 200
+    booster.add_hotword_with_tokens("alpha", vec![100, 200], 1.0);
+    booster.add_hotword_with_tokens("beta", vec![100, 200], 1.5);
+    booster.add_hotword_with_tokens("gamma", vec![100, 200], 1.0);
+    booster.add_hotword_with_tokens("delta", vec![100, 200], 1.0);
+
+    let mut logits = vec![0.0f32; 300];
+    booster.apply_bias(&mut logits, &[100]);
+
+    // Strongest individual continuation bias: 1.5 * (1.0 + 1/2) = 2.25
+    assert!(
+        (logits[200] - 2.25).abs() < 1e-6,
+        "expected strongest continuation bias 2.25, got {}",
+        logits[200]
+    );
+}
+
+#[test]
+fn test_hotword_booster_merge_bias_negative_and_tie_break() {
+    // Larger-magnitude negative bias wins over smaller positive bias
+    let mut booster = HotwordBooster::new();
+    booster.add_hotword_with_tokens("pos", vec![42, 1], 1.0);
+    booster.add_hotword_with_tokens("neg", vec![42, 2], -2.0);
+    let mut logits = vec![0.0f32; 64];
+    booster.apply_bias(&mut logits, &[]);
+    assert!((logits[42] - (-1.8)).abs() < 1e-6);
+
+    // Equal-magnitude tie breaks deterministically toward positive regardless of order
+    let mut tie_a = HotwordBooster::new();
+    tie_a.add_hotword_with_tokens("neg", vec![42, 1], -1.5);
+    tie_a.add_hotword_with_tokens("pos", vec![42, 2], 1.5);
+    let mut logits_a = vec![0.0f32; 64];
+    tie_a.apply_bias(&mut logits_a, &[]);
+
+    let mut tie_b = HotwordBooster::new();
+    tie_b.add_hotword_with_tokens("pos", vec![42, 2], 1.5);
+    tie_b.add_hotword_with_tokens("neg", vec![42, 1], -1.5);
+    let mut logits_b = vec![0.0f32; 64];
+    tie_b.apply_bias(&mut logits_b, &[]);
+
+    assert!((logits_a[42] - 1.35).abs() < 1e-6);
+    assert!((logits_b[42] - 1.35).abs() < 1e-6);
+}
+
+#[test]
+fn test_hotword_booster_non_finite_and_negative_max_bias_guards() {
+    // Non-finite biases must not poison logits with NaN or Inf
+    let mut booster = HotwordBooster::new();
+    booster.add_hotword_with_tokens("nan", vec![10], f32::NAN);
+    booster.add_hotword_with_tokens("inf", vec![11], f32::INFINITY);
+    booster.add_hotword_with_tokens("ninf", vec![12], f32::NEG_INFINITY);
+
+    let mut logits = vec![1.0f32; 20];
+    booster.apply_bias(&mut logits, &[]);
+    for &v in &logits {
+        assert!(v.is_finite());
+        assert!((v - 1.0).abs() < 1e-6);
+    }
+
+    // Negative or NaN max_bias and NaN partial_match_decay must never panic or emit NaN
+    for bad_config in [
+        HotwordConfig::new().with_max_bias(-2.0),
+        HotwordConfig::new().with_max_bias(f32::NAN),
+        HotwordConfig::new().with_partial_match_decay(f32::NAN),
+    ] {
+        let mut b = HotwordBooster::with_config(bad_config);
+        b.add_hotword_with_tokens("term", vec![5, 6], 2.0);
+        let mut l = vec![3.0f32; 16];
+        b.apply_bias(&mut l, &[]);
+        b.apply_bias(&mut l, &[5]);
+        for &v in &l {
+            assert!(v.is_finite());
+        }
+    }
+}

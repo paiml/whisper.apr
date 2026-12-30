@@ -213,7 +213,7 @@ impl HotwordBooster {
             return;
         }
 
-        let clamped_bias = bias.clamp(-self.config.max_bias, self.config.max_bias);
+        let clamped_bias = Self::clamp_finite_bias(bias, self.config.max_bias);
         let first_token = tokens[0];
         let hotword_idx = self.hotwords.len();
 
@@ -282,9 +282,52 @@ impl HotwordBooster {
         }
     }
 
+    /// Clamp `bias` to `[-max_bias, max_bias]`, returning `0.0` for non-finite
+    /// inputs or a negative/non-finite `max_bias` (never panics or propagates `NaN`).
+    fn clamp_finite_bias(bias: f32, max_bias: f32) -> f32 {
+        if !bias.is_finite() {
+            return 0.0;
+        }
+        let bound = if max_bias.is_finite() && max_bias >= 0.0 {
+            max_bias
+        } else {
+            0.0
+        };
+        bias.clamp(-bound, bound)
+    }
+
+    /// Merge two candidate biases for the same token by keeping the stronger
+    /// bias by magnitude (breaking ties in favor of the larger signed value).
+    ///
+    /// Taking max-by-magnitude instead of summing prevents multiple hotwords
+    /// that share a common BPE prefix token (such as a single leading letter)
+    /// from accumulating up to `max_bias` on every decoding step and overriding
+    /// acoustic evidence.
+    fn merge_bias(existing: f32, candidate: f32) -> f32 {
+        if !candidate.is_finite() {
+            return existing;
+        }
+        if !existing.is_finite() {
+            return candidate;
+        }
+        let cand_abs = candidate.abs();
+        let exist_abs = existing.abs();
+        match cand_abs.total_cmp(&exist_abs) {
+            core::cmp::Ordering::Greater => candidate,
+            core::cmp::Ordering::Equal if candidate > existing => candidate,
+            core::cmp::Ordering::Equal | core::cmp::Ordering::Less => existing,
+        }
+    }
+
     /// Compute biases for all matching hotwords
     fn compute_biases(&self, context: &[u32]) -> Vec<(u32, f32)> {
         let mut biases: HashMap<u32, f32> = HashMap::new();
+        let has_match = !context.is_empty() && self.has_recent_hotword_match(context);
+        let decay = if self.config.partial_match_decay.is_finite() {
+            self.config.partial_match_decay
+        } else {
+            0.0
+        };
 
         for hotword in &self.hotwords {
             // Check for prefix match
@@ -297,26 +340,31 @@ impl HotwordBooster {
                     let progress = match_len as f32 / hotword.tokens.len() as f32;
                     let scaled_bias = hotword.bias * (1.0 + progress);
 
-                    // Accumulate biases (multiple hotwords may boost same token)
-                    *biases.entry(next_token).or_insert(0.0) += scaled_bias;
+                    // Keep the strongest bias per token rather than summing across hotwords
+                    biases
+                        .entry(next_token)
+                        .and_modify(|existing| {
+                            *existing = Self::merge_bias(*existing, scaled_bias);
+                        })
+                        .or_insert_with(|| Self::merge_bias(0.0, scaled_bias));
                 }
-            } else if context.is_empty() || !self.has_recent_hotword_match(context) {
+            } else if !has_match {
                 // No match yet, boost first token of all hotwords
                 let first_token = hotword.tokens[0];
-                let scaled_bias = hotword.bias * self.config.partial_match_decay;
-                *biases.entry(first_token).or_insert(0.0) += scaled_bias;
+                let scaled_bias = hotword.bias * decay;
+                biases
+                    .entry(first_token)
+                    .and_modify(|existing| {
+                        *existing = Self::merge_bias(*existing, scaled_bias);
+                    })
+                    .or_insert_with(|| Self::merge_bias(0.0, scaled_bias));
             }
         }
 
         // Clamp final biases
         biases
             .into_iter()
-            .map(|(token, bias)| {
-                (
-                    token,
-                    bias.clamp(-self.config.max_bias, self.config.max_bias),
-                )
-            })
+            .map(|(token, bias)| (token, Self::clamp_finite_bias(bias, self.config.max_bias)))
             .collect()
     }
 
