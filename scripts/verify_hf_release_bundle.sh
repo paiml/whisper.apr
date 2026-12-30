@@ -5,14 +5,21 @@
 #
 # Usage:
 #   scripts/verify_hf_release_bundle.sh --self-test
-#   scripts/verify_hf_release_bundle.sh <bundle_dir>
+#   scripts/verify_hf_release_bundle.sh [--bundle-type model|eval] <bundle_dir>
 
 set -euo pipefail
 
 readonly MAX_INT4_BYTES=367001600 # 350 MiB = 350 * 1024 * 1024
+SELF_TEST_TMP_ROOT=""
 
 usage() {
-  printf 'Usage: %s [--self-test | <bundle_dir>]\n' "$0" >&2
+  printf 'Usage: %s [--self-test | [--bundle-type model|eval] <bundle_dir>]\n' "$0" >&2
+}
+
+cleanup_self_test_tmp() {
+  if [[ -n "${SELF_TEST_TMP_ROOT:-}" && "${SELF_TEST_TMP_ROOT}" != "/" && -d "${SELF_TEST_TMP_ROOT}" ]]; then
+    rm -rf -- "${SELF_TEST_TMP_ROOT:?}"
+  fi
 }
 
 fail_gate() {
@@ -229,13 +236,14 @@ assert_must_fail() {
 }
 
 run_self_test() {
-  local tmp_root
-  tmp_root="$(mktemp -d)"
-  if [[ -z "$tmp_root" || "$tmp_root" == "/" || ! -d "$tmp_root" ]]; then
+  SELF_TEST_TMP_ROOT="$(mktemp -d)"
+  if [[ -z "$SELF_TEST_TMP_ROOT" || "$SELF_TEST_TMP_ROOT" == "/" || ! -d "$SELF_TEST_TMP_ROOT" ]]; then
     printf 'SELF-TEST FAIL: mktemp -d produced invalid path\n' >&2
     return 1
   fi
-  trap 'if [[ -n "${tmp_root:-}" && "${tmp_root}" != "/" && -d "${tmp_root}" ]]; then rm -rf -- "${tmp_root:?}"; fi' EXIT
+  trap cleanup_self_test_tmp EXIT
+
+  local tmp_root="$SELF_TEST_TMP_ROOT"
 
   # Positive case: known-good bundle MUST pass.
   local good_dir="${tmp_root}/good"
@@ -287,32 +295,86 @@ run_self_test() {
   printf '\nWER: [PENDING_HW_RECEIPT]\n' >> "${bad_pending}/README.md"
   assert_must_fail "7-unresolved-pending-hw-receipt" "$bad_pending"
 
-  if [[ -n "$tmp_root" && "$tmp_root" != "/" && -d "$tmp_root" ]]; then
-    rm -rf -- "${tmp_root:?}"
-  fi
+  cleanup_self_test_tmp
+  SELF_TEST_TMP_ROOT=""
   trap - EXIT
   printf 'SELF-TEST COMPLETE: 1 positive + 7 negative assertions passed\n'
   return 0
 }
 
 main() {
-  if [[ "$#" -ne 1 ]]; then
+  local bundle_type="model"
+  local bundle_dir=""
+  local self_test=0
+
+  if [[ "$#" -eq 0 ]]; then
     usage
     return 2
   fi
 
-  case "$1" in
-    --self-test)
-      run_self_test
-      ;;
-    -h|--help)
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --self-test)
+        self_test=1
+        shift
+        ;;
+      --bundle-type)
+        if [[ "$#" -lt 2 ]]; then
+          printf 'FAIL [CLI]: --bundle-type requires a value (model|eval)\n' >&2
+          usage
+          return 2
+        fi
+        bundle_type="$2"
+        shift 2
+        ;;
+      --bundle-type=*)
+        bundle_type="${1#*=}"
+        shift
+        ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      --)
+        shift
+        if [[ "$#" -gt 0 ]]; then
+          bundle_dir="$1"
+          shift
+        fi
+        ;;
+      -*)
+        printf 'FAIL [CLI]: unknown option: %s\n' "$1" >&2
+        usage
+        return 2
+        ;;
+      *)
+        if [[ -n "$bundle_dir" ]]; then
+          printf 'FAIL [CLI]: unexpected extra argument: %s\n' "$1" >&2
+          usage
+          return 2
+        fi
+        bundle_dir="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ "$self_test" -eq 1 ]]; then
+    if [[ -n "$bundle_dir" ]]; then
+      printf 'FAIL [CLI]: --self-test does not accept a bundle directory\n' >&2
       usage
-      return 0
-      ;;
-    *)
-      verify_bundle "$1"
-      ;;
-  esac
+      return 2
+    fi
+    run_self_test
+    return $?
+  fi
+
+  if [[ -z "$bundle_dir" ]]; then
+    usage
+    return 2
+  fi
+
+  verify_bundle "$bundle_dir" "$bundle_type"
 }
 
 main "$@"
