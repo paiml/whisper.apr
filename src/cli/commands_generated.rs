@@ -1836,8 +1836,7 @@ fn process_folder_transcription(
 /// Result from transcribing a single file
 struct FolderTranscribeResult {
     text: String,
-    #[allow(dead_code)]
-    segments: Vec<String>,
+    segments: Vec<crate::Segment>,
     audio_duration_secs: f64,
     tokens_generated: usize,
     profiling: Option<ProfilingStats>,
@@ -1888,7 +1887,7 @@ fn transcribe_single_file(
 
     Ok(FolderTranscribeResult {
         text: result.text,
-        segments: result.segments.iter().map(|s| s.text.clone()).collect(),
+        segments: result.segments,
         audio_duration_secs,
         tokens_generated,
         profiling: result.profiling,
@@ -1948,30 +1947,42 @@ fn compute_folder_output_path(
         .join(format!("{stem}.{format_ext}"))
 }
 
-/// Format output for folder transcription
+/// Format output for folder transcription using real segment timestamps
+/// (or full `audio_duration_secs` when segments are empty, never a hardcoded 30 s cap).
 fn format_folder_output(result: &FolderTranscribeResult, format: OutputFormatArg) -> String {
-    match format {
-        OutputFormatArg::Txt => result.text.clone(),
-        OutputFormatArg::Json | OutputFormatArg::JsonFull => {
-            format!(
-                r#"{{"text":"{}","segments":[]}}"#,
-                result
-                    .text
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n")
-            )
-        }
-        OutputFormatArg::Vtt => format!("WEBVTT\n\n{}", result.text),
-        OutputFormatArg::Srt => format!("1\n00:00:00,000 --> 00:00:30,000\n{}\n", result.text),
-        OutputFormatArg::Csv => format!(
-            "start,end,text\n0,30000,\"{}\"\n",
-            result.text.replace('"', "\"\"")
-        ),
-        OutputFormatArg::Lrc => format!("[00:00.00]{}", result.text),
-        OutputFormatArg::Wts => format!("[00:00.00]{}", result.text),
-        OutputFormatArg::Md => format!("# Transcription\n\n{}\n", result.text),
-    }
+    let duration_secs = if result.audio_duration_secs.is_finite() {
+        result.audio_duration_secs.clamp(0.0, f64::from(f32::MAX)) as f32
+    } else {
+        0.0
+    };
+    let segments = if result.segments.is_empty() && !result.text.is_empty() {
+        vec![crate::Segment {
+            start: 0.0,
+            end: duration_secs,
+            text: result.text.clone(),
+            tokens: Vec::new(),
+        }]
+    } else {
+        result.segments.clone()
+    };
+    let full = crate::TranscriptionResult {
+        text: result.text.clone(),
+        language: String::new(),
+        segments,
+        profiling: result.profiling.clone(),
+    };
+    let out_fmt = match format {
+        OutputFormatArg::Txt => OutputFormat::Txt,
+        OutputFormatArg::Srt => OutputFormat::Srt,
+        OutputFormatArg::Vtt => OutputFormat::Vtt,
+        OutputFormatArg::Json => OutputFormat::Json,
+        OutputFormatArg::JsonFull => OutputFormat::JsonFull,
+        OutputFormatArg::Csv => OutputFormat::Csv,
+        OutputFormatArg::Lrc => OutputFormat::Lrc,
+        OutputFormatArg::Wts => OutputFormat::Wts,
+        OutputFormatArg::Md => OutputFormat::Md,
+    };
+    format_output(&full, out_fmt)
 }
 
 /// Format output with profiling metadata (spec §2.3.5)
@@ -6437,5 +6448,92 @@ mod word_flag_refusal_tests {
     fn plain_transcribe_is_not_refused_by_the_word_gate() {
         let msg = error_text(&[]);
         assert!(!msg.contains("#176"), "plain transcribe was refused: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod folder_output_tests {
+    use super::*;
+
+    #[test]
+    fn test_format_folder_output_preserves_74s_multi_segment_srt_csv_json() {
+        let res = FolderTranscribeResult {
+            text: "Part one. Part two. Part three.".to_string(),
+            segments: vec![
+                crate::Segment {
+                    start: 0.0,
+                    end: 29.5,
+                    text: "Part one.".to_string(),
+                    tokens: Vec::new(),
+                },
+                crate::Segment {
+                    start: 29.5,
+                    end: 59.0,
+                    text: "Part two.".to_string(),
+                    tokens: Vec::new(),
+                },
+                crate::Segment {
+                    start: 59.0,
+                    end: 74.19,
+                    text: "Part three.".to_string(),
+                    tokens: Vec::new(),
+                },
+            ],
+            audio_duration_secs: 74.19,
+            tokens_generated: 6,
+            profiling: Some(ProfilingStats {
+                total_ms: 123.5,
+                breakdown: std::collections::HashMap::new(),
+                trace_json: None,
+            }),
+        };
+        let srt = format_folder_output(&res, OutputFormatArg::Srt);
+        assert!(srt.contains("1\n00:00:00,000 --> 00:00:29,500"), "{srt}");
+        assert!(srt.contains("2\n00:00:29,500 --> 00:00:59,000"), "{srt}");
+        assert!(srt.contains("3\n00:00:59,000 --> 00:01:14,190"), "{srt}");
+        assert!(!srt.contains("00:00:30,000"), "{srt}");
+
+        let csv = format_folder_output(&res, OutputFormatArg::Csv);
+        assert!(csv.contains("29.500,59.000"), "{csv}");
+        assert!(csv.contains("59.000,74.190"), "{csv}");
+        assert!(!csv.contains("0,30000"), "{csv}");
+
+        let json = format_folder_output(&res, OutputFormatArg::Json);
+        assert!(json.contains("\"Part two.\""), "{json}");
+        assert!(json.contains("74.19"), "{json}");
+
+        let json_full = format_folder_output(&res, OutputFormatArg::JsonFull);
+        assert!(json_full.contains("\"total_ms\": 123.5"), "{json_full}");
+        assert!(json_full.contains("\"Part three.\""), "{json_full}");
+    }
+
+    #[test]
+    fn test_format_folder_output_empty_segments_uses_finite_audio_duration() {
+        let res = FolderTranscribeResult {
+            text: "Long take text.".to_string(),
+            segments: Vec::new(),
+            audio_duration_secs: 74.19,
+            tokens_generated: 3,
+            profiling: None,
+        };
+        let srt = format_folder_output(&res, OutputFormatArg::Srt);
+        assert!(srt.contains("1\n00:00:00,000 --> 00:01:14,190"), "{srt}");
+        assert!(!srt.contains("00:00:30,000"), "{srt}");
+
+        let vtt = format_folder_output(&res, OutputFormatArg::Vtt);
+        assert!(vtt.contains("00:00:00.000 --> 00:01:14.190"), "{vtt}");
+
+        let non_finite = FolderTranscribeResult {
+            text: "Inf duration.".to_string(),
+            segments: Vec::new(),
+            audio_duration_secs: f64::INFINITY,
+            tokens_generated: 2,
+            profiling: None,
+        };
+        let inf_srt = format_folder_output(&non_finite, OutputFormatArg::Srt);
+        assert!(
+            inf_srt.contains("1\n00:00:00,000 --> 00:00:00,000"),
+            "{inf_srt}"
+        );
     }
 }

@@ -996,6 +996,12 @@ impl WhisperApr {
             offset += Self::window_advance(window.len(), covered);
         }
 
+        let all_segments = inference::chunk_guards::window_sanitize::sanitize_window_segments(
+            all_segments,
+            audio,
+            audio::SAMPLE_RATE,
+            &inference::chunk_guards::ChunkGuardConfig::default(),
+        );
         // The text is the kept cues, so the two agree.
         let text = Self::text_of(&all_segments);
         // Merge overlapping segments, then split long ones at sentence
