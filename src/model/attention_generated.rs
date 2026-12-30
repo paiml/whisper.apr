@@ -351,6 +351,56 @@ impl LinearWeights {
         self.weight_i8.is_some()
     }
 
+    /// Stream all weight and bias parameters into a byte sink for deterministic fingerprinting.
+    pub(crate) fn hash_weights(&self, feed: &mut impl FnMut(&[u8])) {
+        feed(&(self.in_features as u64).to_le_bytes());
+        feed(&(self.out_features as u64).to_le_bytes());
+        feed(&(self.weight.len() as u64).to_le_bytes());
+        for &w in &self.weight {
+            feed(&w.to_bits().to_le_bytes());
+        }
+        feed(&(self.bias.len() as u64).to_le_bytes());
+        for &b in &self.bias {
+            feed(&b.to_bits().to_le_bytes());
+        }
+        match &self.weight_f16 {
+            Some(f16s) => {
+                feed(&[1u8]);
+                feed(&(f16s.len() as u64).to_le_bytes());
+                for &v in f16s {
+                    feed(&v.to_le_bytes());
+                }
+            }
+            None => feed(&[0u8]),
+        }
+        match (&self.weight_i8, &self.weight_i8_scales) {
+            (Some(q), Some(sc)) => {
+                feed(&[1u8]);
+                feed(&(q.len() as u64).to_le_bytes());
+                for &v in q {
+                    feed(&[v as u8]);
+                }
+                feed(&(sc.len() as u64).to_le_bytes());
+                for &s in sc {
+                    feed(&s.to_bits().to_le_bytes());
+                }
+            }
+            _ => feed(&[0u8]),
+        }
+        match (&self.weight_i4, &self.weight_i4_scales) {
+            (Some(q), Some(sc)) => {
+                feed(&[1u8]);
+                feed(&(q.len() as u64).to_le_bytes());
+                feed(q);
+                feed(&(sc.len() as u64).to_le_bytes());
+                for &s in sc {
+                    feed(&s.to_bits().to_le_bytes());
+                }
+            }
+            _ => feed(&[0u8]),
+        }
+    }
+
     /// Get weight storage type
     #[must_use]
     pub fn storage_type(&self) -> WeightStorage {
@@ -1440,7 +1490,8 @@ impl MultiHeadAttention {
         encoder_output: &[f32],
         selected_heads: &[usize],
     ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
-        if query.is_empty()
+        if self.d_model == 0
+            || query.is_empty()
             || encoder_output.is_empty()
             || query.len() % self.d_model != 0
             || encoder_output.len() % self.d_model != 0
@@ -2092,6 +2143,36 @@ impl MultiHeadAttention {
     /// Get mutable output weights reference (for loading weights)
     pub fn w_o_mut(&mut self) -> &mut LinearWeights {
         &mut self.w_o
+    }
+
+    /// Stream all attention projection weights into a byte sink for deterministic fingerprinting.
+    pub(crate) fn hash_weights(&self, feed: &mut impl FnMut(&[u8])) {
+        feed(&(self.n_heads as u64).to_le_bytes());
+        feed(&(self.d_model as u64).to_le_bytes());
+        self.w_q.hash_weights(feed);
+        self.w_k.hash_weights(feed);
+        self.w_v.hash_weights(feed);
+        self.w_o.hash_weights(feed);
+        match &self.w_qkv_f16 {
+            Some(f16s) => {
+                feed(&[1u8]);
+                feed(&(f16s.len() as u64).to_le_bytes());
+                for &v in f16s {
+                    feed(&v.to_le_bytes());
+                }
+            }
+            None => feed(&[0u8]),
+        }
+        match &self.b_qkv {
+            Some(b) => {
+                feed(&[1u8]);
+                feed(&(b.len() as u64).to_le_bytes());
+                for &v in b {
+                    feed(&v.to_bits().to_le_bytes());
+                }
+            }
+            None => feed(&[0u8]),
+        }
     }
 
     /// Fuse Q, K, V fp16 weights into a single contiguous `W_qkv` matrix (pv:fused-qkv-projection-v1).

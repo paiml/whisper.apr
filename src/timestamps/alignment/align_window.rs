@@ -1,10 +1,15 @@
 //! Single-window end-to-end forced alignment API on `WhisperApr` (#236).
+#[cfg(not(feature = "std"))]
+use alloc::{format, string::String, vec, vec::Vec};
+use core::fmt::Write as _;
+
 use super::align_output::AlignReport;
 use super::teacher_force::{
     align_teacher_forced, TeacherForceConfig, TeacherForceInput, WordTokenSpan, SAMPLES_PER_FRAME,
     WHISPER_SAMPLE_RATE,
 };
 use crate::error::{WhisperError, WhisperResult};
+use crate::model::LayerNorm;
 use crate::tokenizer::{special_tokens, BpeTokenizer, Tokenizer};
 use crate::WhisperApr;
 
@@ -33,8 +38,15 @@ pub fn build_align_prompt(vocab_size: usize, language: Option<&str>) -> WhisperR
     ])
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest returned as 64 lowercase hex characters.
-fn sha256_hex(data: &[u8]) -> String {
+/// Constant-memory streaming FIPS 180-4 SHA-256 hasher.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -101,24 +113,26 @@ fn sha256_hex(data: &[u8]) -> String {
         0xbef9_a3f7,
         0xc671_78f2,
     ];
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+
+    fn compress_block(state: &mut [u32; 8], chunk: &[u8]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -136,15 +150,15 @@ fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut va, mut vb, mut vc, mut vd, mut ve, mut vf, mut vg, mut vh] = state;
-        for i in 0..64 {
+        let [mut va, mut vb, mut vc, mut vd, mut ve, mut vf, mut vg, mut vh] = *state;
+        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
             let s1 = ve.rotate_right(6) ^ ve.rotate_right(11) ^ ve.rotate_right(25);
             let ch = (ve & vf) ^ ((!ve) & vg);
             let t1 = vh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
             let s0 = va.rotate_right(2) ^ va.rotate_right(13) ^ va.rotate_right(22);
             let maj = (va & vb) ^ (va & vc) ^ (vb & vc);
             let t2 = s0.wrapping_add(maj);
@@ -161,12 +175,94 @@ fn sha256_hex(data: &[u8]) -> String {
             *dst = dst.wrapping_add(add);
         }
     }
-    let mut hex = String::with_capacity(64);
-    for word in state {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{word:08x}");
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            Self::compress_block(&mut self.state, chunk);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    hex
+
+    fn update_u64(&mut self, v: u64) {
+        self.update(&v.to_le_bytes());
+    }
+
+    fn update_f32s(&mut self, vals: &[f32]) {
+        self.update_u64(vals.len() as u64);
+        let mut tmp = [0u8; 64];
+        let mut chunks = vals.chunks_exact(16);
+        for chunk in &mut chunks {
+            for (i, &v) in chunk.iter().enumerate() {
+                tmp[i * 4..(i + 1) * 4].copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            self.update(&tmp);
+        }
+        for &v in chunks.remainder() {
+            self.update(&v.to_bits().to_le_bytes());
+        }
+    }
+
+    fn update_u16s(&mut self, vals: &[u16]) {
+        self.update_u64(vals.len() as u64);
+        let mut tmp = [0u8; 64];
+        let mut chunks = vals.chunks_exact(32);
+        for chunk in &mut chunks {
+            for (i, &v) in chunk.iter().enumerate() {
+                tmp[i * 2..(i + 1) * 2].copy_from_slice(&v.to_le_bytes());
+            }
+            self.update(&tmp);
+        }
+        for &v in chunks.remainder() {
+            self.update(&v.to_le_bytes());
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buf);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            let _ = write!(hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest returned as 64 lowercase hex characters.
+#[cfg(test)]
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+fn hash_layer_norm(h: &mut Sha256, ln: &LayerNorm) {
+    h.update_f32s(&ln.weight);
+    h.update_f32s(&ln.bias);
 }
 
 /// Return standard Whisper alignment `(layer, head)` pairs for known geometries.
@@ -292,12 +388,11 @@ fn slice_heads(
 }
 
 impl WhisperApr {
-    /// Deterministic 64-char hex SHA-256 fingerprint of this model's geometry and weights.
+    /// Deterministic 64-char hex SHA-256 fingerprint of this model's geometry and all weights.
     #[must_use]
     pub fn model_sha256(&self) -> String {
+        let mut h = Sha256::new();
         let cfg = self.model_config();
-        let emb = self.decoder().token_embedding();
-        let mut buf = Vec::with_capacity(48 + emb.len().min(64) * 4);
         for val in [
             cfg.n_vocab,
             cfg.n_audio_ctx,
@@ -310,13 +405,66 @@ impl WhisperApr {
             cfg.n_text_layer,
             cfg.n_mels,
         ] {
-            buf.extend_from_slice(&val.to_le_bytes());
+            h.update(&val.to_le_bytes());
         }
-        buf.extend_from_slice(&(emb.len() as u64).to_le_bytes());
-        for &w in emb.iter().take(64) {
-            buf.extend_from_slice(&w.to_bits().to_le_bytes());
+        let enc = self.encoder();
+        match enc.conv_frontend() {
+            Some(cf) => {
+                h.update(&[1u8]);
+                h.update_f32s(&cf.conv1.weight);
+                h.update_f32s(&cf.conv1.bias);
+                h.update_f32s(&cf.conv2.weight);
+                h.update_f32s(&cf.conv2.bias);
+            }
+            None => h.update(&[0u8]),
         }
-        sha256_hex(&buf)
+        h.update_f32s(enc.positional_embedding());
+        h.update_u64(enc.blocks().len() as u64);
+        for blk in enc.blocks() {
+            hash_layer_norm(&mut h, &blk.ln1);
+            blk.self_attn.hash_weights(&mut |b| h.update(b));
+            hash_layer_norm(&mut h, &blk.ln2);
+            blk.ffn.fc1.hash_weights(&mut |b| h.update(b));
+            blk.ffn.fc2.hash_weights(&mut |b| h.update(b));
+        }
+        hash_layer_norm(&mut h, enc.ln_post());
+        match enc.ln_post_rms() {
+            Some(rms) => {
+                h.update(&[1u8]);
+                h.update_f32s(&rms.weight);
+            }
+            None => h.update(&[0u8]),
+        }
+
+        let dec = self.decoder();
+        h.update_f32s(dec.token_embedding());
+        match dec.token_embedding_f16() {
+            Some(f16s) => {
+                h.update(&[1u8]);
+                h.update_u16s(f16s);
+            }
+            None => h.update(&[0u8]),
+        }
+        h.update_f32s(dec.positional_embedding());
+        h.update_u64(dec.blocks().len() as u64);
+        for blk in dec.blocks() {
+            hash_layer_norm(&mut h, &blk.ln1);
+            blk.self_attn.hash_weights(&mut |b| h.update(b));
+            hash_layer_norm(&mut h, &blk.ln2);
+            blk.cross_attn.hash_weights(&mut |b| h.update(b));
+            hash_layer_norm(&mut h, &blk.ln3);
+            blk.ffn.fc1.hash_weights(&mut |b| h.update(b));
+            blk.ffn.fc2.hash_weights(&mut |b| h.update(b));
+        }
+        hash_layer_norm(&mut h, dec.ln_post());
+        match dec.ln_post_rms() {
+            Some(rms) => {
+                h.update(&[1u8]);
+                h.update_f32s(&rms.weight);
+            }
+            None => h.update(&[0u8]),
+        }
+        h.finalize_hex()
     }
 
     /// Align a single `<= 30s` 16 kHz audio window against known reference text.
@@ -383,6 +531,20 @@ impl WhisperApr {
         // Causal shift: position (prompt_len - 1) predicts word_tokens[0], and
         // position (prompt_len - 1 + t) predicts word_tokens[t] for both logits and cross-attn.
         let causal_start = prompt_len.saturating_sub(1);
+        let vocab = cfg.n_vocab as usize;
+        let logit_start = causal_start
+            .checked_mul(vocab)
+            .ok_or_else(|| WhisperError::Model(String::from("align: logit offset overflow")))?;
+        let logit_end = causal_start
+            .checked_add(word_tokens.len())
+            .and_then(|rows| rows.checked_mul(vocab))
+            .ok_or_else(|| WhisperError::Model(String::from("align: logit end overflow")))?;
+        if logits.len() < logit_end {
+            return Err(WhisperError::Model(String::from(
+                "align: decoder logits shorter than causal sequence",
+            )));
+        }
+        let causal_logits = &logits[logit_start..logit_end];
         let cross_attn = vec![slice_heads(
             &raw,
             causal_start,
@@ -397,9 +559,9 @@ impl WhisperApr {
         let inp = TeacherForceInput {
             model_sha256: &model_sha,
             total_samples: audio.len() as u64,
-            decoder_logits: &logits,
-            vocab_size: cfg.n_vocab as usize,
-            prompt_len,
+            decoder_logits: causal_logits,
+            vocab_size: vocab,
+            prompt_len: 0,
             text_tokens: &word_tokens,
             words: &words,
             cross_attn: &cross_attn,

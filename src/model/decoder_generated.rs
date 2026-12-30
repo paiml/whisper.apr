@@ -2245,7 +2245,8 @@ impl Decoder {
         alignment_heads: &[(usize, usize)],
     ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
         let seq_len = tokens.len();
-        if seq_len == 0
+        if self.d_model == 0
+            || seq_len == 0
             || seq_len > self.max_len
             || encoder_output.is_empty()
             || encoder_output.len() % self.d_model != 0
@@ -2660,6 +2661,12 @@ impl Decoder {
     #[must_use]
     pub fn token_embedding(&self) -> &[f32] {
         &self.token_embedding
+    }
+
+    /// Get fp16 token embedding reference if converted to fp16
+    #[must_use]
+    pub(crate) fn token_embedding_f16(&self) -> Option<&[u16]> {
+        self.token_embedding_f16.as_deref()
     }
 
     /// Get mutable token embedding reference (for loading weights)
