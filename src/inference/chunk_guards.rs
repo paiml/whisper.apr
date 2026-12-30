@@ -186,3 +186,7 @@ fn tokens_match_overlap(prev: &[String], next: &[String], k: usize) -> bool {
         .zip(&next[..k])
         .all(|(a, b)| !a.is_empty() && a == b)
 }
+
+#[cfg(test)]
+#[path = "chunk_guards_tests.rs"]
+mod tests;
