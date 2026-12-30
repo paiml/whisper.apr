@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use crate::cli::args::{
     Args, BackendArg, BenchmarkArgs, Command, ModelSize, OutputFormatArg, TestArgs, TranslateArgs,
 };
-use crate::cli::commands::{run_benchmark, run_test, run_translate, CliError};
+use crate::cli::commands::{
+    run_benchmark, run_benchmark_in_cache, run_test, run_translate, run_translate_in_cache,
+    CliError,
+};
 
 fn quiet_global_args() -> Args {
     Args {
@@ -119,12 +122,8 @@ fn test_translate_corrupt_model_path_fails_to_load() {
 #[test]
 #[cfg(not(feature = "converter"))]
 fn test_translate_uncached_model_returns_error() {
-    // Only assert the uncached error path when the chosen model is not cached on the host.
-    if crate::cli::model_loader::is_model_cached(ModelSize::LargeV3Turbo) {
-        return;
-    }
-
     let dir = tempfile::tempdir().expect("create tempdir");
+    let empty_cache = tempfile::tempdir().expect("create isolated empty cache dir");
     let wav_path = dir.path().join("sample.wav");
     write_silent_wav(&wav_path, 1600);
 
@@ -138,7 +137,7 @@ fn test_translate_uncached_model_returns_error() {
         threads: None,
     };
 
-    let result = run_translate(args, &quiet_global_args());
+    let result = run_translate_in_cache(args, &quiet_global_args(), empty_cache.path());
     match result {
         Err(CliError::InvalidArgument(msg)) => {
             assert!(
@@ -212,14 +211,11 @@ fn test_benchmark_corrupt_model_path_fails_to_load() {
 #[test]
 #[cfg(not(feature = "converter"))]
 fn test_benchmark_uncached_model_returns_error() {
-    if crate::cli::model_loader::is_model_cached(ModelSize::LargeV3Turbo) {
-        return;
-    }
-
+    let empty_cache = tempfile::tempdir().expect("create isolated empty cache dir");
     let mut args = default_benchmark_args();
     args.model = ModelSize::LargeV3Turbo;
 
-    let result = run_benchmark(args, &quiet_global_args());
+    let result = run_benchmark_in_cache(args, &quiet_global_args(), empty_cache.path());
     match result {
         Err(CliError::InvalidArgument(msg)) => {
             assert!(

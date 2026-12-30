@@ -776,9 +776,12 @@ fn load_model_from_path(path: &std::path::Path) -> ModelLoaderResult<WhisperApr>
 /// # Returns
 ///
 /// Loaded WhisperApr model with weights
-pub fn load_or_download_model(
+/// Load a model from an explicit path or from `cache_dir` (downloading when
+/// `converter` is enabled and the model is absent from `cache_dir`).
+pub(crate) fn load_model_from_cache_dir(
     size: ModelSize,
     model_path: Option<&std::path::Path>,
+    cache_dir: &std::path::Path,
     verbose: bool,
 ) -> ModelLoaderResult<WhisperApr> {
     if let Some(path) = model_path {
@@ -788,8 +791,8 @@ pub fn load_or_download_model(
         return load_model_from_path(path);
     }
 
-    if is_model_cached(size) {
-        let cache_path = get_model_cache_path(size);
+    let cache_path = cache_dir.join(get_model_filename(size));
+    if cache_path.exists() && cache_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
         if verbose {
             eprintln!("[INFO] Loading cached model: {}", cache_path.display());
         }
@@ -811,6 +814,15 @@ pub fn load_or_download_model(
          Reinstall with `cargo install whisper-apr --features converter`, or pass --model-path <FILE.apr>.",
         size
     )))
+}
+
+/// Load a model from an explicit path, local cache, or download if `converter` is enabled.
+pub fn load_or_download_model(
+    size: ModelSize,
+    model_path: Option<&std::path::Path>,
+    verbose: bool,
+) -> ModelLoaderResult<WhisperApr> {
+    load_model_from_cache_dir(size, model_path, &get_cache_dir(), verbose)
 }
 
 #[cfg(test)]
