@@ -188,6 +188,9 @@ pub enum Command {
 
     /// Score SRT transcript quality (word count, vocabulary, timing)
     Score(ScoreArgs),
+
+    /// Force-align known reference text against audio with whole-sample timestamps (#236)
+    Align(crate::cli::align_cmd::AlignArgs),
 }
 
 /// Arguments for transcribe command
