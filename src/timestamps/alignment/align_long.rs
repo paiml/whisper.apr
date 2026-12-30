@@ -207,9 +207,11 @@ fn merge_window_words(
     }
 }
 
+type SampleSpan = (u64, u64);
+
 fn finalize_aligned_words(
     best_words: Vec<Option<AlignedWord>>,
-) -> WhisperResult<(Vec<AlignedWord>, Vec<(u64, u64)>)> {
+) -> WhisperResult<(Vec<AlignedWord>, Vec<SampleSpan>)> {
     let (mut final_words, mut occ, mut prev) =
         (Vec::with_capacity(best_words.len()), Vec::new(), 0);
     for (gi, slot) in best_words.into_iter().enumerate() {
