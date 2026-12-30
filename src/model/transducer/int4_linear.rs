@@ -1,8 +1,5 @@
 //! Packed symmetric 4-bit (`[-7, 7]`) per-group quantized linear layer (`WAPR-TDT-001`).
 
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-
 const NIBBLE_OFFSET: i8 = 8;
 const MAX_QUANT: f32 = 7.0;
 

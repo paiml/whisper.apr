@@ -1,8 +1,5 @@
 //! Multi-layer INT4 LSTM prediction network (`WAPR-TDT-001`).
 
-#[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
-
 use super::int4_linear::Int4LinearBlock;
 
 /// Hidden and cell state tensors for a multi-layer LSTM predictor.
@@ -163,28 +160,12 @@ impl LstmPredictor {
 }
 
 fn sigmoid(val: f32) -> f32 {
-    1.0 / (1.0 + exp_f32(-val.clamp(-88.0, 88.0)))
+    1.0 / (1.0 + (-val.clamp(-88.0, 88.0)).exp())
 }
 
 fn tanh_f32(val: f32) -> f32 {
     let clamped = val.clamp(-44.0, 44.0);
-    let exp_neg = exp_f32(-2.0 * f32::from_bits(clamped.to_bits() & 0x7FFF_FFFF));
+    let exp_neg = (-2.0 * clamped.abs()).exp();
     let sign = if clamped < 0.0 { -1.0 } else { 1.0 };
     sign * (1.0 - exp_neg) / (1.0 + exp_neg)
-}
-
-#[cfg(feature = "std")]
-fn exp_f32(val: f32) -> f32 {
-    val.exp()
-}
-
-#[cfg(not(feature = "std"))]
-fn exp_f32(val: f32) -> f32 {
-    let scaled = val * core::f32::consts::LOG2_E;
-    let bias = if scaled >= 0.0 { 0.5 } else { -0.5 };
-    #[allow(clippy::cast_possible_truncation)]
-    let pow_k = ((scaled + bias) as i32).clamp(-126, 127);
-    let rem = val - f32::from(i8::try_from(pow_k).unwrap_or(0)) * core::f32::consts::LN_2;
-    let poly = 1.0 + rem * (1.0 + rem * (0.5 + rem * (1.0 / 6.0 + rem / 24.0)));
-    f32::from_bits(u32::try_from(pow_k + 127).unwrap_or(127) << 23) * poly
 }
