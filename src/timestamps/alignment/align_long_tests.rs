@@ -246,7 +246,8 @@ fn align_audio_multi_window_end_to_end_covers_aligned_leading_silence_trailing_a
     assert!(report.words.iter().any(|w| w.state != WordState::Missing));
 
     // 2. Non-uniform long audio with nw > 64 (72 words) and pure leading silence window:
-    // window 0 ([0, 16_000)) is silence so cursor must stay at 0 and align words in later windows.
+    // window 0 ([0, 16_000)) is silence so cursor must stay at 0 and words must distribute across
+    // later active windows rather than cramming into Window 1.
     let mut lead_silence = vec![0.0f32; 16_000];
     lead_silence.extend((0..64_000).map(|i| ((i as f32) * 0.08).sin() * 0.25));
     let many_words: String = (0..72).map(|_| "a").collect::<Vec<_>>().join(" ");
@@ -254,20 +255,42 @@ fn align_audio_multi_window_end_to_end_covers_aligned_leading_silence_trailing_a
     assert!(rep_72.validate().is_ok());
     assert_eq!(rep_72.words.len(), 72);
     assert!(
+        rep_72.words[0].start_sample.is_some_and(|s| s >= 16_000),
+        "first word after 16_000-sample leading silence must start >= 16_000, got {:?}",
+        rep_72.words[0].start_sample
+    );
+    let mut buckets = std::collections::BTreeSet::new();
+    for w in &rep_72.words {
+        if let Some(s) = w.start_sample {
+            buckets.insert(s / 16_000);
+        }
+    }
+    assert!(
+        buckets.len() >= 3,
+        "words must distribute across >= 3 active 16k windows, got buckets {buckets:?}"
+    );
+    assert!(
         rep_72
             .words
             .iter()
-            .any(|w| w.start_sample.is_some_and(|s| s >= 12_800)),
-        "words after leading silence must align in non-silent later windows"
+            .any(|w| w.start_sample.is_some_and(|s| s >= 48_000)),
+        "words must reach the final third (>= 48_000 samples)"
     );
 
-    // 3. Short trailing window where nw (30 words) > trailing window frames (21 frames) succeeds.
+    // 3. Short trailing window with multi-character words (where bare vs leading-space BPE lengths
+    // can differ) must never overflow tok_cap and must succeed cleanly.
     let short_trail: Vec<f32> = (0..32_320)
         .map(|i| ((i as f32) * 0.08).sin() * 0.25)
         .collect();
-    let thirty_words: String = (0..30).map(|_| "a").collect::<Vec<_>>().join(" ");
+    let multi_char_words: String = ["people", "important", "example", "alignment"]
+        .iter()
+        .cycle()
+        .take(30)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
     let rep_trail = model
-        .align_audio(&short_trail, &thirty_words, &cfg)
+        .align_audio(&short_trail, &multi_char_words, &cfg)
         .unwrap();
     assert!(rep_trail.validate().is_ok());
     assert_eq!(rep_trail.words.len(), 30);
@@ -287,6 +310,42 @@ fn align_audio_multi_window_end_to_end_covers_aligned_leading_silence_trailing_a
         .unwrap()
         .validate()
         .is_ok());
+}
+
+#[test]
+fn select_chunk_end_respects_first_word_bpe_expansion_and_commit_stops_on_missing_runs() {
+    // Blocker 2 direct regression: at cursor=1, bare word costs 3 tokens while leading-space
+    // continuation costs 1 token. With tok_cap=4, only cursor=1 (3) + cursor=2 (1) = 4 fit,
+    // NOT 4 words (which cont_tok_lens alone would wrongly allow).
+    let first_lens = [1, 3, 2, 2, 2];
+    let cont_lens = [1, 1, 1, 1, 1];
+    assert_eq!(select_chunk_end(&first_lens, &cont_lens, 1, 4, 10), 3);
+    assert_eq!(select_chunk_end(&first_lens, &cont_lens, 1, 2, 10), 1);
+
+    // Blocker 1 direct regression: compute_commit_count must NOT jump over >=2 Missing future words.
+    let w_ok = |i, e| synthetic_word(i, "ok", Some(0), Some(e), WordState::Aligned);
+    let w_miss = |i| synthetic_word(i, "miss", None, None, WordState::Missing);
+    // handoff_global = 12_800 + (16_000 - 12_800)/2 = 14_400 (eff_ws = 0).
+    let two_missing = vec![w_ok(0, 4_000), w_miss(1), w_miss(2), w_ok(3, 10_000)];
+    assert_eq!(
+        compute_commit_count(&two_missing, false, 0, 16_000, 12_800),
+        1
+    );
+    let single_missing = vec![w_ok(0, 4_000), w_miss(1), w_ok(2, 10_000)];
+    assert_eq!(
+        compute_commit_count(&single_missing, false, 0, 16_000, 12_800),
+        3
+    );
+    let all_missing = vec![w_miss(0), w_miss(1)];
+    assert_eq!(
+        compute_commit_count(&all_missing, false, 0, 16_000, 12_800),
+        0
+    );
+    let crossed_handoff = vec![w_ok(0, 4_000), w_ok(1, 15_000)];
+    assert_eq!(
+        compute_commit_count(&crossed_handoff, false, 0, 16_000, 12_800),
+        1
+    );
 }
 
 #[test]
