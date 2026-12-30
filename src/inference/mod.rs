@@ -22,6 +22,7 @@
 //! ```
 
 mod beam;
+pub mod chunk_guards;
 mod greedy;
 pub mod processors;
 mod streaming;
