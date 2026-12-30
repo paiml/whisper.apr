@@ -140,15 +140,17 @@ fn compute_grad(spec: &LatticeSpec<'_>, alpha: &[f32], beta: &[f32], log_prob: f
             let base = state * spec.vocab_size;
             if t_idx + 1 < spec.t_len {
                 let next = state + spec.u_states;
-                let log_post = alpha[state] + spec.lp(state, spec.blank_id) + beta[next] - log_prob;
+                let log_post =
+                    (alpha[state] + spec.lp(state, spec.blank_id) + beta[next] - log_prob).min(0.0);
                 grad[base + spec.blank_id] = -log_post.exp();
             } else if u_idx == u_len {
-                let log_post = alpha[state] + spec.lp(state, spec.blank_id) - log_prob;
+                let log_post = (alpha[state] + spec.lp(state, spec.blank_id) - log_prob).min(0.0);
                 grad[base + spec.blank_id] = -log_post.exp();
             }
             if u_idx < u_len {
                 let tok = spec.targets[u_idx];
-                let log_post = alpha[state] + spec.lp(state, tok) + beta[state + 1] - log_prob;
+                let log_post =
+                    (alpha[state] + spec.lp(state, tok) + beta[state + 1] - log_prob).min(0.0);
                 grad[base + tok] = -log_post.exp();
             }
         }
@@ -217,12 +219,59 @@ impl TdtSpec<'_> {
         Ok(())
     }
 
-    fn tok(&self, state: usize, idx: usize) -> f32 {
-        self.tok_lp[state * self.vocab_size + idx]
+    fn tok(&self, state: usize, idx: usize) -> f64 {
+        f64::from(self.tok_lp[state * self.vocab_size + idx])
     }
 
-    fn dur(&self, state: usize, idx: usize) -> f32 {
-        self.dur_lp[state * self.durations.len() + idx]
+    fn dur(&self, state: usize, idx: usize) -> f64 {
+        f64::from(self.dur_lp[state * self.durations.len() + idx])
+    }
+}
+
+enum StepTarget {
+    State(usize),
+    Terminal,
+    OutOfBounds,
+}
+
+fn log_sum_exp_f64(lhs: f64, rhs: f64) -> f64 {
+    if lhs.is_infinite() && lhs.is_sign_negative() {
+        return rhs;
+    }
+    if rhs.is_infinite() && rhs.is_sign_negative() {
+        return lhs;
+    }
+    let top = lhs.max(rhs);
+    top + ((lhs - top).exp() + (rhs - top).exp()).ln()
+}
+
+fn blank_target(spec: &TdtSpec<'_>, t_idx: usize, u_idx: usize, dur: usize) -> StepTarget {
+    match t_idx.checked_add(dur.max(1)) {
+        Some(next_t) if next_t < spec.t_len => StepTarget::State(next_t * spec.u_states + u_idx),
+        _ if u_idx == spec.targets.len() => StepTarget::Terminal,
+        _ => StepTarget::OutOfBounds,
+    }
+}
+
+fn emit_target(spec: &TdtSpec<'_>, t_idx: usize, u_idx: usize, dur: usize) -> StepTarget {
+    let u_len = spec.targets.len();
+    if u_idx >= u_len {
+        return StepTarget::OutOfBounds;
+    }
+    match t_idx.checked_add(dur) {
+        Some(next_t) if next_t < spec.t_len => {
+            StepTarget::State(next_t * spec.u_states + (u_idx + 1))
+        }
+        Some(next_t) if next_t == spec.t_len && u_idx + 1 == u_len => StepTarget::Terminal,
+        _ => StepTarget::OutOfBounds,
+    }
+}
+
+fn tail_beta(target: StepTarget, beta: &[f64]) -> Option<f64> {
+    match target {
+        StepTarget::State(dst) => Some(beta[dst]),
+        StepTarget::Terminal => Some(0.0),
+        StepTarget::OutOfBounds => None,
     }
 }
 
@@ -249,41 +298,43 @@ pub fn tdt_forward_backward(
     };
     spec.validate()?;
     let (alpha, total_lp) = tdt_alpha(&spec);
-    if !total_lp.is_finite() {
+    let loss = (-total_lp).max(0.0) as f32;
+    if !total_lp.is_finite() || !loss.is_finite() {
         return Err("non-finite TDT lattice log-probability");
     }
     let beta = tdt_beta(&spec);
     let (token_grad, dur_grad) = tdt_grads(&spec, &alpha, &beta, total_lp);
     Ok(TdtLossOutput {
-        loss: (-total_lp).max(0.0),
+        loss,
         token_grad,
         dur_grad,
     })
 }
 
-fn tdt_alpha(spec: &TdtSpec<'_>) -> (Vec<f32>, f32) {
+fn tdt_alpha(spec: &TdtSpec<'_>) -> (Vec<f64>, f64) {
     let u_len = spec.targets.len();
-    let mut alpha = vec![f32::NEG_INFINITY; spec.t_len * spec.u_states];
+    let mut alpha = vec![f64::NEG_INFINITY; spec.t_len * spec.u_states];
     alpha[0] = 0.0;
-    let mut total_lp = f32::NEG_INFINITY;
+    let mut total_lp = f64::NEG_INFINITY;
     for t_idx in 0..spec.t_len {
         for u_idx in 0..spec.u_states {
             let state = t_idx * spec.u_states + u_idx;
             let a_val = alpha[state];
             for (d_idx, &dur) in spec.durations.iter().enumerate() {
                 let b_lp = a_val + spec.tok(state, spec.blank_id) + spec.dur(state, d_idx);
-                let next_t = t_idx + dur.max(1);
-                if next_t < spec.t_len {
-                    let dst = next_t * spec.u_states + u_idx;
-                    alpha[dst] = log_sum_exp(alpha[dst], b_lp);
-                } else if u_idx == u_len {
-                    total_lp = log_sum_exp(total_lp, b_lp);
+                match blank_target(spec, t_idx, u_idx, dur) {
+                    StepTarget::State(dst) => alpha[dst] = log_sum_exp_f64(alpha[dst], b_lp),
+                    StepTarget::Terminal => total_lp = log_sum_exp_f64(total_lp, b_lp),
+                    StepTarget::OutOfBounds => {}
                 }
-                if u_idx < u_len && t_idx + dur < spec.t_len {
-                    let dst = (t_idx + dur) * spec.u_states + (u_idx + 1);
+                if u_idx < u_len {
                     let e_lp =
                         a_val + spec.tok(state, spec.targets[u_idx]) + spec.dur(state, d_idx);
-                    alpha[dst] = log_sum_exp(alpha[dst], e_lp);
+                    match emit_target(spec, t_idx, u_idx, dur) {
+                        StepTarget::State(dst) => alpha[dst] = log_sum_exp_f64(alpha[dst], e_lp),
+                        StepTarget::Terminal => total_lp = log_sum_exp_f64(total_lp, e_lp),
+                        StepTarget::OutOfBounds => {}
+                    }
                 }
             }
         }
@@ -291,25 +342,27 @@ fn tdt_alpha(spec: &TdtSpec<'_>) -> (Vec<f32>, f32) {
     (alpha, total_lp)
 }
 
-fn tdt_beta(spec: &TdtSpec<'_>) -> Vec<f32> {
+fn tdt_beta(spec: &TdtSpec<'_>) -> Vec<f64> {
     let u_len = spec.targets.len();
-    let mut beta = vec![f32::NEG_INFINITY; spec.t_len * spec.u_states];
+    let mut beta = vec![f64::NEG_INFINITY; spec.t_len * spec.u_states];
     for t_idx in (0..spec.t_len).rev() {
         for u_idx in (0..spec.u_states).rev() {
             let state = t_idx * spec.u_states + u_idx;
-            let mut acc = f32::NEG_INFINITY;
+            let mut acc = f64::NEG_INFINITY;
             for (d_idx, &dur) in spec.durations.iter().enumerate() {
                 let b_step = spec.tok(state, spec.blank_id) + spec.dur(state, d_idx);
-                let next_t = t_idx + dur.max(1);
-                if next_t < spec.t_len {
-                    acc = log_sum_exp(acc, b_step + beta[next_t * spec.u_states + u_idx]);
-                } else if u_idx == u_len {
-                    acc = log_sum_exp(acc, b_step);
+                match blank_target(spec, t_idx, u_idx, dur) {
+                    StepTarget::State(dst) => acc = log_sum_exp_f64(acc, b_step + beta[dst]),
+                    StepTarget::Terminal => acc = log_sum_exp_f64(acc, b_step),
+                    StepTarget::OutOfBounds => {}
                 }
-                if u_idx < u_len && t_idx + dur < spec.t_len {
-                    let dst = (t_idx + dur) * spec.u_states + (u_idx + 1);
+                if u_idx < u_len {
                     let e_step = spec.tok(state, spec.targets[u_idx]) + spec.dur(state, d_idx);
-                    acc = log_sum_exp(acc, e_step + beta[dst]);
+                    match emit_target(spec, t_idx, u_idx, dur) {
+                        StepTarget::State(dst) => acc = log_sum_exp_f64(acc, e_step + beta[dst]),
+                        StepTarget::Terminal => acc = log_sum_exp_f64(acc, e_step),
+                        StepTarget::OutOfBounds => {}
+                    }
                 }
             }
             beta[state] = acc;
@@ -320,49 +373,39 @@ fn tdt_beta(spec: &TdtSpec<'_>) -> Vec<f32> {
 
 fn tdt_grads(
     spec: &TdtSpec<'_>,
-    alpha: &[f32],
-    beta: &[f32],
-    total_lp: f32,
+    alpha: &[f64],
+    beta: &[f64],
+    total_lp: f64,
 ) -> (Vec<f32>, Vec<f32>) {
-    let u_len = spec.targets.len();
-    let mut tok_grad = vec![0.0_f32; spec.tok_lp.len()];
-    let mut dur_grad = vec![0.0_f32; spec.dur_lp.len()];
+    let mut tok_grad = vec![0.0_f64; spec.tok_lp.len()];
+    let mut dur_grad = vec![0.0_f64; spec.dur_lp.len()];
     for t_idx in 0..spec.t_len {
         for u_idx in 0..spec.u_states {
             let state = t_idx * spec.u_states + u_idx;
             let t_base = state * spec.vocab_size;
             let d_base = state * spec.durations.len();
             for (d_idx, &dur) in spec.durations.iter().enumerate() {
-                let next_t = t_idx + dur.max(1);
-                let b_tail = if next_t < spec.t_len {
-                    Some(beta[next_t * spec.u_states + u_idx])
-                } else if u_idx == u_len {
-                    Some(0.0)
-                } else {
-                    None
-                };
-                if let Some(tail) = b_tail {
-                    let post = (alpha[state]
+                if let Some(tail) = tail_beta(blank_target(spec, t_idx, u_idx, dur), beta) {
+                    let log_p = alpha[state]
                         + spec.tok(state, spec.blank_id)
                         + spec.dur(state, d_idx)
-                        + tail
-                        - total_lp)
-                        .exp();
+                        + tail;
+                    let post = (log_p - total_lp).min(0.0).exp();
                     tok_grad[t_base + spec.blank_id] -= post;
                     dur_grad[d_base + d_idx] -= post;
                 }
-                if u_idx < u_len && t_idx + dur < spec.t_len {
+                if let Some(tail) = tail_beta(emit_target(spec, t_idx, u_idx, dur), beta) {
                     let tok = spec.targets[u_idx];
-                    let dst = (t_idx + dur) * spec.u_states + (u_idx + 1);
-                    let post =
-                        (alpha[state] + spec.tok(state, tok) + spec.dur(state, d_idx) + beta[dst]
-                            - total_lp)
-                            .exp();
+                    let log_p = alpha[state] + spec.tok(state, tok) + spec.dur(state, d_idx) + tail;
+                    let post = (log_p - total_lp).min(0.0).exp();
                     tok_grad[t_base + tok] -= post;
                     dur_grad[d_base + d_idx] -= post;
                 }
             }
         }
     }
-    (tok_grad, dur_grad)
+    (
+        tok_grad.into_iter().map(|v| v as f32).collect(),
+        dur_grad.into_iter().map(|v| v as f32).collect(),
+    )
 }
