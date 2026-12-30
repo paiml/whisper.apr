@@ -1,23 +1,22 @@
 //! RNN-T/TDT forward-backward lattice loss and per-speaker LoRA/QAT adapters (`WAPR-TDT-002`).
 
+use std::collections::BTreeSet;
+
 #[path = "tdt_lattice.rs"]
 mod lattice;
 
-pub use lattice::rnnt_forward_backward;
+pub use lattice::{rnnt_forward_backward, tdt_forward_backward, TdtLossOutput};
 
 /// Per-speaker low-rank adaptation (LoRA) weights for transducer linear projections.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransducerLoraAdapter {
     /// Speaker identifier owning this adapter.
     pub speaker_id: String,
-    /// Low-rank bottleneck dimension.
-    pub rank: usize,
+    rank: usize,
     /// LoRA scaling numerator (`scale = alpha / rank`).
     pub alpha: f32,
-    /// Input feature dimension.
-    pub in_dim: usize,
-    /// Output feature dimension.
-    pub out_dim: usize,
+    in_dim: usize,
+    out_dim: usize,
     /// Down-projection matrix `[in_dim * rank]` in row-major order.
     pub down: Vec<f32>,
     /// Up-projection matrix `[rank * out_dim]` in row-major order (zero-initialized).
@@ -62,6 +61,24 @@ impl TransducerLoraAdapter {
         })
     }
 
+    /// Return the immutable low-rank bottleneck dimension.
+    #[must_use]
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Return the immutable input feature dimension.
+    #[must_use]
+    pub fn in_dim(&self) -> usize {
+        self.in_dim
+    }
+
+    /// Return the immutable output feature dimension.
+    #[must_use]
+    pub fn out_dim(&self) -> usize {
+        self.out_dim
+    }
+
     /// Return the LoRA residual scaling factor `alpha / rank`.
     #[must_use]
     pub fn scale(&self) -> f32 {
@@ -69,12 +86,20 @@ impl TransducerLoraAdapter {
     }
 
     /// Compute `base_out + (alpha / rank) * (input @ down @ up)`.
-    #[must_use]
-    pub fn apply_residual(&self, input: &[f32], base_out: &[f32]) -> Vec<f32> {
-        let mut out = base_out.to_vec();
+    ///
+    /// Fails closed on dimension or weight-buffer mismatch.
+    pub fn apply_residual(
+        &self,
+        input: &[f32],
+        base_out: &[f32],
+    ) -> Result<Vec<f32>, &'static str> {
         if input.len() != self.in_dim || base_out.len() != self.out_dim {
-            return out;
+            return Err("input or base_out length does not match adapter dimensions");
         }
+        if self.down.len() != self.in_dim * self.rank || self.up.len() != self.rank * self.out_dim {
+            return Err("adapter weight buffer length mismatch");
+        }
+        let mut out = base_out.to_vec();
         let mut hidden = vec![0.0_f32; self.rank];
         for (&inp, down_row) in input.iter().zip(self.down.chunks_exact(self.rank)) {
             for (hid, &wt) in hidden.iter_mut().zip(down_row) {
@@ -88,20 +113,24 @@ impl TransducerLoraAdapter {
                 *dst += scaled * wt;
             }
         }
-        out
+        Ok(out)
     }
 }
 
 /// Symmetric per-group INT4 (`[-7, 7]`) straight-through fake quantization for QAT.
-#[must_use]
-pub fn ste_int4_fake_quant(weight: &[f32], group_size: usize) -> Vec<f32> {
-    if group_size == 0 || weight.is_empty() {
-        return weight.to_vec();
+///
+/// Fails closed if `group_size == 0` or any input weight is non-finite.
+pub fn ste_int4_fake_quant(weight: &[f32], group_size: usize) -> Result<Vec<f32>, &'static str> {
+    if group_size == 0 {
+        return Err("group_size must be > 0");
+    }
+    if weight.iter().any(|val| !val.is_finite()) {
+        return Err("weight must contain only finite values");
     }
     let mut out = Vec::with_capacity(weight.len());
     for group in weight.chunks(group_size) {
         let max_abs = group.iter().fold(0.0_f32, |acc, &val| acc.max(val.abs()));
-        if !max_abs.is_finite() || max_abs <= f32::MIN_POSITIVE {
+        if max_abs <= f32::MIN_POSITIVE {
             out.resize(out.len() + group.len(), 0.0);
             continue;
         }
@@ -110,7 +139,38 @@ pub fn ste_int4_fake_quant(weight: &[f32], group_size: usize) -> Vec<f32> {
             out.push((val / scale).round().clamp(-7.0, 7.0) * scale);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Partition `(take_id, lesson_id)` pairs into lesson-disjoint `(train, holdout)` take IDs.
+pub fn split_lesson_grouped_takes(
+    takes: &[(&str, &str)],
+    holdout_lessons: usize,
+) -> Result<(Vec<String>, Vec<String>), &'static str> {
+    let lessons: Vec<&str> = takes
+        .iter()
+        .map(|&(_, lesson)| lesson)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if holdout_lessons == 0 || holdout_lessons >= lessons.len() {
+        return Err("holdout_lessons must be in 1..unique_lessons");
+    }
+    let holdout_set: BTreeSet<&str> = lessons
+        .iter()
+        .rev()
+        .take(holdout_lessons)
+        .copied()
+        .collect();
+    let (mut train, mut holdout) = (Vec::new(), Vec::new());
+    for &(take_id, lesson_id) in takes {
+        if holdout_set.contains(lesson_id) {
+            holdout.push(take_id.to_string());
+        } else {
+            train.push(take_id.to_string());
+        }
+    }
+    Ok((train, holdout))
 }
 
 #[cfg(test)]
