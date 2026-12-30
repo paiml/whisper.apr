@@ -39,8 +39,11 @@ fn validate_matrix(costs: &[i64], n_tokens: usize, n_frames: usize) -> WhisperRe
 /// Higher weights map to lower costs. Refuses `scale <= 0`, non-finite weights,
 /// and any scaled value exceeding exact `f64` integer range.
 pub fn scores_to_int_costs(weights: &[f32], scale: i64) -> WhisperResult<Vec<i64>> {
-    if scale <= 0 {
-        return Err(cfg_err(format!("dtw: scale must be positive, got {scale}")));
+    if scale <= 0 || scale > MAX_EXACT_F64_INT as i64 {
+        return Err(cfg_err(format!(
+            "dtw: scale must be in 1..={}, got {scale}",
+            MAX_EXACT_F64_INT as i64
+        )));
     }
     let scale_f = scale as f64;
     let mut costs = Vec::with_capacity(weights.len());
@@ -49,13 +52,17 @@ pub fn scores_to_int_costs(weights: &[f32], scale: i64) -> WhisperResult<Vec<i64
             return Err(cfg_err(format!("dtw: non-finite weight at index {idx}")));
         }
         let scaled = f64::from(w) * scale_f;
-        if !scaled.is_finite() || scaled.abs() > MAX_EXACT_F64_INT {
+        if !scaled.is_finite() || scaled < -MAX_EXACT_F64_INT || scaled > MAX_EXACT_F64_INT {
             return Err(cfg_err(format!("dtw: cost overflow at index {idx}")));
         }
-        let rounded = if scaled >= 0.0 {
-            (scaled + 0.5) as i64
+        let trunc_i = scaled as i64;
+        let frac = scaled - (trunc_i as f64);
+        let rounded = if frac >= 0.5 {
+            trunc_i + 1
+        } else if frac <= -0.5 {
+            trunc_i - 1
         } else {
-            (scaled - 0.5) as i64
+            trunc_i
         };
         costs.push(-rounded);
     }

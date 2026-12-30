@@ -157,6 +157,16 @@ fn scores_to_int_costs_converts_and_refuses_invalid_inputs() {
     assert!(scores_to_int_costs(&[f32::INFINITY], 100).is_err());
     assert!(scores_to_int_costs(&[f32::NEG_INFINITY], 100).is_err());
     assert!(scores_to_int_costs(&[1e20], 1000).is_err());
+    assert!(scores_to_int_costs(&[1.0], (1_i64 << 53) + 1).is_err());
+
+    // Exact on odd integers in [2^52, 2^53 - 1] (no IEEE-754 +0.5 double-rounding).
+    let odd_large_scale = (1_i64 << 52) + 1;
+    assert_eq!(
+        scores_to_int_costs(&[1.0, -1.0], odd_large_scale).unwrap(),
+        vec![-odd_large_scale, odd_large_scale]
+    );
+    // Halfway ties round away from zero.
+    assert_eq!(scores_to_int_costs(&[0.5, -0.5], 1).unwrap(), vec![-1, 1]);
 }
 
 #[test]
