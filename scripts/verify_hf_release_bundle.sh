@@ -169,6 +169,132 @@ verify_bundle() {
   return 0
 }
 
+make_valid_bundle() {
+  local dir="$1"
+  mkdir -p "$dir"
+
+  cat > "${dir}/README.md" <<'EOF'
+---
+license: cc-by-4.0
+base_model: nvidia/parakeet-tdt-0.6b-v3
+datasets:
+  - paiml/tech-asr-eval-v1
+---
+
+# paiml/parakeet-tdt-0.6b-v3-code-apr
+
+The First Kernel-Checked, Zero-Python INT4 Speech Model.
+
+- License: CC-BY-4.0
+- Upstream Attribution: Derived from NVIDIA `nvidia/parakeet-tdt-0.6b-v3` (CC-BY-4.0).
+- Evaluation Suite: `paiml/tech-asr-eval-v1` (public permissive).
+EOF
+
+  truncate -s 4096 "${dir}/int4-qat.apr"
+
+  cat > "${dir}/BLAKE3SUMS.txt" <<'EOF'
+0000000000000000000000000000000000000000000000000000000000000001  int4-qat.apr
+0000000000000000000000000000000000000000000000000000000000000002  CERTIFICATES.json
+0000000000000000000000000000000000000000000000000000000000000003  README.md
+EOF
+
+  cat > "${dir}/CERTIFICATES.json" <<'EOF'
+{
+  "spec": "WAPR-HF-SHOWCASE-001",
+  "repo": "paiml/parakeet-tdt-0.6b-v3-code-apr",
+  "lean_repo": "paiml/aprender-lean",
+  "lean_toolchain": "leanprover/lean4:v4.38.0-rc2",
+  "sorry_count": 0,
+  "telemetry_enabled": false,
+  "modules": [
+    "AprenderLeanCore.Speech.TdtDecode",
+    "AprenderLeanCore.Speech.MonotonicDtw",
+    "AprenderLeanCore.Speech.ChunkCursor",
+    "AprenderLeanCore.Speech.LoraAdapter",
+    "AprenderLeanCore.Speech.ReleaseGate"
+  ]
+}
+EOF
+}
+
+assert_must_fail() {
+  local label="$1"
+  local dir="$2"
+  if verify_bundle "$dir" >/dev/null 2>&1; then
+    printf 'SELF-TEST FAIL: negative case "%s" unexpectedly PASSED\n' "$label" >&2
+    return 1
+  fi
+  printf 'SELF-TEST PASS (expected failure): %s\n' "$label"
+  return 0
+}
+
+run_self_test() {
+  local tmp_root
+  tmp_root="$(mktemp -d)"
+  if [[ -z "$tmp_root" || "$tmp_root" == "/" || ! -d "$tmp_root" ]]; then
+    printf 'SELF-TEST FAIL: mktemp -d produced invalid path\n' >&2
+    return 1
+  fi
+  trap 'if [[ -n "${tmp_root:-}" && "${tmp_root}" != "/" && -d "${tmp_root}" ]]; then rm -rf -- "${tmp_root:?}"; fi' EXIT
+
+  # Positive case: known-good bundle MUST pass.
+  local good_dir="${tmp_root}/good"
+  make_valid_bundle "$good_dir"
+  if ! verify_bundle "$good_dir" >/dev/null; then
+    printf 'SELF-TEST FAIL: known-good bundle failed verification\n' >&2
+    return 1
+  fi
+  printf 'SELF-TEST PASS (expected success): known-good bundle\n'
+
+  # Negative 1: empty dir (anti-vacuity).
+  local bad_empty="${tmp_root}/bad-empty"
+  mkdir -p "$bad_empty"
+  assert_must_fail "1-empty-dir-anti-vacuity" "$bad_empty"
+
+  # Negative 2: private speaker token leak (Privacy Policy).
+  local bad_private="${tmp_root}/bad-private"
+  make_valid_bundle "$bad_private"
+  printf '\nadapter: private_lora_v1\n' >> "${bad_private}/README.md"
+  assert_must_fail "2-private-speaker-token-leak" "$bad_private"
+
+  # Negative 3: GPL license string.
+  local bad_gpl="${tmp_root}/bad-gpl"
+  make_valid_bundle "$bad_gpl"
+  printf '\nLicensed under GPL-3.0\n' >> "${bad_gpl}/README.md"
+  assert_must_fail "3-gpl-license-string" "$bad_gpl"
+
+  # Negative 4: int4-qat.apr > 350 MiB (sparse 367001601 bytes).
+  local bad_oversized="${tmp_root}/bad-oversized"
+  make_valid_bundle "$bad_oversized"
+  truncate -s 367001601 "${bad_oversized}/int4-qat.apr"
+  assert_must_fail "4-oversized-int4-gt-350mib" "$bad_oversized"
+
+  # Negative 5: missing CC-BY-4.0 / NVIDIA attribution.
+  local bad_attr="${tmp_root}/bad-missing-attribution"
+  make_valid_bundle "$bad_attr"
+  printf '# Model Card\nNo license or upstream credit.\n' > "${bad_attr}/README.md"
+  assert_must_fail "5-missing-cc-by-4-nvidia-attribution" "$bad_attr"
+
+  # Negative 6: missing CERTIFICATES.json / BLAKE3SUMS.txt.
+  local bad_missing_cert="${tmp_root}/bad-missing-receipts"
+  make_valid_bundle "$bad_missing_cert"
+  rm -f "${bad_missing_cert}/CERTIFICATES.json" "${bad_missing_cert}/BLAKE3SUMS.txt"
+  assert_must_fail "6-missing-certificates-and-blake3sums" "$bad_missing_cert"
+
+  # Negative 7: unresolved [PENDING_HW_RECEIPT] marker.
+  local bad_pending="${tmp_root}/bad-pending-marker"
+  make_valid_bundle "$bad_pending"
+  printf '\nWER: [PENDING_HW_RECEIPT]\n' >> "${bad_pending}/README.md"
+  assert_must_fail "7-unresolved-pending-hw-receipt" "$bad_pending"
+
+  if [[ -n "$tmp_root" && "$tmp_root" != "/" && -d "$tmp_root" ]]; then
+    rm -rf -- "${tmp_root:?}"
+  fi
+  trap - EXIT
+  printf 'SELF-TEST COMPLETE: 1 positive + 7 negative assertions passed\n'
+  return 0
+}
+
 main() {
   if [[ "$#" -ne 1 ]]; then
     usage
@@ -176,6 +302,9 @@ main() {
   fi
 
   case "$1" in
+    --self-test)
+      run_self_test
+      ;;
     -h|--help)
       usage
       return 0
