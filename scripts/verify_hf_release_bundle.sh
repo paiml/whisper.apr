@@ -73,7 +73,7 @@ has_frontmatter_license() {
       if (closed && found) exit 0
       exit 1
     }
-  ' "$readme_path"
+  ' < "$readme_path"
 }
 
 verify_bundle() {
@@ -171,7 +171,7 @@ verify_bundle() {
         errors=$((errors + 1))
       fi
     else
-      if ! grep -Eiq -e "MIT|CC-BY-4.0|Apache-2\.0" -- "$readme_path"; then
+      if ! grep -Eiq -e '(^|[^[:alnum:]_-])(MIT|CC-BY-4\.0|Apache-2\.0)([^[:alnum:]_-]|$)' -- "$readme_path"; then
         fail_gate "GATE-2-ATTRIBUTION" "eval README.md missing permissive license declaration" || true
         errors=$((errors + 1))
       fi
@@ -240,7 +240,7 @@ verify_bundle() {
       errors=$((errors + 1))
     fi
     if [[ "$sum_bad_fmt" -eq 0 ]] && command -v b3sum >/dev/null 2>&1; then
-      if ! (cd -- "$bundle_dir" && b3sum --check --quiet BLAKE3SUMS.txt >/dev/null 2>&1); then
+      if ! (cd -- "$bundle_dir" && b3sum --check BLAKE3SUMS.txt >/dev/null 2>&1); then
         fail_gate "GATE-3-BLAKE3" "b3sum digest verification failed for BLAKE3SUMS.txt" || true
         errors=$((errors + 1))
       fi
@@ -295,7 +295,7 @@ verify_bundle() {
     done
 
     local sorry_key_count
-    sorry_key_count="$(awk '{ c += gsub(/"sorry_count"[[:space:]]*:/, "&") } END { print c + 0 }' "$cert_path")"
+    sorry_key_count="$(awk '{ c += gsub(/"sorry_count"[[:space:]]*:/, "&") } END { print c + 0 }' < "$cert_path")"
     if [[ "$sorry_key_count" -ne 1 ]] \
       || ! grep -Eq -e '"sorry_count"[[:space:]]*:[[:space:]]*0([[:space:]]*([^0-9.a-zA-Z_]|$))' -- "$cert_path"; then
       fail_gate "GATE-4-CERT" "CERTIFICATES.json must assert unique integer \"sorry_count\": 0" || true
@@ -303,7 +303,7 @@ verify_bundle() {
     fi
 
     local telemetry_key_count
-    telemetry_key_count="$(awk '{ c += gsub(/"telemetry_enabled"[[:space:]]*:/, "&") } END { print c + 0 }' "$cert_path")"
+    telemetry_key_count="$(awk '{ c += gsub(/"telemetry_enabled"[[:space:]]*:/, "&") } END { print c + 0 }' < "$cert_path")"
     if [[ "$telemetry_key_count" -ne 1 ]] \
       || grep -Eq -e '"telemetry_enabled"[[:space:]]*:[[:space:]]*true' -- "$cert_path" \
       || ! grep -Eq -e '"telemetry_enabled"[[:space:]]*:[[:space:]]*false([[:space:]]*([^0-9a-zA-Z_]|$))' -- "$cert_path"; then
@@ -601,10 +601,25 @@ run_self_test() {
   fi
   printf 'SELF-TEST PASS (expected exit 2): 22-unknown-cli-flag\n'
 
+  # Negative 23: dataset README containing only "commit"/"limit" must not match MIT.
+  d="${tmp_root}/bad-dataset-mit-substr"; make_valid_eval_bundle "$d"
+  printf -- '---\nlicense: proprietary\n---\nThis commit has a strict limit.\n' > "${d}/README.md"
+  write_blake3sums "$d" "eval"
+  assert_must_fail "23-dataset-mit-substring" "$d" "GATE-2-ATTRIBUTION" "eval"
+
+  # Negative 24: -- followed by extra --help must exit 2 (never exit 0).
+  cli_rc=0
+  bash "$0" -- "${tmp_root}/bad-dataset-mit-substr" --help >/dev/null 2>&1 || cli_rc=$?
+  if [[ "$cli_rc" -ne 2 ]]; then
+    printf 'SELF-TEST FAIL: -- <dir> --help exited %s (expected 2)\n' "$cli_rc" >&2
+    return 1
+  fi
+  printf 'SELF-TEST PASS (expected exit 2): 24-dashdash-trailing-help\n'
+
   cleanup_self_test_tmp
   SELF_TEST_TMP_ROOT=""
   trap - EXIT
-  printf 'SELF-TEST COMPLETE: 2 positive + 22 negative assertions passed\n'
+  printf 'SELF-TEST COMPLETE: 2 positive + 24 negative assertions passed\n'
   return 0
 }
 
@@ -643,10 +658,15 @@ main() {
         ;;
       --)
         shift
-        if [[ "$#" -gt 0 ]]; then
-          bundle_dir="$1"
-          shift
+        if [[ -n "$bundle_dir" || "$#" -gt 1 ]]; then
+          printf 'FAIL [CLI]: unexpected extra argument after --\n' >&2
+          usage
+          return 2
         fi
+        if [[ "$#" -eq 1 ]]; then
+          bundle_dir="$1"
+        fi
+        break
         ;;
       -*)
         printf 'FAIL [CLI]: unknown option: %s\n' "$1" >&2
