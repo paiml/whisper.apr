@@ -296,7 +296,7 @@ fn write_align_output_to<W: IoWrite>(
 /// Validated alignment inputs loaded exactly once before model loading.
 struct PreparedAlignInput {
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    window: AlignWindowConfig,
+    window: ValidatedWindow,
     known_text: String,
     samples: Vec<f32>,
 }
