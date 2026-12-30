@@ -16,8 +16,13 @@
 //! 4. Convert frame positions to timestamps
 //! 5. Group tokens into words
 
+/// Deterministic output schema, invariants, and exit codes for `align` (#236).
+pub mod align_output;
 /// Exact integer-cost monotonic DTW path search (#236, #176).
 pub mod dtw;
+/// Single-window CPU teacher-forced alignment (#236).
+#[cfg(feature = "std")]
+pub mod teacher_force;
 
 #[cfg(test)]
 mod tests;
