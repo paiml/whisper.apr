@@ -3,12 +3,17 @@ use super::*;
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 
+fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
+    let diff = a - b;
+    diff < tol && -diff < tol
+}
+
 #[test]
 fn test_default_config_values() {
     let cfg = ChunkGuardConfig::default();
-    assert!((cfg.no_speech_threshold - 0.6).abs() < f32::EPSILON);
-    assert!((cfg.min_rms_energy - 0.005).abs() < f32::EPSILON);
-    assert!((cfg.trailing_silence_secs - 1.5).abs() < f32::EPSILON);
+    assert!(approx_eq(cfg.no_speech_threshold, 0.6, f32::EPSILON));
+    assert!(approx_eq(cfg.min_rms_energy, 0.005, f32::EPSILON));
+    assert!(approx_eq(cfg.trailing_silence_secs, 1.5, f32::EPSILON));
     assert_eq!(cfg.max_overlap_words, 20);
 }
 
@@ -51,7 +56,7 @@ fn test_224_detect_trailing_silence_duration() {
     pcm.extend(vec![0.0_f32; sr as usize * 2]);
 
     let tail = detect_trailing_silence_secs(&pcm, sr, &cfg);
-    assert!((tail - 2.0).abs() < 0.05);
+    assert!(approx_eq(tail, 2.0, 0.05));
     assert!(tail >= cfg.trailing_silence_secs);
 }
 
@@ -146,4 +151,69 @@ fn test_overlap_dedup_full_duplicate_returns_empty() {
     let prev = "Trailing context alpha beta gamma.";
     let next = "Alpha, beta gamma!";
     assert_eq!(deduplicate_overlap_words(prev, next, 20), "");
+}
+
+#[test]
+fn test_overlap_dedup_ignores_standalone_punctuation() {
+    assert_eq!(
+        deduplicate_overlap_words("hello world ...", "- hello world and more", 20),
+        "and more"
+    );
+    assert_eq!(
+        deduplicate_overlap_words("hello world ...", "- hello world", 20),
+        ""
+    );
+    assert_eq!(
+        deduplicate_overlap_words("bonjour !", "- bonjour monde", 20),
+        "monde"
+    );
+}
+
+#[test]
+fn test_overlap_dedup_min_k_prevents_single_word_strip() {
+    assert_eq!(
+        deduplicate_overlap_words_min_k("...check this.", "This is the main loop.", 20, 2),
+        "This is the main loop."
+    );
+    assert_eq!(
+        deduplicate_overlap_words_min_k("...is that right?", "Right.", 20, 2),
+        "Right."
+    );
+    assert_eq!(
+        deduplicate_overlap_words_min_k("end with two words", "two words continue here", 20, 2),
+        "continue here"
+    );
+}
+
+#[test]
+fn test_224_outro_word_boundary_anchored_and_strip() {
+    assert!(!is_hallucination_outro("Please subscribed yesterday."));
+    assert!(!is_hallucination_outro("Please subscriber count rose."));
+    assert_eq!(strip_trailing_outro("Thank you for watching!"), "");
+    assert_eq!(
+        strip_trailing_outro("That wraps up the demo. Thank you for watching!"),
+        "That wraps up the demo."
+    );
+    assert_eq!(
+        strip_trailing_outro("That is all. bye bye bye"),
+        "That is all."
+    );
+    assert_eq!(
+        strip_trailing_outro("see you soon see you soon see you soon"),
+        ""
+    );
+    assert_eq!(
+        strip_trailing_outro("Normal closing remark."),
+        "Normal closing remark."
+    );
+}
+
+#[test]
+fn test_224_detect_trailing_silence_extreme_min_rms_overflow_guard() {
+    let cfg = ChunkGuardConfig {
+        min_rms_energy: 1.0e20,
+        ..ChunkGuardConfig::default()
+    };
+    let speech = vec![0.1_f32; 16_000];
+    assert_eq!(detect_trailing_silence_secs(&speech, 16_000, &cfg), 0.0);
 }
