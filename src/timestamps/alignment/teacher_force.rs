@@ -4,8 +4,6 @@ use super::align_output::{
 };
 use super::dtw::{dtw_token_spans, scores_to_int_costs};
 use crate::error::{WhisperError, WhisperResult};
-#[cfg(not(feature = "std"))]
-use alloc::{string::String, vec, vec::Vec};
 /// Standard Whisper audio sample rate (16 kHz).
 pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 /// Samples per 50 Hz Whisper encoder frame (`16_000 / 50`).
@@ -74,17 +72,18 @@ pub fn score_token_logits(logits: &[f32], expected_token: u32) -> WhisperResult<
     }
     let max_v = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
     let sum_e: f64 = logits.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
-    let lse = max_v + sum_e.ln();
+    let log_sum = sum_e.ln();
     let (mut bid, mut bv) = (0usize, f32::NEG_INFINITY);
     for (id, &v) in logits.iter().enumerate() {
         if id != exp && v > bv {
             (bid, bv) = (id, v);
         }
     }
+    let to_lp = |x: f32| ((f64::from(x) - max_v) - log_sum).clamp(f64::from(f32::MIN), 0.0) as f32;
     Ok(TokenScore {
-        expected_log_prob: (f64::from(logits[exp]) - lse) as f32,
+        expected_log_prob: to_lp(logits[exp]),
         best_other_id: bid as u32,
-        best_other_log_prob: (f64::from(bv) - lse) as f32,
+        best_other_log_prob: to_lp(bv),
     })
 }
 /// Average selected `(layer, head)` cross-attention maps into `[n_tokens * n_frames]`.
@@ -110,58 +109,133 @@ pub fn average_alignment_heads(
     if sel.is_empty() {
         return Err(err("tf: no alignment heads"));
     }
-    let mut avg = vec![0.0f32; len];
+    let mut sum = vec![0.0f64; len];
     for map in &sel {
         if map.len() != len || map.iter().any(|x| !x.is_finite()) {
             return Err(err("tf: bad cross-attention map"));
         }
-        for (acc, &val) in avg.iter_mut().zip(map.iter()) {
-            *acc += val;
+        for (acc, &val) in sum.iter_mut().zip(map.iter()) {
+            *acc += f64::from(val);
         }
     }
-    for val in &mut avg {
-        *val /= sel.len() as f32;
+    let denom = sel.len() as f64;
+    Ok(sum.into_iter().map(|v| (v / denom) as f32).collect())
+}
+struct WordBuildCtx<'a> {
+    scores: &'a [TokenScore],
+    spans: &'a [(usize, usize)],
+    avg: &'a [f32],
+    nf: usize,
+    cfg: &'a TeacherForceConfig,
+}
+fn trim_active_span(
+    energy: &[f32],
+    et: f32,
+    avg: &[f32],
+    nf: usize,
+    toks: core::ops::Range<usize>,
+    frames: (usize, usize),
+) -> Option<(usize, usize)> {
+    let (fs, fe) = frames;
+    let is_active = |f: usize| energy[f].is_finite() && energy[f] >= et;
+    let mut peak: Option<(usize, f64)> = None;
+    for f in fs..fe {
+        if !is_active(f) {
+            continue;
+        }
+        let attn: f64 = toks.clone().map(|t| f64::from(avg[t * nf + f])).sum();
+        let better = match peak {
+            None => true,
+            Some((_, best)) => attn > best,
+        };
+        if better {
+            peak = Some((f, attn));
+        }
     }
-    Ok(avg)
+    let (peak_f, _) = peak?;
+    let mut run_lo = peak_f;
+    while run_lo > fs && is_active(run_lo - 1) {
+        run_lo -= 1;
+    }
+    let mut run_hi = peak_f + 1;
+    while run_hi < fe && is_active(run_hi) {
+        run_hi += 1;
+    }
+    Some((run_lo, run_hi))
 }
 fn build_word(
     inp: &TeacherForceInput<'_>,
     i: usize,
-    ctx: (&[TokenScore], &[(usize, usize)], &TeacherForceConfig),
+    ctx: &WordBuildCtx<'_>,
     lbl: &impl Fn(u32) -> String,
     al: &mut Vec<(usize, usize)>,
-) -> WhisperResult<AlignedWord> {
-    let ((sc, sp, cfg), w) = (ctx, &inp.words[i]);
-    if w.token_start >= w.token_end || w.token_end > sc.len() {
-        return Err(err("tf: invalid word token span"));
-    }
-    let sl = &sc[w.token_start..w.token_end];
-    let n = sl.len() as f32;
-    let score = sl.iter().map(|s| s.expected_log_prob).sum::<f32>() / n;
-    let other = sl.iter().map(|s| s.best_other_log_prob).sum::<f32>() / n;
-    let (fs, fe) = (sp[w.token_start].0, sp[w.token_end - 1].1);
-    let et = cfg.energy_threshold;
-    let speech = inp.frame_energy[fs..fe]
+) -> AlignedWord {
+    let w = &inp.words[i];
+    let sl = &ctx.scores[w.token_start..w.token_end];
+    let n = sl.len() as f64;
+    let score = (sl
         .iter()
-        .any(|&v| v.is_finite() && v >= et);
-    let st = classify_word_state(score, other, speech, &cfg.thresholds);
-    let (spf, tot) = (SAMPLES_PER_FRAME, inp.total_samples);
-    let ss = (fs as u64).saturating_mul(spf).min(tot);
-    let es = (fe as u64).saturating_mul(spf).min(tot);
-    let keep = st != WordState::Missing && ss < es;
-    if keep {
-        al.push((fs, fe));
+        .map(|s| f64::from(s.expected_log_prob))
+        .sum::<f64>()
+        / n) as f32;
+    let mut best_alt = sl[0];
+    for &cand in &sl[1..] {
+        if cand.best_other_log_prob > best_alt.best_other_log_prob {
+            best_alt = cand;
+        }
     }
-    Ok(AlignedWord {
+    let other = best_alt.best_other_log_prob;
+    let (fs, fe) = (ctx.spans[w.token_start].0, ctx.spans[w.token_end - 1].1);
+    let active = trim_active_span(
+        inp.frame_energy,
+        ctx.cfg.energy_threshold,
+        ctx.avg,
+        ctx.nf,
+        w.token_start..w.token_end,
+        (fs, fe),
+    );
+    let st = classify_word_state(score, other, active.is_some(), &ctx.cfg.thresholds);
+    let (spf, tot) = (SAMPLES_PER_FRAME, inp.total_samples);
+    let (rlo, rhi) = active.unwrap_or((fs, fs));
+    let ss = (rlo as u64).saturating_mul(spf).min(tot);
+    let es = (rhi as u64).saturating_mul(spf).min(tot);
+    let keep = st != WordState::Missing && active.is_some() && ss < es;
+    if keep {
+        al.push((rlo, rhi));
+    }
+    AlignedWord {
         index: i,
         word: w.word.clone(),
         start_sample: keep.then_some(ss),
         end_sample: keep.then_some(es),
         score,
-        best_other: lbl(sl[0].best_other_id),
+        best_other: lbl(best_alt.best_other_id),
         best_other_score: other,
         state: if keep { st } else { WordState::Missing },
-    })
+    }
+}
+fn validate_word_spans(words: &[WordTokenSpan], nt: usize) -> WhisperResult<()> {
+    let mut prev_tok_end = 0usize;
+    for w in words {
+        if w.token_start < prev_tok_end || w.token_start >= w.token_end || w.token_end > nt {
+            return Err(err("tf: invalid word token span"));
+        }
+        prev_tok_end = w.token_end;
+    }
+    Ok(())
+}
+fn score_tokens(
+    logits: &[f32],
+    tokens: &[u32],
+    bs: usize,
+    vs: usize,
+) -> WhisperResult<Vec<TokenScore>> {
+    let mut sc = Vec::with_capacity(tokens.len());
+    for (ix, &tok) in tokens.iter().enumerate() {
+        let row = &logits[(bs + ix) * vs..(bs + ix + 1) * vs];
+        sc.push(score_token_logits(row, tok)?);
+    }
+    Ok(sc)
 }
 /// Run single-window teacher-forced alignment and return a validated `AlignReport`.
 pub fn align_teacher_forced(
@@ -175,20 +249,28 @@ pub fn align_teacher_forced(
         inp.prompt_len.saturating_sub(1),
         inp.total_samples,
     );
+    if !cfg.energy_threshold.is_finite() || cfg.cost_scale <= 0 || vs < 2 {
+        return Err(err("tf: invalid config or vocab_size"));
+    }
+    let need = bs.checked_add(nt).and_then(|rows| rows.checked_mul(vs));
+    if !matches!(need, Some(n) if inp.decoder_logits.len() >= n) {
+        return Err(err("tf: decoder_logits too short"));
+    }
     let (mut al, mut words) = (Vec::new(), Vec::with_capacity(inp.words.len()));
     if !inp.words.is_empty() {
-        let (mut sc, need) = (Vec::with_capacity(nt), (bs + nt).checked_mul(vs));
-        if vs < 2 || need.is_none() || inp.decoder_logits.len() < need.unwrap_or(usize::MAX) {
-            return Err(err("tf: decoder_logits too short"));
-        }
-        for (ix, &tok) in inp.text_tokens.iter().enumerate() {
-            let row = &inp.decoder_logits[(bs + ix) * vs..(bs + ix + 1) * vs];
-            sc.push(score_token_logits(row, tok)?);
-        }
+        validate_word_spans(inp.words, nt)?;
+        let sc = score_tokens(inp.decoder_logits, inp.text_tokens, bs, vs)?;
         let avg = average_alignment_heads(inp.cross_attn, nt, nf, &cfg.alignment_heads)?;
         let sp = dtw_token_spans(&scores_to_int_costs(&avg, cfg.cost_scale)?, nt, nf)?;
+        let ctx = WordBuildCtx {
+            scores: &sc,
+            spans: &sp,
+            avg: &avg,
+            nf,
+            cfg,
+        };
         for i in 0..inp.words.len() {
-            words.push(build_word(inp, i, (&sc, &sp, cfg), &lbl, &mut al)?);
+            words.push(build_word(inp, i, &ctx, &lbl, &mut al));
         }
     }
     let report = AlignReport {
@@ -196,7 +278,13 @@ pub fn align_teacher_forced(
         sample_rate: WHISPER_SAMPLE_RATE,
         total_samples: tot,
         words,
-        extra: detect_extra_spans(inp.frame_energy, &al, cfg.energy_threshold, 320, tot),
+        extra: detect_extra_spans(
+            inp.frame_energy,
+            &al,
+            cfg.energy_threshold,
+            SAMPLES_PER_FRAME,
+            tot,
+        ),
     };
     report.validate().map(|()| report)
 }

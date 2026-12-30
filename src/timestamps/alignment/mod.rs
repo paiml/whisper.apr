@@ -21,6 +21,7 @@ pub mod align_output;
 /// Exact integer-cost monotonic DTW path search (#236, #176).
 pub mod dtw;
 /// Single-window CPU teacher-forced alignment (#236).
+#[cfg(feature = "std")]
 pub mod teacher_force;
 
 #[cfg(test)]
