@@ -17,6 +17,8 @@
 //! 5. Group tokens into words
 
 /// Exact integer-cost monotonic DTW path search (#236, #176).
+/// Deterministic output schema, invariants, and exit codes for `align` (#236).
+pub mod align_output;
 pub mod dtw;
 
 #[cfg(test)]
