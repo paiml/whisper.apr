@@ -356,9 +356,6 @@ pub fn validate_tdt_transcribe(
         spec.vocab_path.as_deref(),
         "vocab_path must not be empty when specified",
     )?;
-    if spec.vocab_path.as_deref() == Some(spec.output_path.as_path()) {
-        return Err("output_path must differ from vocab_path");
-    }
     validate_optional_path(
         spec.adapter_path.as_deref(),
         "adapter_path must not be empty when specified",
