@@ -75,7 +75,9 @@ pub struct AlignThresholds {
 }
 /// Classify a word into `Aligned`, `Unclear`, or `Missing`.
 pub fn classify_word_state(sc: f32, ot: f32, sp: bool, th: &AlignThresholds) -> WordState {
-    if !sp || !sc.is_finite() || !ot.is_finite() || sc < th.min_unclear_score {
+    let bad_th =
+        th.min_aligned_score.is_nan() || th.min_margin.is_nan() || th.min_unclear_score.is_nan();
+    if !sp || bad_th || !sc.is_finite() || !ot.is_finite() || sc < th.min_unclear_score {
         Missing
     } else if sc >= th.min_aligned_score && (sc - ot) >= th.min_margin {
         Aligned
@@ -97,7 +99,10 @@ pub fn detect_extra_spans(
     }
     let mut cov = vec![false; len];
     for &(lo, hi) in aln {
-        cov[lo.min(len)..hi.min(len)].fill(true);
+        let (a, b) = (lo.min(len), hi.min(len));
+        if a < b {
+            cov[a..b].fill(true);
+        }
     }
     let is_ex = |k: usize| !cov[k] && eng[k].is_finite() && eng[k] >= thr;
     let to_s = |fr: usize| (fr as u64).saturating_mul(spf).min(tot);
@@ -159,7 +164,9 @@ fn json_str(input: &str) -> String {
 impl AlignReport {
     /// Enforce all `#236` output invariants.
     pub fn validate(&self) -> WhisperResult<()> {
-        if self.model_sha256.trim().is_empty() || self.sample_rate == 0 {
+        let sha_ok = self.model_sha256.len() == 64
+            && self.model_sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if !sha_ok || self.sample_rate == 0 {
             return Err(WhisperError::Config(String::from("align: bad header")));
         }
         let (mut occ, mut prev) = (Vec::with_capacity(self.words.len()), 0u64);

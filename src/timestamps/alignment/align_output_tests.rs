@@ -196,3 +196,120 @@ fn detect_extra_spans_finds_speech_between_and_after_words() {
         ]
     );
 }
+
+#[test]
+fn detect_extra_spans_ignores_inverted_spans_and_clamps_total_samples() {
+    let energy = [0.8, 0.8, 0.8, 0.8];
+    // Inverted span (3, 1) must not panic and must not cover any frames.
+    let extra = detect_extra_spans(&energy, &[(3, 1)], 0.5, 320, 1_000);
+    assert_eq!(
+        extra,
+        vec![ExtraSpan {
+            start_sample: 0,
+            end_sample: 1_000,
+        }]
+    );
+}
+
+#[test]
+fn validate_refuses_bad_sha256_extra_bounds_and_non_finite_other_score() {
+    // Short hex, non-hex 64 chars, and whitespace-padded sha256.
+    for bad_sha in [
+        "abcdef".to_string(),
+        "g".repeat(64),
+        format!(" {} ", "a".repeat(62)),
+    ] {
+        let mut bad = valid_report();
+        bad.model_sha256 = bad_sha;
+        assert!(bad.validate().is_err());
+        assert_eq!(bad.exit_code(), 2);
+    }
+
+    // Uppercase/lowercase 64-char ASCII hex is accepted.
+    let mut good = valid_report();
+    good.model_sha256 = "0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789".into();
+    assert!(good.validate().is_ok());
+
+    // Non-finite best_other_score.
+    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad = valid_report();
+        bad.words[0].best_other_score = bad_val;
+        assert!(bad.validate().is_err());
+    }
+
+    // Inverted, out-of-bounds, and out-of-order ExtraSpans.
+    let mut bad = valid_report();
+    bad.extra = vec![ExtraSpan {
+        start_sample: 40_000,
+        end_sample: 40_000,
+    }];
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid_report();
+    bad.extra = vec![ExtraSpan {
+        start_sample: 40_000,
+        end_sample: 48_001,
+    }];
+    assert!(bad.validate().is_err());
+
+    let mut bad = valid_report();
+    bad.extra = vec![
+        ExtraSpan {
+            start_sample: 40_000,
+            end_sample: 42_000,
+        },
+        ExtraSpan {
+            start_sample: 38_000,
+            end_sample: 39_000,
+        },
+    ];
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn classify_word_state_rejects_nan_thresholds() {
+    let base = AlignThresholds {
+        min_aligned_score: 0.5,
+        min_margin: 0.1,
+        min_unclear_score: 0.15,
+    };
+    let cases = [
+        AlignThresholds {
+            min_unclear_score: f32::NAN,
+            ..base
+        },
+        AlignThresholds {
+            min_aligned_score: f32::NAN,
+            ..base
+        },
+        AlignThresholds {
+            min_margin: f32::NAN,
+            ..base
+        },
+    ];
+    for thr in &cases {
+        assert_eq!(classify_word_state(0.9, 0.1, true, thr), WordState::Missing);
+    }
+}
+
+#[test]
+fn deterministic_json_normalizes_neg_zero_and_round_trips_serde_json() {
+    let mut report = valid_report();
+    report.words[0].score = -0.0;
+    report.words[0].best_other_score = -0.0;
+    let json = report.to_deterministic_json().unwrap();
+    assert!(!json.contains("-0"));
+
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["model_sha256"], report.model_sha256);
+    assert_eq!(parsed["sample_rate"], 16_000);
+    assert_eq!(parsed["total_samples"], 48_000);
+    assert_eq!(parsed["words"][0]["word"], "alpha");
+    assert_eq!(parsed["words"][0]["score"], 0.0);
+    assert_eq!(parsed["words"][0]["best_other_score"], 0.0);
+    assert_eq!(parsed["words"][0]["start_sample"], 1_600);
+    assert_eq!(parsed["words"][0]["end_sample"], 8_000);
+    assert_eq!(parsed["words"][0]["state"], "aligned");
+    assert_eq!(parsed["extra"][0]["start_sample"], 35_200);
+    assert_eq!(parsed["extra"][0]["end_sample"], 41_600);
+}
