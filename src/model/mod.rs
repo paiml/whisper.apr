@@ -6,6 +6,8 @@ mod attention;
 mod decoder;
 pub mod download;
 mod encoder;
+#[cfg(feature = "std")]
+pub mod fastconformer;
 pub mod lfm2;
 pub mod moonshine;
 pub mod quantized;
