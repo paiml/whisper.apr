@@ -13,10 +13,14 @@ use clap::Parser;
 
 use crate::cli::args::Args;
 use crate::cli::commands::{load_audio_samples, CliError, CliResult, CommandResult};
-use crate::error::{WhisperError, WhisperResult};
+use crate::error::WhisperResult;
+#[cfg(feature = "std")]
+use crate::timestamps::alignment::align_long::AlignLongConfig;
 use crate::timestamps::alignment::align_output::{AlignReport, AlignThresholds};
 #[cfg(feature = "std")]
 use crate::timestamps::alignment::teacher_force::TeacherForceConfig;
+#[cfg(feature = "std")]
+use crate::WhisperApr;
 
 /// Standard Whisper audio sample rate in Hz (`16_000`).
 pub const ALIGN_SAMPLE_RATE: u32 = 16_000;
@@ -186,6 +190,20 @@ pub fn build_teacher_force_config(args: &AlignArgs) -> CliResult<TeacherForceCon
     })
 }
 
+/// Build a validated [`AlignLongConfig`] from [`AlignArgs`] and [`ValidatedWindow`].
+#[cfg(feature = "std")]
+pub fn build_align_long_config(
+    args: &AlignArgs,
+    win: ValidatedWindow,
+) -> CliResult<AlignLongConfig> {
+    Ok(AlignLongConfig {
+        window_samples: win.window_samples,
+        overlap_samples: win.overlap_samples,
+        language: args.language.as_deref().map(|s| s.trim().to_string()),
+        teacher_force: build_teacher_force_config(args)?,
+    })
+}
+
 /// Resolve reference text from either `--text` or `--text-file` (mutually exclusive, non-empty).
 pub fn resolve_reference_text(args: &AlignArgs) -> CliResult<String> {
     let raw = match (&args.text, &args.text_file) {
@@ -320,16 +338,33 @@ where
 
 /// Run the `align` subcommand.
 ///
-/// Validates arguments, reference text, audio, and optional `--model-path`,
-/// then delegates through [`run_align_with_runner`]. Once multi-window
-/// alignment (`WhisperApr::align_audio_with_language`, #255) lands, the runner
-/// closure drops directly onto `WhisperApr::align_audio_with_language`.
+/// Requires `--model-path` to point to a readable `.apr` model file, validates
+/// all CLI flags and input preconditions before loading the model, and runs
+/// multi-window forced alignment via [`WhisperApr::align_audio_with_language`].
+#[cfg(feature = "std")]
 pub fn run_align(args: AlignArgs, global: &Args) -> CliResult<CommandResult> {
-    run_align_with_runner(&args, global, |_samples, _text, _lang, _win, _ovl| {
-        Err(WhisperError::Config(String::from(
-            "align: model inference wiring requires WhisperApr::align_audio_with_language (#236/#255)",
-        )))
-    })
+    let model_path = args.model_path.as_deref().ok_or_else(|| {
+        CliError::InvalidArgument("--model-path is required for `whisper-apr align`".into())
+    })?;
+    let (win, _thresholds, _known_text) = validate_align_args(&args)?;
+    let long_cfg = build_align_long_config(&args, win)?;
+    let model_bytes = fs::read(model_path)?;
+    let model = WhisperApr::load_from_apr(&model_bytes)?;
+    run_align_with_runner(
+        &args,
+        global,
+        |samples, known_text, lang, _win_s, _ovl_s| {
+            model.align_audio_with_language(samples, known_text, lang, &long_cfg)
+        },
+    )
+}
+
+/// Run the `align` subcommand (requires the `std` feature).
+#[cfg(not(feature = "std"))]
+pub fn run_align(_args: AlignArgs, _global: &Args) -> CliResult<CommandResult> {
+    Err(CliError::InvalidArgument(
+        "`whisper-apr align` requires the `std` feature".into(),
+    ))
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ use clap::Parser;
 
 use super::*;
 use crate::cli::args::{Args, Command};
+use crate::error::WhisperError;
 use crate::timestamps::alignment::align_output::{AlignedWord, ExtraSpan, WordState};
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -574,4 +575,170 @@ fn run_align_with_runner_reads_text_file_end_to_end() {
         })
     });
     assert_eq!(align_exit_code(&res), 0);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn run_align_with_runner_e2e_synthetic_whisper_model() {
+    use crate::model::ModelConfig;
+
+    let mut cfg = ModelConfig::tiny();
+    cfg.n_vocab = 51_865;
+    cfg.n_audio_state = 16;
+    cfg.n_audio_head = 2;
+    cfg.n_audio_layer = 1;
+    cfg.n_text_state = 16;
+    cfg.n_text_head = 2;
+    cfg.n_text_layer = 2;
+    let model = WhisperApr::from_config(cfg);
+    let expected_sha = model.model_sha256();
+    assert_eq!(expected_sha.len(), 64);
+    assert!(expected_sha
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    let dir = TempTestDir::new("e2e_synthetic");
+    let wav_path = dir.path().join("speech.wav");
+    let total_samples = 24_000usize;
+    let samples_in: Vec<f32> = (0..total_samples)
+        .map(|i| ((i as f32) * 0.08).sin() * 0.25)
+        .collect();
+    write_pcm16_wav(&wav_path, &samples_in, ALIGN_SAMPLE_RATE);
+
+    // 1. Default strict thresholds on untrained synthetic weights -> valid JSON report with exit 1.
+    let out_strict = dir.path().join("strict.json");
+    let mut strict_args = base_align_args(wav_path.clone());
+    strict_args.text = Some("alpha beta".to_string());
+    strict_args.window_secs = 1.0;
+    strict_args.overlap_secs = 0.25;
+    strict_args.output = Some(out_strict.clone());
+    let strict_global = quiet_global_args(strict_args.clone());
+    let strict_win = validate_window_secs(strict_args.window_secs, strict_args.overlap_secs)
+        .expect("valid window");
+    let strict_cfg =
+        build_align_long_config(&strict_args, strict_win).expect("valid AlignLongConfig");
+    assert_eq!(strict_cfg.window_samples, 16_000);
+    assert_eq!(strict_cfg.overlap_samples, 4_000);
+    assert_eq!(strict_cfg.language.as_deref(), Some("en"));
+
+    let res_strict = run_align_with_runner(
+        &strict_args,
+        &strict_global,
+        |samples, known_text, lang, _w, _o| {
+            model.align_audio_with_language(samples, known_text, lang, &strict_cfg)
+        },
+    );
+    assert_eq!(align_exit_code(&res_strict), 1);
+    let strict_cmd = res_strict.expect("strict synthetic alignment returns Ok with exit 1");
+    assert!(!strict_cmd.success);
+    assert_eq!(strict_cmd.exit_code, Some(1));
+    assert_eq!(
+        fs::read_to_string(&out_strict).expect("strict json written"),
+        strict_cmd.message
+    );
+
+    let strict_json: serde_json::Value =
+        serde_json::from_str(&strict_cmd.message).expect("strict output is valid JSON");
+    assert_eq!(
+        strict_json["model_sha256"].as_str(),
+        Some(expected_sha.as_str())
+    );
+    assert_eq!(
+        strict_json["sample_rate"].as_u64(),
+        Some(u64::from(ALIGN_SAMPLE_RATE))
+    );
+    assert_eq!(
+        strict_json["total_samples"].as_u64(),
+        Some(total_samples as u64)
+    );
+    let strict_words = strict_json["words"]
+        .as_array()
+        .expect("words array present");
+    assert_eq!(strict_words.len(), 2);
+    assert_eq!(strict_words[0]["index"].as_u64(), Some(0));
+    assert_eq!(strict_words[0]["word"].as_str(), Some("alpha"));
+    assert_eq!(strict_words[1]["index"].as_u64(), Some(1));
+    assert_eq!(strict_words[1]["word"].as_str(), Some("beta"));
+
+    // 2. Permissive thresholds -> all words classify as `aligned`, deterministic JSON, exit 0.
+    let out_ok = dir.path().join("aligned.json");
+    let mut ok_args = base_align_args(wav_path);
+    ok_args.text = Some("alpha beta".to_string());
+    ok_args.window_secs = 1.0;
+    ok_args.overlap_secs = 0.25;
+    ok_args.min_aligned_score = -100.0;
+    ok_args.min_margin = -100.0;
+    ok_args.min_unclear_score = -200.0;
+    ok_args.energy_threshold = 0.0;
+    ok_args.output = Some(out_ok.clone());
+    let ok_global = quiet_global_args(ok_args.clone());
+    let ok_win =
+        validate_window_secs(ok_args.window_secs, ok_args.overlap_secs).expect("valid window");
+    let ok_cfg = build_align_long_config(&ok_args, ok_win).expect("valid AlignLongConfig");
+
+    let res_ok =
+        run_align_with_runner(&ok_args, &ok_global, |samples, known_text, lang, _w, _o| {
+            model.align_audio_with_language(samples, known_text, lang, &ok_cfg)
+        });
+    assert_eq!(align_exit_code(&res_ok), 0);
+    let ok_cmd = res_ok.expect("permissive synthetic alignment returns Ok with exit 0");
+    assert!(ok_cmd.success);
+    assert_eq!(ok_cmd.exit_code, Some(0));
+    assert_eq!(
+        fs::read_to_string(&out_ok).expect("aligned json written"),
+        ok_cmd.message
+    );
+
+    let ok_json: serde_json::Value =
+        serde_json::from_str(&ok_cmd.message).expect("aligned output is valid JSON");
+    assert_eq!(
+        ok_json["model_sha256"].as_str(),
+        Some(expected_sha.as_str())
+    );
+    let ok_words = ok_json["words"].as_array().expect("words array present");
+    assert_eq!(ok_words.len(), 2);
+    for (idx, expected_word) in ["alpha", "beta"].iter().enumerate() {
+        assert_eq!(ok_words[idx]["index"].as_u64(), Some(idx as u64));
+        assert_eq!(ok_words[idx]["word"].as_str(), Some(*expected_word));
+        assert_eq!(ok_words[idx]["state"].as_str(), Some("aligned"));
+        let start = ok_words[idx]["start_sample"]
+            .as_u64()
+            .expect("aligned word has start_sample");
+        let end = ok_words[idx]["end_sample"]
+            .as_u64()
+            .expect("aligned word has end_sample");
+        assert!(start <= end && end <= total_samples as u64);
+    }
+}
+
+#[test]
+fn run_align_rejects_omitted_and_corrupt_model_path() {
+    let dir = TempTestDir::new("missing_model_path");
+    let wav_path = dir.path().join("tone.wav");
+    write_pcm16_wav(&wav_path, &vec![0.1f32; 1_600], ALIGN_SAMPLE_RATE);
+
+    let args_omitted = base_align_args(wav_path.clone());
+    assert!(args_omitted.model_path.is_none());
+    let global = quiet_global_args(args_omitted.clone());
+    let res_omitted = run_align(args_omitted, &global);
+    assert!(
+        matches!(res_omitted, Err(CliError::InvalidArgument(_))),
+        "run_align must return InvalidArgument when --model-path is omitted"
+    );
+    assert_eq!(align_exit_code(&res_omitted), 2);
+
+    #[cfg(feature = "std")]
+    {
+        let bad_apr = dir.path().join("corrupt.apr");
+        fs::write(&bad_apr, b"not-a-valid-apr-model").expect("write corrupt apr fixture");
+        let mut args_corrupt = base_align_args(wav_path);
+        args_corrupt.model_path = Some(bad_apr);
+        let global_corrupt = quiet_global_args(args_corrupt.clone());
+        let res_corrupt = run_align(args_corrupt, &global_corrupt);
+        assert!(
+            matches!(res_corrupt, Err(CliError::Whisper(_))),
+            "run_align must return Whisper error for corrupt .apr bytes"
+        );
+        assert_eq!(align_exit_code(&res_corrupt), 2);
+    }
 }
