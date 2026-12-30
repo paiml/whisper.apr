@@ -1,11 +1,9 @@
 //! Multi-window forced alignment over arbitrarily long audio (#236).
-use super::align_output::{AlignReport, AlignThresholds, AlignedWord, ExtraSpan, WordState};
+use super::align_output::{AlignReport, AlignedWord, ExtraSpan, WordState};
 use super::align_window::MAX_WINDOW_SAMPLES;
 use super::teacher_force::TeacherForceConfig;
 use crate::error::{WhisperError, WhisperResult};
 use crate::WhisperApr;
-#[cfg(not(feature = "std"))]
-use alloc::{string::String, vec::Vec};
 
 /// Configuration for multi-window forced alignment over arbitrarily long audio.
 #[derive(Debug, Clone)]
@@ -16,20 +14,6 @@ pub struct AlignLongConfig {
     pub overlap_samples: usize,
     /// Per-window teacher-forced alignment configuration.
     pub teacher_force: TeacherForceConfig,
-}
-impl Default for TeacherForceConfig {
-    fn default() -> Self {
-        Self {
-            alignment_heads: Vec::new(),
-            thresholds: AlignThresholds {
-                min_aligned_score: -1.0,
-                min_margin: 0.2,
-                min_unclear_score: -5.0,
-            },
-            energy_threshold: 0.05,
-            cost_scale: 10_000,
-        }
-    }
 }
 impl Default for AlignLongConfig {
     fn default() -> Self {
@@ -63,19 +47,29 @@ pub fn partition_audio_windows(
         start = start.saturating_add(step);
     }
 }
-fn offset_word(w: &AlignedWord, idx: usize, off: u64, tot: u64, prev: &mut u64) -> AlignedWord {
+fn offset_word(
+    w: &AlignedWord,
+    idx: usize,
+    off: u64,
+    tot: u64,
+    prev: &mut u64,
+) -> WhisperResult<AlignedWord> {
     let mut out = w.clone();
     out.index = idx;
-    if let (Some(ls), Some(le)) = (w.start_sample, w.end_sample) {
-        let gs = ls.saturating_add(off).min(tot).max(*prev);
-        let ge = le.saturating_add(off).min(tot);
-        if w.state != WordState::Missing && gs < ge {
-            (out.start_sample, out.end_sample, *prev) = (Some(gs), Some(ge), ge);
-            return out;
-        }
+    if w.state == WordState::Missing {
+        (out.start_sample, out.end_sample) = (None, None);
+        return Ok(out);
     }
-    (out.state, out.start_sample, out.end_sample) = (WordState::Missing, None, None);
-    out
+    let (Some(ls), Some(le)) = (w.start_sample, w.end_sample) else {
+        return Err(cfg_err("align: non-missing word lacks span"));
+    };
+    let gs = ls.saturating_add(off).min(tot).max(*prev);
+    let ge = le.saturating_add(off).min(tot);
+    if gs >= ge {
+        return Err(cfg_err("align: overlapping stitched word span"));
+    }
+    (out.start_sample, out.end_sample, *prev) = (Some(gs), Some(ge), ge);
+    Ok(out)
 }
 fn subtract_occ((a, b): (u64, u64), occ: &[(u64, u64)], out: &mut Vec<ExtraSpan>) {
     let mut cur = a;
@@ -119,14 +113,20 @@ pub fn stitch_window_reports(
         return Err(cfg_err("align: empty reports or zero samples"));
     };
     let tot = total_samples as u64;
-    let (mut words, mut occ, mut raw_ex, mut prev) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
-    for (win_start, rep) in reports {
+    let (mut words, mut occ, mut raw_ex) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut prev, mut prev_win) = (0u64, 0usize);
+    for (ri, (win_start, rep)) in reports.iter().enumerate() {
+        rep.validate()?;
+        if *win_start >= total_samples || (ri > 0 && *win_start < prev_win) {
+            return Err(cfg_err("align: invalid or non-monotonic window offset"));
+        }
+        prev_win = *win_start;
         if rep.model_sha256 != first.model_sha256 || rep.sample_rate != first.sample_rate {
             return Err(cfg_err("align: header mismatch"));
         }
         let off = *win_start as u64;
         for w in &rep.words {
-            let shifted = offset_word(w, words.len(), off, tot, &mut prev);
+            let shifted = offset_word(w, words.len(), off, tot, &mut prev)?;
             if let (Some(s), Some(e)) = (shifted.start_sample, shifted.end_sample) {
                 occ.push((s, e));
             }
@@ -148,9 +148,89 @@ pub fn stitch_window_reports(
         extra: merge_extra(&mut raw_ex, &occ),
     };
     report.validate()?;
-    let _ = report.exit_code();
     Ok(report)
 }
+
+fn word_rank(w: &AlignedWord) -> u8 {
+    match w.state {
+        WordState::Aligned => 2,
+        WordState::Unclear => 1,
+        WordState::Missing => 0,
+    }
+}
+
+fn better_candidate(cand: &AlignedWord, best: &AlignedWord) -> bool {
+    let (cr, br) = (word_rank(cand), word_rank(best));
+    cr > br || (cr == br && cand.score > best.score)
+}
+
+fn window_word_range(wi: usize, nw: usize, nwin: usize) -> (usize, usize) {
+    if nw <= 64 {
+        return (0, nw);
+    }
+    let start = (wi as u128 * nw as u128 / nwin as u128) as usize;
+    let end = (((wi + 1) as u128 * nw as u128).div_ceil(nwin as u128) as usize).min(nw);
+    let halo = (nw / nwin).clamp(2, 16);
+    (start.saturating_sub(halo), end.saturating_add(halo).min(nw))
+}
+
+fn shift_candidate(mut w: AlignedWord, gi: usize, off: u64, tot: u64) -> AlignedWord {
+    w.index = gi;
+    if let (Some(ls), Some(le)) = (w.start_sample, w.end_sample) {
+        let gs = ls.saturating_add(off).min(tot);
+        let ge = le.saturating_add(off).min(tot);
+        if gs < ge {
+            (w.start_sample, w.end_sample) = (Some(gs), Some(ge));
+        } else {
+            (w.state, w.start_sample, w.end_sample) = (WordState::Missing, None, None);
+        }
+    }
+    w
+}
+
+fn merge_window_words(
+    rep_words: Vec<AlignedWord>,
+    w_lo: usize,
+    off: u64,
+    tot: u64,
+    best_words: &mut [Option<AlignedWord>],
+) {
+    for (local_i, w) in rep_words.into_iter().enumerate() {
+        let gi = w_lo + local_i;
+        let shifted = shift_candidate(w, gi, off, tot);
+        if best_words[gi]
+            .as_ref()
+            .map_or(true, |cur| better_candidate(&shifted, cur))
+        {
+            best_words[gi] = Some(shifted);
+        }
+    }
+}
+
+fn finalize_aligned_words(
+    best_words: Vec<Option<AlignedWord>>,
+) -> WhisperResult<(Vec<AlignedWord>, Vec<(u64, u64)>)> {
+    let (mut final_words, mut occ, mut prev) =
+        (Vec::with_capacity(best_words.len()), Vec::new(), 0);
+    for (gi, slot) in best_words.into_iter().enumerate() {
+        let mut w = slot.ok_or_else(|| cfg_err("align: missing word slot"))?;
+        w.index = gi;
+        if w.state != WordState::Missing {
+            if let (Some(s), Some(e)) = (w.start_sample, w.end_sample) {
+                let gs = s.max(prev);
+                if gs < e {
+                    (w.start_sample, w.end_sample, prev) = (Some(gs), Some(e), e);
+                    occ.push((gs, e));
+                } else {
+                    (w.state, w.start_sample, w.end_sample) = (WordState::Missing, None, None);
+                }
+            }
+        }
+        final_words.push(w);
+    }
+    Ok((final_words, occ))
+}
+
 impl WhisperApr {
     /// Align arbitrarily long 16 kHz audio against known reference text across windows.
     pub fn align_audio(
@@ -171,23 +251,39 @@ impl WhisperApr {
         if wins.len() == 1 {
             return self.align_window(audio, known_text, tf);
         }
-        let total_dur: usize = wins.iter().map(|&(s, e)| e - s).sum();
-        let (nw, nwin) = (words.len(), wins.len());
-        let (mut cur, mut cum, mut reps) = (0usize, 0usize, Vec::with_capacity(nwin));
+        let (nw, nwin, tot) = (words.len(), wins.len(), n as u64);
+        let mut best_words: Vec<Option<AlignedWord>> = vec![None; nw];
+        let mut raw_ex: Vec<(u64, u64)> = Vec::new();
+        let mut header: Option<(String, u32)> = None;
         for (wi, &(ws, we)) in wins.iter().enumerate() {
-            if cur >= nw {
-                break;
+            let (w_lo, w_hi) = window_word_range(wi, nw, nwin);
+            let chunk = words[w_lo..w_hi].join(" ");
+            let rep = self.align_window(&audio[ws..we], &chunk, tf)?;
+            if header.is_none() {
+                header = Some((rep.model_sha256.clone(), rep.sample_rate));
             }
-            cum += we - ws;
-            let rem = nwin - wi;
-            let tgt = (cum as u128 * nw as u128 / total_dur as u128) as usize;
-            let hi = nw.saturating_sub(rem - 1).max(cur + 1).min(nw);
-            let end = if rem == 1 { nw } else { tgt.clamp(cur + 1, hi) };
-            let chunk = words[cur..end].join(" ");
-            reps.push((ws, self.align_window(&audio[ws..we], &chunk, tf)?));
-            cur = end;
+            let off = ws as u64;
+            merge_window_words(rep.words, w_lo, off, tot, &mut best_words);
+            let sh = |x: u64| x.saturating_add(off).min(tot);
+            raw_ex.extend(
+                rep.extra
+                    .iter()
+                    .map(|e| (sh(e.start_sample), sh(e.end_sample)))
+                    .filter(|&(a, b)| a < b),
+            );
         }
-        stitch_window_reports(&reps, n)
+        let (model_sha256, sample_rate) =
+            header.ok_or_else(|| cfg_err("align: no windows aligned"))?;
+        let (final_words, occ) = finalize_aligned_words(best_words)?;
+        let report = AlignReport {
+            model_sha256,
+            sample_rate,
+            total_samples: tot,
+            words: final_words,
+            extra: merge_extra(&mut raw_ex, &occ),
+        };
+        report.validate()?;
+        Ok(report)
     }
 }
 #[cfg(test)]
