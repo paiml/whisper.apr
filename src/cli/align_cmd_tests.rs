@@ -720,7 +720,7 @@ fn run_align_rejects_omitted_and_corrupt_model_path() {
     let args_omitted = base_align_args(wav_path.clone());
     assert!(args_omitted.model_path.is_none());
     let global = quiet_global_args(args_omitted.clone());
-    let res_omitted = run_align(args_omitted, &global);
+    let res_omitted = run_align(&args_omitted, &global);
     assert!(
         matches!(res_omitted, Err(CliError::InvalidArgument(_))),
         "run_align must return InvalidArgument when --model-path is omitted"
@@ -734,7 +734,7 @@ fn run_align_rejects_omitted_and_corrupt_model_path() {
         let mut args_corrupt = base_align_args(wav_path);
         args_corrupt.model_path = Some(bad_apr);
         let global_corrupt = quiet_global_args(args_corrupt.clone());
-        let res_corrupt = run_align(args_corrupt, &global_corrupt);
+        let res_corrupt = run_align(&args_corrupt, &global_corrupt);
         assert!(
             matches!(res_corrupt, Err(CliError::Whisper(_))),
             "run_align must return Whisper error for corrupt .apr bytes"

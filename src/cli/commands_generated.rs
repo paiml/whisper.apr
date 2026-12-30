@@ -194,7 +194,7 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
             "--reference-kind needs --reference or --set".into(),
         )),
         Command::Score(s) => run_score(s.clone(), &args),
-        Command::Align(a) => crate::cli::align_cmd::run_align(a.clone(), &args),
+        Command::Align(a) => crate::cli::align_cmd::run_align(a, &args),
     }
 }
 

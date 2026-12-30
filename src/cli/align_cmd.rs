@@ -342,26 +342,22 @@ where
 /// all CLI flags and input preconditions before loading the model, and runs
 /// multi-window forced alignment via [`WhisperApr::align_audio_with_language`].
 #[cfg(feature = "std")]
-pub fn run_align(args: AlignArgs, global: &Args) -> CliResult<CommandResult> {
+pub fn run_align(args: &AlignArgs, global: &Args) -> CliResult<CommandResult> {
     let model_path = args.model_path.as_deref().ok_or_else(|| {
         CliError::InvalidArgument("--model-path is required for `whisper-apr align`".into())
     })?;
-    let (win, _thresholds, _known_text) = validate_align_args(&args)?;
-    let long_cfg = build_align_long_config(&args, win)?;
+    let (win, _thresholds, _known_text) = validate_align_args(args)?;
+    let long_cfg = build_align_long_config(args, win)?;
     let model_bytes = fs::read(model_path)?;
     let model = WhisperApr::load_from_apr(&model_bytes)?;
-    run_align_with_runner(
-        &args,
-        global,
-        |samples, known_text, lang, _win_s, _ovl_s| {
-            model.align_audio_with_language(samples, known_text, lang, &long_cfg)
-        },
-    )
+    run_align_with_runner(args, global, |samples, known_text, lang, _win_s, _ovl_s| {
+        model.align_audio_with_language(samples, known_text, lang, &long_cfg)
+    })
 }
 
 /// Run the `align` subcommand (requires the `std` feature).
 #[cfg(not(feature = "std"))]
-pub fn run_align(_args: AlignArgs, _global: &Args) -> CliResult<CommandResult> {
+pub fn run_align(_args: &AlignArgs, _global: &Args) -> CliResult<CommandResult> {
     Err(CliError::InvalidArgument(
         "`whisper-apr align` requires the `std` feature".into(),
     ))
