@@ -1,42 +1,65 @@
 use super::*;
 
 #[test]
-fn test_rnnt_forward_backward_finite_difference_gradient() {
-    let t_len = 3;
-    let targets = [1_usize, 2];
-    let vocab_size = 4;
-    let blank_id = 0;
+fn tdt_logspace_forward_backward_matches_finite_differences_without_nan() {
+    let (t_len, targets, vocab_size, durations, blank_id) =
+        (4, [1_usize, 2], 4, [0_usize, 1, 2], 0);
     let u_states = targets.len() + 1;
-    let mut log_probs = vec![0.0_f32; t_len * u_states * vocab_size];
-    for (idx, slot) in log_probs.iter_mut().enumerate() {
-        let raw = ((idx as f32) * 0.37).sin() * 0.6 - 1.2;
-        *slot = raw;
-    }
+    let tok_lp: Vec<f32> = (0..t_len * u_states * vocab_size)
+        .map(|i| -(((i as f32) * 0.37).sin().abs() * 0.6 + 0.5))
+        .collect();
+    let dur_lp: Vec<f32> = (0..t_len * u_states * durations.len())
+        .map(|i| -(((i as f32) * 0.53).cos().abs() * 0.5 + 0.4))
+        .collect();
 
-    let (loss, grad) =
-        rnnt_forward_backward(&log_probs, t_len, &targets, vocab_size, blank_id).unwrap();
-    assert!(loss.is_finite());
-    assert_eq!(grad.len(), log_probs.len());
+    let out = tdt_forward_backward(
+        &tok_lp, &dur_lp, t_len, &targets, vocab_size, &durations, blank_id,
+    )
+    .unwrap();
+    assert!(out.loss.is_finite() && out.loss >= 0.0);
+    assert!(out.token_grad.iter().all(|v| v.is_finite()));
+    assert!(out.dur_grad.iter().all(|v| v.is_finite()));
 
     let eps = 1e-3_f32;
-    for idx in 0..log_probs.len() {
-        let mut plus = log_probs.clone();
-        let mut minus = log_probs.clone();
-        plus[idx] += eps;
-        minus[idx] -= eps;
-        let (loss_plus, _) =
-            rnnt_forward_backward(&plus, t_len, &targets, vocab_size, blank_id).unwrap();
-        let (loss_minus, _) =
-            rnnt_forward_backward(&minus, t_len, &targets, vocab_size, blank_id).unwrap();
-        let numerical = (loss_plus - loss_minus) / (2.0 * eps);
-        let diff = (grad[idx] - numerical).abs();
-        assert!(
-            diff < 1e-3,
-            "grad mismatch at idx {idx}: analytical={} numerical={} diff={diff}",
-            grad[idx],
-            numerical
-        );
+    for idx in 0..tok_lp.len() {
+        let (mut p, mut m) = (tok_lp.clone(), tok_lp.clone());
+        p[idx] += eps;
+        m[idx] -= eps;
+        let lp = tdt_forward_backward(
+            &p, &dur_lp, t_len, &targets, vocab_size, &durations, blank_id,
+        )
+        .unwrap()
+        .loss;
+        let lm = tdt_forward_backward(
+            &m, &dur_lp, t_len, &targets, vocab_size, &durations, blank_id,
+        )
+        .unwrap()
+        .loss;
+        assert!((out.token_grad[idx] - (lp - lm) / (2.0 * eps)).abs() < 2e-3);
     }
+    for idx in 0..dur_lp.len() {
+        let (mut p, mut m) = (dur_lp.clone(), dur_lp.clone());
+        p[idx] += eps;
+        m[idx] -= eps;
+        let lp = tdt_forward_backward(
+            &tok_lp, &p, t_len, &targets, vocab_size, &durations, blank_id,
+        )
+        .unwrap()
+        .loss;
+        let lm = tdt_forward_backward(
+            &tok_lp, &m, t_len, &targets, vocab_size, &durations, blank_id,
+        )
+        .unwrap()
+        .loss;
+        assert!((out.dur_grad[idx] - (lp - lm) / (2.0 * eps)).abs() < 2e-3);
+    }
+    // Positive log-probs must be refused (prevents negative loss and +Inf->NaN).
+    let mut bad_tok = tok_lp;
+    bad_tok[0] = 0.25;
+    assert!(tdt_forward_backward(
+        &bad_tok, &dur_lp, t_len, &targets, vocab_size, &durations, blank_id
+    )
+    .is_err());
 }
 
 #[test]
@@ -49,21 +72,26 @@ fn test_rnnt_empty_targets_and_validation() {
     assert_eq!(grad[1], 0.0);
     assert_eq!(grad[3], 0.0);
 
+    assert!(rnnt_forward_backward(&[0.1_f32, -1.0], 1, &[], 2, 0).is_err());
     assert!(rnnt_forward_backward(&log_probs, 0, &[], 2, 0).is_err());
     assert!(rnnt_forward_backward(&log_probs, 2, &[0], 2, 0).is_err());
     assert!(rnnt_forward_backward(&log_probs, 2, &[3], 2, 0).is_err());
 }
 
 #[test]
-fn test_lora_zero_init_exact_identity() {
+fn lora_zero_init_produces_bit_identical_logits_to_base() {
     let adapter = TransducerLoraAdapter::new("speaker-a", 4, 3, 2, 8.0).unwrap();
+    assert_eq!(
+        (adapter.in_dim(), adapter.out_dim(), adapter.rank()),
+        (4, 3, 2)
+    );
     let input = [1.25_f32, -0.5, 2.0, 0.75];
     let base_out = [0.1_f32, -0.2, 0.3];
-    let out = adapter.apply_residual(&input, &base_out);
+    let out = adapter.apply_residual(&input, &base_out).unwrap();
     assert_eq!(out, base_out);
-    for (lhs, rhs) in out.iter().zip(base_out.iter()) {
-        assert_eq!((lhs - rhs).abs(), 0.0);
-    }
+    // Shape mismatch must fail closed.
+    assert!(adapter.apply_residual(&[1.0_f32; 2], &base_out).is_err());
+    assert!(adapter.apply_residual(&input, &[0.0_f32; 2]).is_err());
 }
 
 #[test]
@@ -77,8 +105,8 @@ fn test_lora_nonzero_residual_scaling_linearity() {
 
     let input = [2.0_f32, -1.0, 0.5];
     let base_out = [0.25_f32, -0.5];
-    let out_a = adapter_a.apply_residual(&input, &base_out);
-    let out_b = adapter_b.apply_residual(&input, &base_out);
+    let out_a = adapter_a.apply_residual(&input, &base_out).unwrap();
+    let out_b = adapter_b.apply_residual(&input, &base_out).unwrap();
 
     for idx in 0..base_out.len() {
         let delta_a = out_a[idx] - base_out[idx];
@@ -89,9 +117,9 @@ fn test_lora_nonzero_residual_scaling_linearity() {
 }
 
 #[test]
-fn test_ste_int4_fake_quant_bounds_and_roundtrip() {
+fn ste_int4_fake_quant_stays_in_signed_4bit_bounds_and_handles_zero_block() {
     let weights = [-0.7_f32, -0.31, 0.0, 0.42, 0.7, 1.4, -0.65, 0.21];
-    let quant = ste_int4_fake_quant(&weights, 4);
+    let quant = ste_int4_fake_quant(&weights, 4).unwrap();
     assert_eq!(quant.len(), weights.len());
     for (group_w, group_q) in weights.chunks(4).zip(quant.chunks(4)) {
         let max_abs = group_w.iter().fold(0.0_f32, |acc, &val| acc.max(val.abs()));
@@ -104,12 +132,25 @@ fn test_ste_int4_fake_quant_bounds_and_roundtrip() {
             assert!((-7.0..=7.0).contains(&level));
         }
     }
-    let zeros = ste_int4_fake_quant(&[0.0_f32; 4], 4);
-    assert_eq!(zeros, vec![0.0; 4]);
+    assert_eq!(ste_int4_fake_quant(&[0.0_f32; 4], 4).unwrap(), vec![0.0; 4]);
+    assert!(ste_int4_fake_quant(&weights, 0).is_err());
+    assert!(ste_int4_fake_quant(&[1.0_f32, f32::NAN, 0.5, 0.2], 4).is_err());
 }
 
 #[test]
-fn test_speaker_adapter_isolation() {
+fn speaker_split_is_lesson_disjoint_and_adapter_does_not_mutate_base() {
+    let takes = [
+        ("t1", "lesson-1"),
+        ("t2", "lesson-1"),
+        ("t3", "lesson-2"),
+        ("t4", "lesson-3"),
+    ];
+    let (train, holdout) = split_lesson_grouped_takes(&takes, 1).unwrap();
+    assert_eq!(train, vec!["t1", "t2", "t3"]);
+    assert_eq!(holdout, vec!["t4"]);
+    assert!(split_lesson_grouped_takes(&takes, 0).is_err());
+    assert!(split_lesson_grouped_takes(&takes, 3).is_err());
+
     let speaker_a = TransducerLoraAdapter::new("speaker-a", 4, 3, 2, 4.0).unwrap();
     let speaker_b = TransducerLoraAdapter::new("speaker-b", 4, 3, 2, 4.0).unwrap();
     assert_ne!(speaker_a.speaker_id, speaker_b.speaker_id);
@@ -119,8 +160,8 @@ fn test_speaker_adapter_isolation() {
     speaker_a_tuned.up = vec![0.5, -0.25, 0.1, 0.2, 0.3, -0.4];
     let input = [1.0_f32, -0.5, 0.25, 0.75];
     let base_out = [0.0_f32; 3];
-    let out_speaker_a = speaker_a_tuned.apply_residual(&input, &base_out);
-    let out_speaker_b = speaker_b.apply_residual(&input, &base_out);
+    let out_speaker_a = speaker_a_tuned.apply_residual(&input, &base_out).unwrap();
+    let out_speaker_b = speaker_b.apply_residual(&input, &base_out).unwrap();
     assert_ne!(out_speaker_a, out_speaker_b);
     assert_eq!(out_speaker_b, base_out);
 }

@@ -26,7 +26,7 @@ fn parakeet_tdt_v3_defaults_validate() {
 }
 
 #[test]
-fn duration_skip_multi_frame_jumps() {
+fn tdt_frame_advance_clamps_to_encoder_length() {
     let cfg = small_config();
     let mut visited_frames = Vec::new();
     let tokens = TdtDecoder::decode_greedy(
@@ -62,7 +62,7 @@ fn duration_skip_multi_frame_jumps() {
 }
 
 #[test]
-fn blank_with_duration_zero_still_advances_by_one() {
+fn tdt_blank_with_zero_duration_still_advances_one_frame() {
     let cfg = small_config();
     let mut visited_frames = Vec::new();
     let tokens = TdtDecoder::decode_greedy(
@@ -82,7 +82,7 @@ fn blank_with_duration_zero_still_advances_by_one() {
 }
 
 #[test]
-fn max_symbols_per_step_guards_repeated_zero_duration_emissions() {
+fn tdt_decode_terminates_under_adversarial_zero_duration_logits() {
     let cfg = TransducerConfig {
         max_symbols_per_step: 3,
         ..small_config()
@@ -111,7 +111,7 @@ fn max_symbols_per_step_guards_repeated_zero_duration_emissions() {
 }
 
 #[test]
-fn continuous_1200_frame_zero_drop_decode() {
+fn tdt_emitted_timestamps_are_monotonic_and_bounded() {
     let cfg = TransducerConfig::parakeet_tdt_v3();
     let n_frames = 1200;
     let mut last_frame = 0_usize;
@@ -150,7 +150,7 @@ fn continuous_1200_frame_zero_drop_decode() {
 }
 
 #[test]
-fn deterministic_greedy_parity() {
+fn tdt_greedy_decode_is_deterministic_across_runs_and_backends() {
     let cfg = small_config();
     let step = |frame: usize, emitted: &[u32]| {
         let mut tok_logits = vec![0.0_f32; cfg.vocab_size];
@@ -176,7 +176,7 @@ fn deterministic_greedy_parity() {
 }
 
 #[test]
-fn hotword_bias_boosts_target_without_mutating_blank() {
+fn tdt_hotword_bias_never_modifies_blank_and_respects_b_max() {
     let cfg = small_config();
 
     // Case 1: Boost non-blank token 3 over non-blank token 1 (blank is low).
