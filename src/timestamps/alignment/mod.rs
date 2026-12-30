@@ -16,6 +16,9 @@
 //! 4. Convert frame positions to timestamps
 //! 5. Group tokens into words
 
+/// Exact integer-cost monotonic DTW path search (#236, #176).
+pub mod dtw;
+
 #[cfg(test)]
 mod tests;
 
