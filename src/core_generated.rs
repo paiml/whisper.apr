@@ -582,11 +582,12 @@ impl WhisperApr {
         #[cfg(feature = "std")]
         let dec_ms = start_dec.map(|s| s.elapsed().as_secs_f64() * 1000.0);
 
-        // 6. Convert full token sequence to text
-        let text = self.tokenizer.decode(&tokens)?;
+        // 6. Convert generated tokens (excluding initial prompt/SOT prefix) to text (#213)
+        let generated = Self::strip_initial_prefix(&tokens, initial_tokens.len());
+        let text = self.tokenizer.decode(generated)?;
 
-        // 7. Extract segments with timestamps
-        let segments = self.segments_from_decode(&tokens);
+        // 7. Extract segments with timestamps from generated tokens only
+        let segments = self.segments_from_decode(generated);
 
         // 8. Build result with profiling from BrickProfiler (sovereign tooling)
         #[cfg(feature = "std")]
@@ -1218,12 +1219,63 @@ impl WhisperApr {
         tokens
     }
 
-    /// Build initial tokens with optional prompt conditioning (WAPR-173).
+    /// Strip the decoder's initial prompt/control prefix before detokenization (#213).
+    pub(crate) fn strip_initial_prefix(tokens: &[u32], initial_len: usize) -> &[u32] {
+        let start = initial_len.min(tokens.len());
+        &tokens[start..]
+    }
+
+    /// Prepend `<|startofprev|> + truncated_prompt` before a base SOT sequence (#213).
+    pub(crate) fn prepend_prompt_tokens(
+        mut base: Vec<u32>,
+        prompt_tokens: &[u32],
+        prev_token: u32,
+        max_prompt: usize,
+    ) -> Vec<u32> {
+        if prompt_tokens.is_empty() || max_prompt == 0 {
+            return base;
+        }
+        let truncated = if prompt_tokens.len() > max_prompt {
+            &prompt_tokens[prompt_tokens.len() - max_prompt..]
+        } else {
+            prompt_tokens
+        };
+        let mut prefix = Vec::with_capacity(1 + truncated.len() + base.len());
+        prefix.push(prev_token);
+        prefix.extend_from_slice(truncated);
+        prefix.append(&mut base);
+        prefix
+    }
+
+    /// Register a hotword and its leading-space BPE variant (deduplicated) (#213).
+    pub(crate) fn register_hotword_variants(
+        booster: &mut crate::vocabulary::HotwordBooster,
+        word: &str,
+        encode_word: &impl Fn(&str) -> Option<Vec<u32>>,
+    ) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bare = encode_word(trimmed).filter(|t| !t.is_empty());
+        let with_space = format!(" {trimmed}");
+        let spaced = encode_word(&with_space).filter(|t| !t.is_empty());
+        if let Some(ref b) = bare {
+            booster.add_hotword_with_tokens_default(trimmed, b.clone());
+        }
+        if let Some(s) = spaced {
+            if bare.as_ref() != Some(&s) {
+                booster.add_hotword_with_tokens_default(trimmed, s);
+            }
+        }
+    }
+
+    /// Build initial tokens with optional prompt conditioning (WAPR-173, #213).
     ///
     /// When a prompt is provided, tokenizes it and prepends via the
     /// `<|startofprev|>` token to condition the decoder on domain vocabulary.
     fn build_initial_tokens(&self, language: &str, task: Task, prompt: Option<&str>) -> Vec<u32> {
-        let mut tokens = self.get_initial_tokens(language, task);
+        let tokens = self.get_initial_tokens(language, task);
 
         let prompt_text = match prompt {
             Some(p) if !p.is_empty() => p,
@@ -1235,23 +1287,11 @@ impl WhisperApr {
             _ => return tokens,
         };
 
-        // Limit prompt to avoid filling the context window
         let max_prompt = (self.config.n_text_ctx as usize / 2).min(224);
-        let truncated = if prompt_tokens.len() > max_prompt {
-            &prompt_tokens[prompt_tokens.len() - max_prompt..]
-        } else {
-            &prompt_tokens
-        };
-
-        // Whisper convention: <|startofprev|> + prompt_tokens + <|startoftranscript|> + ...
-        let mut prefix = Vec::with_capacity(1 + truncated.len() + tokens.len());
-        prefix.push(
+        let prev_token =
             tokenizer::special_tokens::SpecialTokens::for_vocab_size(self.config.n_vocab as usize)
-                .prev,
-        );
-        prefix.extend_from_slice(truncated);
-        prefix.append(&mut tokens);
-        prefix
+                .prev;
+        Self::prepend_prompt_tokens(tokens, &prompt_tokens, prev_token, max_prompt)
     }
 
     /// Detect language from audio
@@ -1359,15 +1399,11 @@ impl WhisperApr {
             .with_timestamp_suppression(false)
             .with_vocab_size(n_vocab);
 
-        // Build hotword booster from text hotwords (WAPR-170)
+        // Build hotword booster from text hotwords (WAPR-170, #213)
         let hotword_booster = if !options.hotwords.is_empty() {
             let mut booster = crate::vocabulary::HotwordBooster::new();
             for word in &options.hotwords {
-                if let Some(tokens) = encode_word(word) {
-                    if !tokens.is_empty() {
-                        booster.add_hotword_with_tokens_default(word, tokens);
-                    }
-                }
+                Self::register_hotword_variants(&mut booster, word, &encode_word);
             }
             if booster.is_empty() {
                 None
@@ -1408,9 +1444,10 @@ impl WhisperApr {
                 Self::apply_timestamp_rules(&mut logits, tokens, initial_tokens.len(), eot_id_ts);
             }
 
-            // Apply hotword biasing (WAPR-170) — boost domain vocabulary
+            // Apply hotword biasing (WAPR-170, #213) on generated tokens only
             if let Some(ref booster) = hotword_booster {
-                booster.apply_bias(&mut logits, tokens);
+                let generated_ctx = Self::strip_initial_prefix(tokens, initial_tokens.len());
+                booster.apply_bias(&mut logits, generated_ctx);
             }
 
             // N-gram repetition suppression (prevents hallucinated loops)

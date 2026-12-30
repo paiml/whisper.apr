@@ -3397,7 +3397,12 @@ impl WhisperCuda {
         #[allow(clippy::items_after_statements)]
         use crate::tokenizer::special_tokens::SpecialTokens;
         let specials = SpecialTokens::for_vocab_size(self.config.n_vocab as usize);
-        let initial_tokens = Self::build_initial_tokens(&specials, options);
+        let initial_tokens = Self::build_initial_tokens(
+            &specials,
+            options,
+            &self.tokenizer,
+            self.config.n_text_ctx as usize,
+        );
         let n_vocab = self.config.n_vocab as usize;
 
         // The encoder ran on the GPU; token generation is the same loop the CPU
@@ -3413,13 +3418,14 @@ impl WhisperCuda {
             options,
         )?;
 
-        // === TRACE: DECODE (detokenization) ===
+        // === TRACE: DECODE (detokenization, excluding prompt prefix #213) ===
         self.tracer.start_step(TraceStep::Decode);
 
-        let text = self.tokenizer.decode_with_options(&tokens, true)?;
+        let generated = crate::WhisperApr::strip_initial_prefix(&tokens, initial_tokens.len());
+        let text = self.tokenizer.decode_with_options(generated, true)?;
 
         // Trace decode result (iteration=0 for final decode, last token, vocab_size)
-        let last_token = tokens.last().copied().unwrap_or(0);
+        let last_token = generated.last().copied().unwrap_or(0);
         self.tracer.trace_decode(0, last_token, &text, n_vocab);
 
         let language = options.language.clone().unwrap_or_else(|| "en".to_string());
@@ -3431,7 +3437,7 @@ impl WhisperCuda {
             );
         }
 
-        let segments = Self::build_segments(&tokens, &self.tokenizer);
+        let segments = Self::build_segments(generated, &self.tokenizer);
 
         Ok(TranscriptionResult {
             text,
@@ -3453,10 +3459,12 @@ impl WhisperCuda {
         self.encode_gpu_total_offload(mel)
     }
 
-    /// Build the initial token sequence for decoder prefill.
+    /// Build the initial token sequence for decoder prefill (with optional prompt #213).
     fn build_initial_tokens(
         specials: &crate::tokenizer::special_tokens::SpecialTokens,
         options: &TranscribeOptions,
+        tokenizer: &BpeTokenizer,
+        n_text_ctx: usize,
     ) -> Vec<u32> {
         use crate::tokenizer::special_tokens;
         let mut tokens = vec![specials.sot];
@@ -3472,6 +3480,17 @@ impl WhisperCuda {
         // Timestamp mode: do NOT push no_timestamps token.
         // This enables the decoder to produce <|t.tt|> timestamp tokens
         // which are needed for proper SRT/VTT segment timing.
+        if let Some(prompt_text) = options.prompt.as_deref().filter(|p| !p.is_empty()) {
+            if let Ok(prompt_tokens) = tokenizer.encode(prompt_text) {
+                let max_prompt = (n_text_ctx / 2).min(224);
+                return crate::WhisperApr::prepend_prompt_tokens(
+                    tokens,
+                    &prompt_tokens,
+                    specials.prev,
+                    max_prompt,
+                );
+            }
+        }
         tokens
     }
 
