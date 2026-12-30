@@ -149,3 +149,131 @@ fn continuous_1200_frame_zero_drop_decode() {
     assert_eq!(tokens.len(), 120);
 }
 
+#[test]
+fn deterministic_greedy_parity() {
+    let cfg = small_config();
+    let step = |frame: usize, emitted: &[u32]| {
+        let mut tok_logits = vec![0.0_f32; cfg.vocab_size];
+        // Deliberate ties between token 1 and token 2 on even frames; earliest index must win.
+        if frame % 2 == 0 {
+            tok_logits[1] = 3.0;
+            tok_logits[2] = 3.0;
+        } else {
+            tok_logits[cfg.blank_id as usize] = 2.0 + (emitted.len() as f32) * 0.01;
+        }
+        let dur_logits = one_hot(cfg.durations.len(), 1, 2.0);
+        Ok((tok_logits, dur_logits))
+    };
+
+    let run_a: Vec<TransducerToken> =
+        TdtDecoder::decode_greedy(&cfg, 20, step, None).expect("run A");
+    let run_b: Vec<TransducerToken> =
+        TdtDecoder::decode_greedy(&cfg, 20, step, None).expect("run B");
+
+    assert_eq!(run_a, run_b);
+    assert_eq!(run_a.len(), 10);
+    assert!(run_a.iter().all(|tok| tok.token_id == 1));
+}
+
+#[test]
+fn hotword_bias_boosts_target_without_mutating_blank() {
+    let cfg = small_config();
+
+    // Case 1: Boost non-blank token 3 over non-blank token 1 (blank is low).
+    let mut boost_token_3 = |logits: &mut [f32], _emitted: &[u32]| {
+        logits[3] += 5.0;
+        // Attempt to suppress blank; decoder MUST restore blank_id logit.
+        logits[5] -= 100.0;
+    };
+    let boosted = TdtDecoder::decode_greedy(
+        &cfg,
+        2,
+        |_frame, _emitted| {
+            let mut logits = vec![-10.0_f32; cfg.vocab_size];
+            logits[1] = 2.0;
+            logits[3] = 0.0;
+            logits[5] = -1.0;
+            Ok((logits, one_hot(5, 1, 3.0)))
+        },
+        Some(&mut boost_token_3),
+    )
+    .expect("boosted decode");
+    assert_eq!(boosted.len(), 2);
+    assert!(boosted.iter().all(|tok| tok.token_id == 3));
+
+    // Case 2: Blank is winning strongly; even if bias tries to crush blank or inflate it,
+    // blank logit is preserved so blank still wins when non-blank stays below blank.
+    let mut hostile_bias = |logits: &mut [f32], _emitted: &[u32]| {
+        logits[5] = -1_000.0; // must be ignored/restored
+        logits[2] += 1.0; // still below blank (8.0)
+    };
+    let preserved = TdtDecoder::decode_greedy(
+        &cfg,
+        3,
+        |_frame, _emitted| {
+            let mut logits = vec![0.0_f32; cfg.vocab_size];
+            logits[5] = 8.0;
+            Ok((logits, one_hot(5, 1, 3.0)))
+        },
+        Some(&mut hostile_bias),
+    )
+    .expect("blank-preserving decode");
+    assert!(preserved.is_empty());
+
+    // Case 3: Hostile bias trying to inflate blank must also be reverted.
+    let mut inflate_blank = |logits: &mut [f32], _emitted: &[u32]| {
+        logits[5] = 1_000.0; // must be reverted
+    };
+    let non_blank = TdtDecoder::decode_greedy(
+        &cfg,
+        2,
+        |_frame, _emitted| Ok((one_hot(6, 2, 5.0), one_hot(5, 1, 3.0))),
+        Some(&mut inflate_blank),
+    )
+    .expect("blank-inflation-reverted decode");
+    assert_eq!(non_blank.len(), 2);
+    assert!(non_blank.iter().all(|tok| tok.token_id == 2));
+}
+
+#[test]
+fn invalid_config_and_step_outputs_are_refused() {
+    let mut bad_vocab = small_config();
+    bad_vocab.vocab_size = 0;
+    assert!(bad_vocab.validate().is_err());
+
+    let mut bad_blank = small_config();
+    bad_blank.blank_id = 6;
+    assert!(bad_blank.validate().is_err());
+
+    let mut empty_durations = small_config();
+    empty_durations.durations.clear();
+    assert!(empty_durations.validate().is_err());
+
+    let mut zero_max_sym = small_config();
+    zero_max_sym.max_symbols_per_step = 0;
+    assert!(zero_max_sym.validate().is_err());
+
+    let mut bad_shift = small_config();
+    bad_shift.frame_shift_secs = 0.0;
+    assert!(bad_shift.validate().is_err());
+    bad_shift.frame_shift_secs = f32::NAN;
+    assert!(bad_shift.validate().is_err());
+
+    let cfg = small_config();
+    // Zero frames returns empty without calling joint_step.
+    let empty = TdtDecoder::decode_greedy(&cfg, 0, |_, _| Err("should not be called"), None)
+        .expect("zero frames");
+    assert!(empty.is_empty());
+
+    // Mismatched logit lengths and NaN logits are refused.
+    assert!(
+        TdtDecoder::decode_greedy(&cfg, 1, |_, _| Ok((vec![0.0; 2], vec![0.0; 5])), None).is_err()
+    );
+    assert!(
+        TdtDecoder::decode_greedy(&cfg, 1, |_, _| Ok((vec![0.0; 6], vec![0.0; 2])), None).is_err()
+    );
+    assert!(
+        TdtDecoder::decode_greedy(&cfg, 1, |_, _| Ok((vec![f32::NAN; 6], vec![0.0; 5])), None)
+            .is_err()
+    );
+}
