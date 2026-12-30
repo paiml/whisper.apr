@@ -16,12 +16,15 @@
 //! 4. Convert frame positions to timestamps
 //! 5. Group tokens into words
 
+/// Long-audio chunked forced alignment with overlap stitching (#236).
+#[cfg(feature = "std")]
+pub mod align_long;
 /// Deterministic output schema, invariants, and exit codes for `align` (#236).
 pub mod align_output;
-/// Exact integer-cost monotonic DTW path search (#236, #176).
 /// Single-window end-to-end forced alignment (#236).
 #[cfg(feature = "std")]
 pub mod align_window;
+/// Exact integer-cost monotonic DTW path search (#236, #176).
 pub mod dtw;
 /// Single-window CPU teacher-forced alignment (#236).
 #[cfg(feature = "std")]
