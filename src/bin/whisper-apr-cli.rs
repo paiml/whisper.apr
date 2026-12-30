@@ -12,7 +12,8 @@
 //! See docs/specifications/cli-tui-spec.md for full specification.
 
 use clap::Parser;
-use whisper_apr::cli::{run, Args, CliResult, Command, CommandResult};
+use whisper_apr::cli::commands::CommandResult;
+use whisper_apr::cli::{run, Args, CliResult, Command};
 
 fn command_exit_code(is_align: bool, result: &CliResult<CommandResult>) -> u8 {
     if is_align {
