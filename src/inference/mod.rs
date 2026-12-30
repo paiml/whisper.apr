@@ -25,6 +25,7 @@ mod beam;
 mod greedy;
 pub mod processors;
 mod streaming;
+pub mod tdt_lora;
 
 pub use beam::{BeamSearchDecoder, Hypothesis};
 pub use greedy::GreedyDecoder;
