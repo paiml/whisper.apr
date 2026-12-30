@@ -579,3 +579,7 @@ pub fn dispatch_tdt_command<B: TdtBackend>(
     validate_dispatch_output(&output)?;
     Ok(output)
 }
+
+#[cfg(test)]
+#[path = "tdt_cmd_tests.rs"]
+mod tests;
