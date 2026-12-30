@@ -6479,7 +6479,7 @@ mod word_flag_refusal_tests {
         assert!(!srt.contains("00:00:30,000"), "{srt}");
 
         let csv = format_folder_output(&res, OutputFormatArg::Csv);
-        assert!(csv.contains("59000,74190"), "{csv}");
+        assert!(csv.contains("59.000,74.190"), "{csv}");
         assert!(!csv.contains("0,30000"), "{csv}");
     }
 
