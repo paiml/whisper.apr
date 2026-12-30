@@ -2046,6 +2046,14 @@ impl Decoder {
     /// This also recomputes the cached token embedding transpose.
     pub fn finalize_weights(&mut self) {
         // Finalize Whisper decoder blocks (MHA weight transposition)
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            self.blocks
+                .par_iter_mut()
+                .for_each(DecoderBlock::finalize_weights);
+        }
+        #[cfg(not(feature = "parallel"))]
         for block in &mut self.blocks {
             block.finalize_weights();
         }
@@ -2068,6 +2076,16 @@ impl Decoder {
 
     /// Convert all decoder block weights to fp16 in-place
     pub fn convert_to_f16(&mut self) {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            self.blocks.par_iter_mut().for_each(|block| {
+                block.self_attn.convert_to_f16();
+                block.cross_attn.convert_to_f16();
+                block.ffn.convert_to_f16();
+            });
+        }
+        #[cfg(not(feature = "parallel"))]
         for block in &mut self.blocks {
             block.self_attn.convert_to_f16();
             block.cross_attn.convert_to_f16();

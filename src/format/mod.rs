@@ -81,16 +81,14 @@ pub use validation::{
 pub use whisper_metadata::{build_whisper_metadata, create_test_apr};
 pub use whisper_metadata::{metadata_to_model_config, MelFilterbankData};
 
-/// Compile-time CRC32 (IEEE, reflected, polynomial `0xEDB8_8320`) lookup table.
+/// Compile-time slice-by-8 CRC32 (IEEE, reflected, polynomial `0xEDB8_8320`) lookup tables.
 ///
 /// Computed entirely in `const` context (no runtime init, MSRV-safe — no
-/// `LazyLock`). The table-driven approach processes one byte per iteration
-/// instead of the eight bit-shifts the naive implementation performed, making
-/// `crc32` ~8x faster. This matters in practice: `AprV2Writer::write` CRCs the
-/// entire serialized buffer (tens of MB for real models), so every model write
-/// and every validation-fixture build previously paid the bitwise cost.
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// `LazyLock`). Slice-by-8 processes eight bytes per iteration with zero
+/// `unsafe` code, speeding up `precheck_apr_bytes` over large `.apr` model
+/// files while remaining bit-for-bit identical to the 1-byte table.
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -103,22 +101,45 @@ const CRC32_TABLE: [u32; 256] = {
             };
             j += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// CRC32 (IEEE) checksum for APR2 format compatibility.
 ///
-/// Table-driven (one byte per step). Bit-for-bit identical output to the
-/// previous bitwise implementation; only faster.
+/// Slice-by-8 table-driven implementation. Bit-for-bit identical output to
+/// the textbook bitwise and 1-byte table implementations.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &byte in chunks.remainder() {
         let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+        crc = (crc >> 8) ^ CRC32_TABLES[0][idx];
     }
     !crc
 }
