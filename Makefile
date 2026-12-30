@@ -16,6 +16,7 @@ FAST_TEST_FILTER := -E 'not test(/encoder_forward|transcription|encode_3_second|
 .SUFFIXES:
 .DELETE_ON_ERROR:
 .ONESHELL:
+.SHELLFLAGS := -eo pipefail -c
 
 .PHONY: help all build build-release build-wasm test test-fast test-doc test-property test-all
 .PHONY: lint lint-fast lint-check lint-no-nightly-binary fmt fmt-check check check-features clean
@@ -514,7 +515,7 @@ install: ## Install whisper-apr binary via cargo install
 	@which -a whisper-apr 2>/dev/null | grep -v '\.cargo/bin/' | sort -u | while read -r bin; do \
 		echo "WARNING: another whisper-apr is in your PATH: $$bin"; \
 		echo "  To remove it: rm '$$bin'"; \
-	done
+	done || true
 	@# Verify single install, after it
 	@if [ "$$(which -a whisper-apr 2>/dev/null | sort -u | wc -l)" -gt 1 ]; then \
 		echo "ERROR: the install went through, but multiple whisper-apr are in your PATH:"; \
@@ -581,7 +582,7 @@ kaizen: ## Kaizen: Continuous improvement analysis
 	@echo ""
 	@echo "=== STEP 3: Clippy Analysis ==="
 	@cargo clippy --all-features --all-targets -- -W clippy::all 2>&1 | \
-		grep -E "warning:|error:" | wc -l | \
+		{ grep -E "warning:|error:" || true; } | wc -l | \
 		awk '{print "  Clippy warnings/errors: " $$1}'
 	@echo ""
 	@echo "=== STEP 4: Test Count ==="
