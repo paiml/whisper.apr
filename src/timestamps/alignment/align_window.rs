@@ -7,12 +7,167 @@ use super::teacher_force::{
 use crate::error::{WhisperError, WhisperResult};
 use crate::tokenizer::{special_tokens, BpeTokenizer, Tokenizer};
 use crate::WhisperApr;
-#[cfg(not(feature = "std"))]
-use alloc::{format, string::String, vec, vec::Vec};
 
 /// Maximum samples in a single 30-second Whisper alignment window (`30 * 16_000`).
 pub const MAX_WINDOW_SAMPLES: usize = 30 * (WHISPER_SAMPLE_RATE as usize);
-const LANG_EN_TOKEN: u32 = 50_259;
+
+/// Build the causal decoder prompt for forced alignment (`.en` vs multilingual).
+pub fn build_align_prompt(vocab_size: usize, language: Option<&str>) -> WhisperResult<Vec<u32>> {
+    let specials = special_tokens::SpecialTokens::for_vocab_size(vocab_size);
+    if !specials.is_multilingual {
+        if let Some(lang) = language.filter(|&l| l != "en") {
+            return Err(WhisperError::Config(format!(
+                "align: English-only model does not support language '{lang}'"
+            )));
+        }
+        return Ok(vec![specials.sot, specials.no_timestamps]);
+    }
+    let lang = language.unwrap_or("en");
+    let offset = special_tokens::language_offset(lang)
+        .ok_or_else(|| WhisperError::Config(format!("align: unsupported language '{lang}'")))?;
+    Ok(vec![
+        specials.sot,
+        specials.lang_base + offset,
+        specials.transcribe,
+        specials.no_timestamps,
+    ])
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest returned as 64 lowercase hex characters.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut va, mut vb, mut vc, mut vd, mut ve, mut vf, mut vg, mut vh] = state;
+        for i in 0..64 {
+            let s1 = ve.rotate_right(6) ^ ve.rotate_right(11) ^ ve.rotate_right(25);
+            let ch = (ve & vf) ^ ((!ve) & vg);
+            let t1 = vh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = va.rotate_right(2) ^ va.rotate_right(13) ^ va.rotate_right(22);
+            let maj = (va & vb) ^ (va & vc) ^ (vb & vc);
+            let t2 = s0.wrapping_add(maj);
+            vh = vg;
+            vg = vf;
+            vf = ve;
+            ve = vd.wrapping_add(t1);
+            vd = vc;
+            vc = vb;
+            vb = va;
+            va = t1.wrapping_add(t2);
+        }
+        for (dst, add) in state.iter_mut().zip([va, vb, vc, vd, ve, vf, vg, vh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
 
 /// Return standard Whisper alignment `(layer, head)` pairs for known geometries.
 ///
@@ -103,25 +258,83 @@ pub fn frame_rms_energy(audio: &[f32], n_frames: usize) -> Vec<f32> {
     energy
 }
 
-fn slice_heads(raw: &[Vec<f32>], p: usize, nt: usize, ef: usize, af: usize) -> Vec<Vec<f32>> {
-    raw.iter()
-        .map(|w| {
-            let mut out = Vec::with_capacity(nt * af);
-            for t in 0..nt {
-                let s = (p + t) * ef;
-                out.extend_from_slice(&w[s..s + af]);
-            }
-            out
-        })
-        .collect()
+fn slice_heads(
+    raw: &[Vec<f32>],
+    p: usize,
+    nt: usize,
+    ef: usize,
+    af: usize,
+) -> WhisperResult<Vec<Vec<f32>>> {
+    if ef == 0 || af == 0 || af > ef {
+        return Err(WhisperError::Model(String::from(
+            "align: invalid cross-attention frame dimensions",
+        )));
+    }
+    let need = p
+        .checked_add(nt)
+        .and_then(|rows| rows.checked_mul(ef))
+        .ok_or_else(|| WhisperError::Model(String::from("align: cross-attention size overflow")))?;
+    let mut out_heads = Vec::with_capacity(raw.len());
+    for w in raw {
+        if w.len() < need {
+            return Err(WhisperError::Model(String::from(
+                "align: cross-attention map shorter than causal sequence",
+            )));
+        }
+        let mut out = Vec::with_capacity(nt * af);
+        for t in 0..nt {
+            let s = (p + t) * ef;
+            out.extend_from_slice(&w[s..s + af]);
+        }
+        out_heads.push(out);
+    }
+    Ok(out_heads)
 }
 
 impl WhisperApr {
+    /// Deterministic 64-char hex SHA-256 fingerprint of this model's geometry and weights.
+    #[must_use]
+    pub fn model_sha256(&self) -> String {
+        let cfg = self.model_config();
+        let emb = self.decoder().token_embedding();
+        let mut buf = Vec::with_capacity(48 + emb.len().min(64) * 4);
+        for val in [
+            cfg.n_vocab,
+            cfg.n_audio_ctx,
+            cfg.n_audio_state,
+            cfg.n_audio_head,
+            cfg.n_audio_layer,
+            cfg.n_text_ctx,
+            cfg.n_text_state,
+            cfg.n_text_head,
+            cfg.n_text_layer,
+            cfg.n_mels,
+        ] {
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&(emb.len() as u64).to_le_bytes());
+        for &w in emb.iter().take(64) {
+            buf.extend_from_slice(&w.to_bits().to_le_bytes());
+        }
+        sha256_hex(&buf)
+    }
+
     /// Align a single `<= 30s` 16 kHz audio window against known reference text.
     pub fn align_window(
         &self,
         audio: &[f32],
         known_text: &str,
+        config: &TeacherForceConfig,
+    ) -> WhisperResult<AlignReport> {
+        self.align_window_with_language(audio, known_text, None, config)
+    }
+
+    /// Align a single `<= 30s` 16 kHz audio window with an explicit optional ISO-639-1 language.
+    pub fn align_window_with_language(
+        &self,
+        audio: &[f32],
+        known_text: &str,
+        language: Option<&str>,
         config: &TeacherForceConfig,
     ) -> WhisperResult<AlignReport> {
         if audio.is_empty() || audio.len() > MAX_WINDOW_SAMPLES {
@@ -141,7 +354,17 @@ impl WhisperApr {
         let (word_tokens, words) = tokenize_known_words(bpe, known_text)?;
         let enc_out = self.encode(&self.compute_mel(audio)?)?;
         let cfg = self.model_config();
-        let enc_frames = enc_out.len() / (cfg.n_text_state as usize);
+        let d_model = cfg.n_text_state as usize;
+        let enc_frames = if d_model == 0 {
+            0
+        } else {
+            enc_out.len() / d_model
+        };
+        if enc_frames == 0 {
+            return Err(WhisperError::Model(String::from(
+                "align: encoder produced zero frames",
+            )));
+        }
         let active = ((audio.len() as u64).div_ceil(SAMPLES_PER_FRAME) as usize)
             .min(enc_frames)
             .max(1);
@@ -150,26 +373,33 @@ impl WhisperApr {
         } else {
             config.alignment_heads.clone()
         };
-        let mut seq = vec![
-            special_tokens::SOT,
-            LANG_EN_TOKEN,
-            special_tokens::TRANSCRIBE,
-            special_tokens::NO_TIMESTAMPS,
-        ];
+        let prompt = build_align_prompt(cfg.n_vocab as usize, language)?;
+        let prompt_len = prompt.len();
+        let mut seq = prompt;
         seq.extend_from_slice(&word_tokens);
         let (logits, raw) = self
             .decoder()
             .forward_with_cross_attention(&seq, &enc_out, &heads)?;
-        let cross_attn = vec![slice_heads(&raw, 4, word_tokens.len(), enc_frames, active)];
+        // Causal shift: position (prompt_len - 1) predicts word_tokens[0], and
+        // position (prompt_len - 1 + t) predicts word_tokens[t] for both logits and cross-attn.
+        let causal_start = prompt_len.saturating_sub(1);
+        let cross_attn = vec![slice_heads(
+            &raw,
+            causal_start,
+            word_tokens.len(),
+            enc_frames,
+            active,
+        )?];
         let frame_energy = frame_rms_energy(audio, active);
         let mut tf_cfg = config.clone();
         tf_cfg.alignment_heads.clear();
+        let model_sha = self.model_sha256();
         let inp = TeacherForceInput {
-            model_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            model_sha256: &model_sha,
             total_samples: audio.len() as u64,
             decoder_logits: &logits,
             vocab_size: cfg.n_vocab as usize,
-            prompt_len: 4,
+            prompt_len,
             text_tokens: &word_tokens,
             words: &words,
             cross_attn: &cross_attn,
