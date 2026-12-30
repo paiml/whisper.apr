@@ -63,6 +63,94 @@ fn tdt_logspace_forward_backward_matches_finite_differences_without_nan() {
 }
 
 #[test]
+fn test_rnnt_forward_backward_finite_difference_gradient() {
+    let (t_len, targets, vocab_size, blank_id) = (3, [1_usize, 2], 4, 0);
+    let u_states = targets.len() + 1;
+    let log_probs: Vec<f32> = (0..t_len * u_states * vocab_size)
+        .map(|idx| ((idx as f32) * 0.37).sin() * 0.6 - 1.2)
+        .collect();
+    let (loss, grad) =
+        rnnt_forward_backward(&log_probs, t_len, &targets, vocab_size, blank_id).unwrap();
+    assert!(loss.is_finite());
+    assert_eq!(grad.len(), log_probs.len());
+
+    let eps = 1e-3_f32;
+    for idx in 0..log_probs.len() {
+        let (mut plus, mut minus) = (log_probs.clone(), log_probs.clone());
+        plus[idx] += eps;
+        minus[idx] -= eps;
+        let (lp, _) = rnnt_forward_backward(&plus, t_len, &targets, vocab_size, blank_id).unwrap();
+        let (lm, _) = rnnt_forward_backward(&minus, t_len, &targets, vocab_size, blank_id).unwrap();
+        assert!((grad[idx] - (lp - lm) / (2.0 * eps)).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn test_tdt_terminal_non_blank_emission_and_overflow_safe_durations() {
+    let (t_len, targets, vocab_size, durations, blank_id) = (1, [1_usize], 3, [1_usize], 0);
+    let tok_lp = [-1.1_f32, -0.4, -2.0, -0.7, -1.5, -1.8];
+    let dur_lp = [-0.6_f32, -0.9];
+    let out = tdt_forward_backward(
+        &tok_lp, &dur_lp, t_len, &targets, vocab_size, &durations, blank_id,
+    )
+    .unwrap();
+    assert!(out.loss.is_finite() && (out.loss - 1.0).abs() < 1e-5);
+    let eps = 1e-3_f32;
+    for idx in 0..tok_lp.len() {
+        let (mut p, mut m) = (tok_lp, tok_lp);
+        p[idx] += eps;
+        m[idx] -= eps;
+        let lp = tdt_forward_backward(&p, &dur_lp, t_len, &targets, vocab_size, &durations, 0)
+            .unwrap()
+            .loss;
+        let lm = tdt_forward_backward(&m, &dur_lp, t_len, &targets, vocab_size, &durations, 0)
+            .unwrap()
+            .loss;
+        assert!((out.token_grad[idx] - (lp - lm) / (2.0 * eps)).abs() < 2e-3);
+    }
+    for idx in 0..dur_lp.len() {
+        let (mut p, mut m) = (dur_lp, dur_lp);
+        p[idx] += eps;
+        m[idx] -= eps;
+        let lp = tdt_forward_backward(&tok_lp, &p, t_len, &targets, vocab_size, &durations, 0)
+            .unwrap()
+            .loss;
+        let lm = tdt_forward_backward(&tok_lp, &m, t_len, &targets, vocab_size, &durations, 0)
+            .unwrap()
+            .loss;
+        assert!((out.dur_grad[idx] - (lp - lm) / (2.0 * eps)).abs() < 2e-3);
+    }
+    let big_durs = [1_usize, usize::MAX];
+    let tok_big = vec![-0.8_f32; 2 * 2 * 3];
+    let dur_big = vec![-0.5_f32; 2 * 2 * 2];
+    let big_out = tdt_forward_backward(&tok_big, &dur_big, 2, &[1], 3, &big_durs, 0).unwrap();
+    assert!(big_out.loss.is_finite());
+    assert!(big_out.token_grad.iter().all(|v| v.is_finite()));
+    assert!(big_out.dur_grad.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_tdt_extreme_negative_log_probs_grads_stay_finite() {
+    let (t_len, targets, vocab_size, durations, blank_id) = (3, [1_usize, 2], 4, [0, 1, 2], 0);
+    let states = t_len * (targets.len() + 1);
+    for fill in [-1e30_f32, -100.0_f32] {
+        let mut tok_lp = vec![fill; states * vocab_size];
+        let mut dur_lp = vec![fill; states * durations.len()];
+        if fill > -1e10 {
+            tok_lp[1] = -80.0;
+            dur_lp[0] = -80.0;
+        }
+        let out = tdt_forward_backward(
+            &tok_lp, &dur_lp, t_len, &targets, vocab_size, &durations, blank_id,
+        )
+        .unwrap();
+        assert!(out.loss.is_finite());
+        assert!(out.token_grad.iter().all(|v| v.is_finite()));
+        assert!(out.dur_grad.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
 fn test_rnnt_empty_targets_and_validation() {
     let log_probs = [-0.2_f32, -1.5, -0.3, -1.2];
     let (loss, grad) = rnnt_forward_backward(&log_probs, 2, &[], 2, 0).unwrap();
