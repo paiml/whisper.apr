@@ -970,29 +970,43 @@ impl WhisperApr {
             let time_offset = offset as f32 / sample_rate;
             let window_secs = window.len() as f32 / sample_rate;
             if decoded.segments.is_empty() && !decoded.text.trim().is_empty() {
-                // No timestamps, so no cue boundary to start again from: the whole
-                // window is taken, and the next one starts where it ended.
-                all_segments.extend(Self::untimed_cues(&decoded.text, window_secs, time_offset));
-                offset = window_end;
+                let (cues, step) = Self::settle_untimed_window(
+                    &decoded.text,
+                    window.len(),
+                    time_offset,
+                    sample_rate,
+                    window_end >= audio.len(),
+                );
+                all_segments.extend(cues);
+                offset += step;
                 decoded_until = offset as f32 / sample_rate;
                 continue;
             }
+            let had_raw_segments = !decoded.segments.is_empty();
+            let is_last = window_end >= audio.len();
             let (kept, seek) = Self::seek_window_segments(
                 decoded.segments,
                 window_secs,
                 time_offset,
-                window_end >= audio.len(),
+                is_last,
                 decoded_until,
             );
+            let kept_empty = kept.is_empty();
             all_segments.extend(kept);
 
             // Advance to where the timeline now ends, never past what the
             // decode covered. A constant stride here is what dropped 8s and
-            // 14s of speech in issue #84.
+            // 14s of speech in issue #84 / #204.
             let covered =
                 (((seek - time_offset).max(0.0) * sample_rate) as usize).min(window.len());
             decoded_until = seek;
-            offset += Self::window_advance(window.len(), covered);
+            offset += Self::advance_after_window(
+                window.len(),
+                covered,
+                kept_empty,
+                had_raw_segments,
+                is_last,
+            );
         }
 
         // The text is the kept cues, so the two agree.
@@ -1010,6 +1024,56 @@ impl WhisperApr {
             segments,
             profiling: None,
         })
+    }
+
+    /// Settle an untimed non-empty window, returning its cues and sample advance (#204).
+    fn settle_untimed_window(
+        text: &str,
+        window_len: usize,
+        time_offset: f32,
+        sample_rate: f32,
+        is_last: bool,
+    ) -> (Vec<Segment>, usize) {
+        let step = if is_last {
+            window_len
+        } else {
+            Self::conservative_untimed_advance(text, window_len)
+        };
+        let cues = Self::untimed_cues(text, step as f32 / sample_rate, time_offset);
+        (cues, step)
+    }
+
+    /// Compute the sample advance after a timed window decode (#204).
+    fn advance_after_window(
+        window_len: usize,
+        covered: usize,
+        kept_empty: bool,
+        had_raw_segments: bool,
+        is_last: bool,
+    ) -> usize {
+        if covered == 0 && kept_empty && had_raw_segments && !is_last {
+            Self::MIN_ADVANCE_SAMPLES.min(window_len)
+        } else {
+            Self::window_advance(window_len, covered)
+        }
+    }
+
+    /// Conservative sample advance for a non-last untimed window (#204).
+    ///
+    /// When a window stops early without emitting timestamps, jumping the full
+    /// 30 s drops the remaining speech. Estimate duration at ~0.45 s/word and
+    /// clamp to `[MIN_ADVANCE_SAMPLES, window_samples / 2]`.
+    #[must_use]
+    pub fn conservative_untimed_advance(text: &str, window_samples: usize) -> usize {
+        if window_samples == 0 {
+            return 0;
+        }
+        let words = text.split_whitespace().count();
+        let samples_per_word = (audio::SAMPLE_RATE as usize * 45) / 100; // 0.45 s/word
+        let est = words.saturating_mul(samples_per_word);
+        let floor = Self::MIN_ADVANCE_SAMPLES.min(window_samples);
+        let ceil = (window_samples / 2).max(floor);
+        est.clamp(floor, ceil)
     }
 
     /// Cues for a window that was decoded without timestamps: its whole text over its

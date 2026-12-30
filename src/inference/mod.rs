@@ -25,6 +25,8 @@ mod beam;
 mod greedy;
 pub mod processors;
 mod streaming;
+#[cfg(test)]
+mod window_advance_tests;
 
 pub use beam::{BeamSearchDecoder, Hypothesis};
 pub use greedy::GreedyDecoder;
