@@ -2245,7 +2245,11 @@ impl Decoder {
         alignment_heads: &[(usize, usize)],
     ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
         let seq_len = tokens.len();
-        if seq_len == 0 || seq_len > self.max_len || encoder_output.len() % self.d_model != 0 {
+        if seq_len == 0
+            || seq_len > self.max_len
+            || encoder_output.is_empty()
+            || encoder_output.len() % self.d_model != 0
+        {
             return Err(WhisperError::Model(
                 "invalid tokens or encoder output size".into(),
             ));

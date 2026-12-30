@@ -30,6 +30,20 @@ pub struct TeacherForceConfig {
     /// Integer scale for converting attention weights to DTW costs.
     pub cost_scale: i64,
 }
+impl Default for TeacherForceConfig {
+    fn default() -> Self {
+        Self {
+            alignment_heads: Vec::new(),
+            thresholds: AlignThresholds {
+                min_aligned_score: -1.0,
+                min_margin: 0.2,
+                min_unclear_score: -5.0,
+            },
+            energy_threshold: 0.05,
+            cost_scale: 10_000,
+        }
+    }
+}
 /// Teacher-forced log-probability score and best competing token for one token.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TokenScore {

@@ -1440,7 +1440,11 @@ impl MultiHeadAttention {
         encoder_output: &[f32],
         selected_heads: &[usize],
     ) -> WhisperResult<(Vec<f32>, Vec<Vec<f32>>)> {
-        if query.len() % self.d_model != 0 || encoder_output.len() % self.d_model != 0 {
+        if query.is_empty()
+            || encoder_output.is_empty()
+            || query.len() % self.d_model != 0
+            || encoder_output.len() % self.d_model != 0
+        {
             return Err(WhisperError::Model(
                 "cross-attention input size mismatch".into(),
             ));
