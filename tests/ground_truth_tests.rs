@@ -1,7 +1,5 @@
 //! Ground Truth Integration Tests (WAPR-PARITY-001)
-#![cfg(any())]
 #![allow(missing_docs)]
-//! Ground Truth Integration Tests (WAPR-PARITY-001)
 #![cfg(feature = "integration-tests")]
 #![allow(clippy::expect_used)]
 //!
@@ -48,17 +46,16 @@ fn load_wav_samples(path: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Load model and return WhisperApr instance, or None if model/audio missing
+/// Load model and return WhisperApr instance, panicking if model or audio is missing
 fn load_model_and_audio() -> Option<(whisper_apr::WhisperApr, Vec<f32>)> {
-    if !Path::new(TEST_AUDIO_1_5S).exists() {
-        eprintln!("SKIP: Audio file not found: {}", TEST_AUDIO_1_5S);
-        return None;
-    }
-
-    if !Path::new(MODEL_TINY).exists() {
-        eprintln!("SKIP: Model file not found: {}", MODEL_TINY);
-        return None;
-    }
+    assert!(
+        Path::new(TEST_AUDIO_1_5S).is_file(),
+        "Audio file not found: {TEST_AUDIO_1_5S}"
+    );
+    assert!(
+        Path::new(MODEL_TINY).is_file(),
+        "Model file not found: {MODEL_TINY}"
+    );
 
     let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
     let whisper =
@@ -91,6 +88,7 @@ fn run_transcription(
 /// If the model hallucinates, output looks like:
 /// "the other one of the other one of the other one of..."
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_no_hallucination_pattern() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -111,6 +109,7 @@ fn test_no_hallucination_pattern() {
 ///
 /// For 1.5s audio, we expect < 50 tokens, not 448 (max).
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_reasonable_token_count() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -136,6 +135,7 @@ fn test_reasonable_token_count() {
 
 /// WAPR-PARITY-001-A03: EOT token should appear in output
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_eot_token_present() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -175,6 +175,7 @@ fn test_eot_token_present() {
 
 /// WAPR-PARITY-001-B01: Output should match ground truth within WER threshold
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_matches_ground_truth() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -205,6 +206,7 @@ fn test_matches_ground_truth() {
 
 /// WAPR-PARITY-001-B02: First word should match (partial correctness)
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_first_word_correct() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -240,6 +242,7 @@ fn test_first_word_correct() {
 ///
 /// After real content tokens, the model should assign high probability to EOT.
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_eot_probability_after_content() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -319,6 +322,7 @@ fn test_greedy_stops_at_eot() {
 /// applies to `--release` only. In debug mode we use a relaxed 50x threshold
 /// just to catch catastrophic regressions.
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_rtf_acceptable() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -357,6 +361,7 @@ fn test_rtf_acceptable() {
 
 /// WAPR-PARITY-001-D02: Token generation should be < 448 (max context)
 #[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
 fn test_token_count_under_max() {
     let Some((whisper, samples)) = load_model_and_audio() else {
         return;
@@ -743,14 +748,16 @@ mod pipeline_step_tests {
     /// Verify audio loading matches ground truth statistics.
     #[test]
     fn test_step_a_audio_input() {
-        let audio_path = "demos/test-audio/test-speech-1.5s.wav";
+        let audio_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("demos/test-audio/test-speech-1.5s.wav");
 
-        if !std::path::Path::new(audio_path).exists() {
-            eprintln!("SKIP: Audio file not found: {}", audio_path);
-            return;
-        }
+        assert!(
+            audio_path.is_file(),
+            "Audio file not found: {}",
+            audio_path.display()
+        );
 
-        let audio_bytes = std::fs::read(audio_path).expect("Failed to read audio");
+        let audio_bytes = std::fs::read(&audio_path).expect("Failed to read audio");
         let samples: Vec<f32> = audio_bytes[44..]
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
@@ -801,21 +808,21 @@ mod pipeline_step_tests {
     /// NOTE: whisper.apr pads to 3000 frames (30s), ground truth is only actual audio (148 frames).
     /// We compare only the audio region.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny-fb.apr)"]
     fn test_step_c_mel_spectrogram() {
         use whisper_apr::TranscribeOptions;
 
         let audio_path = "demos/test-audio/test-speech-1.5s.wav";
         let model_path = "models/whisper-tiny-fb.apr";
 
-        if !std::path::Path::new(audio_path).exists() {
-            eprintln!("SKIP: Audio file not found: {}", audio_path);
-            return;
-        }
-
-        if !std::path::Path::new(model_path).exists() {
-            eprintln!("SKIP: Model file not found: {}", model_path);
-            return;
-        }
+        assert!(
+            std::path::Path::new(audio_path).is_file(),
+            "Audio file not found: {audio_path}"
+        );
+        assert!(
+            std::path::Path::new(model_path).is_file(),
+            "Model file not found: {model_path}"
+        );
 
         let model_bytes = std::fs::read(model_path).expect("Failed to read model");
         let whisper = WhisperApr::load_from_apr(&model_bytes).expect("Failed to load model");
@@ -906,19 +913,19 @@ mod pipeline_step_tests {
     ///
     /// Verify encoder output has reasonable statistics.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny-fb.apr)"]
     fn test_step_g_encoder_output() {
         let audio_path = "demos/test-audio/test-speech-1.5s.wav";
         let model_path = "models/whisper-tiny-fb.apr";
 
-        if !std::path::Path::new(audio_path).exists() {
-            eprintln!("SKIP: Audio file not found: {}", audio_path);
-            return;
-        }
-
-        if !std::path::Path::new(model_path).exists() {
-            eprintln!("SKIP: Model file not found: {}", model_path);
-            return;
-        }
+        assert!(
+            std::path::Path::new(audio_path).is_file(),
+            "Audio file not found: {audio_path}"
+        );
+        assert!(
+            std::path::Path::new(model_path).is_file(),
+            "Model file not found: {model_path}"
+        );
 
         let model_bytes = std::fs::read(model_path).expect("Failed to read model");
         let whisper = WhisperApr::load_from_apr(&model_bytes).expect("Failed to load model");
@@ -1005,6 +1012,7 @@ mod integration_tests {
     /// - models/whisper-tiny-fb.apr (full vocabulary)
     /// - demos/test-audio/test-speech-1.5s.wav
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_full_transcription_matches_ground_truth() {
         let Some((whisper, samples)) = load_model_and_audio() else {
             return;
@@ -1059,15 +1067,16 @@ mod integration_tests {
     /// Full Harvard sentence: "The birch can use lid on the smooth pipe."
     /// Validates decoder handles longer sequences correctly.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_3s_speech_parity() {
-        if !Path::new(TEST_AUDIO_3S).exists() {
-            eprintln!("SKIP: Audio file not found: {}", TEST_AUDIO_3S);
-            return;
-        }
-        if !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Model file not found: {}", MODEL_TINY);
-            return;
-        }
+        assert!(
+            Path::new(TEST_AUDIO_3S).is_file(),
+            "Audio file not found: {TEST_AUDIO_3S}"
+        );
+        assert!(
+            Path::new(MODEL_TINY).is_file(),
+            "Model file not found: {MODEL_TINY}"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =
@@ -1121,15 +1130,16 @@ mod integration_tests {
     /// whisper.apr beam search produces results closer to ground truth than greedy.
     /// Ground truth: "The birch can use lid on the smooth pipe." (whisper.cpp beam=5)
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_3s_beam_search_parity() {
-        if !Path::new(TEST_AUDIO_3S).exists() {
-            eprintln!("SKIP: Audio file not found: {}", TEST_AUDIO_3S);
-            return;
-        }
-        if !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Model file not found: {}", MODEL_TINY);
-            return;
-        }
+        assert!(
+            Path::new(TEST_AUDIO_3S).is_file(),
+            "Audio file not found: {TEST_AUDIO_3S}"
+        );
+        assert!(
+            Path::new(MODEL_TINY).is_file(),
+            "Model file not found: {MODEL_TINY}"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =
@@ -1188,15 +1198,16 @@ mod integration_tests {
     /// Validates multi-segment decoding, longer context window, and cross-attention
     /// over extended audio. This is the most demanding parity test.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_full_speech_parity() {
-        if !Path::new(TEST_AUDIO_FULL).exists() {
-            eprintln!("SKIP: Audio file not found: {}", TEST_AUDIO_FULL);
-            return;
-        }
-        if !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Model file not found: {}", MODEL_TINY);
-            return;
-        }
+        assert!(
+            Path::new(TEST_AUDIO_FULL).is_file(),
+            "Audio file not found: {TEST_AUDIO_FULL}"
+        );
+        assert!(
+            Path::new(MODEL_TINY).is_file(),
+            "Model file not found: {MODEL_TINY}"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =
@@ -1258,16 +1269,17 @@ mod integration_tests {
 
     /// WAPR-PARITY-003-C: Silence should produce empty or near-empty output
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_silence_no_hallucination() {
         let silence_path = "demos/test-audio/silence-5s.wav";
-        if !Path::new(silence_path).exists() {
-            eprintln!("SKIP: Silence file not found: {}", silence_path);
-            return;
-        }
-        if !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Model file not found: {}", MODEL_TINY);
-            return;
-        }
+        assert!(
+            Path::new(silence_path).is_file(),
+            "Silence file not found: {silence_path}"
+        );
+        assert!(
+            Path::new(MODEL_TINY).is_file(),
+            "Model file not found: {MODEL_TINY}"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =
@@ -1305,15 +1317,16 @@ mod integration_tests {
     /// produce the same number of tokens. This tests that cross-attention
     /// actually attends to the audio content.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_token_count_scales_with_duration() {
-        if !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Model file not found: {}", MODEL_TINY);
-            return;
-        }
-        if !Path::new(TEST_AUDIO_1_5S).exists() || !Path::new(TEST_AUDIO_3S).exists() {
-            eprintln!("SKIP: Audio files not found");
-            return;
-        }
+        assert!(
+            Path::new(MODEL_TINY).is_file(),
+            "Model file not found: {MODEL_TINY}"
+        );
+        assert!(
+            Path::new(TEST_AUDIO_1_5S).is_file() && Path::new(TEST_AUDIO_3S).is_file(),
+            "Audio files not found: {TEST_AUDIO_1_5S}, {TEST_AUDIO_3S}"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =
@@ -1359,14 +1372,15 @@ mod integration_tests {
     /// rankings. Compares against whisper.cpp greedy token sequence to identify
     /// divergence points and measure logit gaps.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_token_level_parity_diagnostic() {
         use whisper_apr::inference::WhisperTokenSuppressor;
         use whisper_apr::tokenizer::special_tokens;
 
-        if !Path::new(TEST_AUDIO_3S).exists() || !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Audio or model file not found");
-            return;
-        }
+        assert!(
+            Path::new(TEST_AUDIO_3S).is_file() && Path::new(MODEL_TINY).is_file(),
+            "Audio ({TEST_AUDIO_3S}) or model ({MODEL_TINY}) file not found"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =
@@ -1448,19 +1462,19 @@ mod integration_tests {
     /// Compares int8 model output against f32 ground truth. Validates that
     /// realizar's quantization preserves accuracy.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny-int8.apr)"]
     fn test_int8_quantization_parity() {
         let audio_path = TEST_AUDIO_1_5S;
         let int8_model_path = MODEL_TINY_INT8;
 
-        if !std::path::Path::new(audio_path).exists() {
-            eprintln!("SKIP: Audio file not found: {}", audio_path);
-            return;
-        }
-
-        if !std::path::Path::new(int8_model_path).exists() {
-            eprintln!("SKIP: Int8 model not found: {}", int8_model_path);
-            return;
-        }
+        assert!(
+            std::path::Path::new(audio_path).is_file(),
+            "Audio file not found: {audio_path}"
+        );
+        assert!(
+            std::path::Path::new(int8_model_path).is_file(),
+            "Int8 model not found: {int8_model_path}"
+        );
 
         let model_bytes = std::fs::read(int8_model_path).expect("Failed to read int8 model");
         let whisper = whisper_apr::WhisperApr::load_from_apr(&model_bytes)
@@ -1511,15 +1525,16 @@ mod integration_tests {
     /// the top-1 ranking only when candidates are close (gap < 1.5 logits).
     /// This is expected behavior for cross-precision inference, not a bug.
     #[test]
+    #[ignore = "Requires local APR model file (models/whisper-tiny.apr)"]
     fn test_layer_trace_divergence_localization() {
         use whisper_apr::inference::WhisperTokenSuppressor;
         use whisper_apr::model::DecoderKVCache;
         use whisper_apr::tokenizer::special_tokens;
 
-        if !Path::new(TEST_AUDIO_3S).exists() || !Path::new(MODEL_TINY).exists() {
-            eprintln!("SKIP: Audio or model file not found");
-            return;
-        }
+        assert!(
+            Path::new(TEST_AUDIO_3S).is_file() && Path::new(MODEL_TINY).is_file(),
+            "Audio ({TEST_AUDIO_3S}) or model ({MODEL_TINY}) file not found"
+        );
 
         let model_bytes = std::fs::read(MODEL_TINY).expect("Failed to read model");
         let whisper =

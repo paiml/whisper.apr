@@ -1,7 +1,5 @@
 //! Moonshine End-to-End Numerical Parity Tests (WAPR-MOONSHINE-012)
-#![cfg(any())]
 #![allow(missing_docs)]
-//! Moonshine End-to-End Numerical Parity Tests (WAPR-MOONSHINE-012)
 #![cfg(feature = "integration-tests")]
 #![allow(clippy::expect_used)]
 //!
@@ -39,13 +37,12 @@ fn load_wav_samples(path: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Load Moonshine model and audio, returning None if not available
+/// Load Moonshine model, panicking if the model file is missing
 fn load_moonshine_model() -> Option<whisper_apr::WhisperApr> {
-    if !Path::new(MODEL_MOONSHINE_TINY).exists() {
-        eprintln!("SKIP: Moonshine model not found: {}", MODEL_MOONSHINE_TINY);
-        eprintln!("  To enable: download and convert moonshine-tiny SafeTensors to APR");
-        return None;
-    }
+    assert!(
+        Path::new(MODEL_MOONSHINE_TINY).is_file(),
+        "Moonshine model not found: {MODEL_MOONSHINE_TINY} (download and convert moonshine-tiny SafeTensors to APR)"
+    );
 
     let model_bytes = std::fs::read(MODEL_MOONSHINE_TINY).expect("Failed to read Moonshine model");
     let whisper = whisper_apr::WhisperApr::load_from_apr(&model_bytes)
@@ -53,12 +50,12 @@ fn load_moonshine_model() -> Option<whisper_apr::WhisperApr> {
     Some(whisper)
 }
 
-/// Load model + audio helper
+/// Load model + audio helper, panicking if audio or model is missing
 fn load_model_and_audio(audio_path: &str) -> Option<(whisper_apr::WhisperApr, Vec<f32>)> {
-    if !Path::new(audio_path).exists() {
-        eprintln!("SKIP: Audio file not found: {audio_path}");
-        return None;
-    }
+    assert!(
+        Path::new(audio_path).is_file(),
+        "Audio file not found: {audio_path}"
+    );
 
     let model = load_moonshine_model()?;
     let samples = load_wav_samples(audio_path);

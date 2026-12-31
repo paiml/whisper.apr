@@ -1,5 +1,4 @@
 //! Integration test: Transcription produces meaningful text
-#![cfg(any())]
 #![allow(missing_docs)]
 #![cfg(feature = "integration-tests")]
 //!
@@ -16,13 +15,15 @@
 //! 3. Output contains only repeated single character
 //! 4. Output length < 5 characters for 1.5s of speech
 
+use aprender::format::dequant_ext::AprV2DequantExt;
 use whisper_apr::{TranscribeOptions, WhisperApr};
 
 /// Test that transcription produces meaningful text, not garbage
 ///
 /// NOTE: This test requires vocabulary to be embedded in the APR file.
 /// If no vocabulary is present, the test will skip.
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_transcription_produces_meaningful_text() {
     // Use whisper-tiny-fb.apr which has correct weights
     let model_path = if std::path::Path::new("models/whisper-tiny-fb.apr").exists() {
@@ -32,30 +33,26 @@ fn test_transcription_produces_meaningful_text() {
     } else {
         "models/whisper-tiny-int8.apr"
     };
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: no model found");
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
     println!("Using model: {}", model_path);
 
     // Check if vocabulary is embedded in APR file
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
-    let reader =
-        whisper_apr::format::AprReader::new(model_bytes.clone()).expect("Failed to parse APR");
-    if !reader.has_vocabulary() {
-        eprintln!("Skipping test: APR file has no vocabulary embedded. Token generation verified in test_encoder_produces_meaningful_output.");
-        return;
-    }
-
-    // Load model
     let model = WhisperApr::load_from_apr(&model_bytes).expect("Failed to load model");
+    assert!(
+        model.tokenizer().vocab_size() > 0,
+        "APR model must have vocabulary embedded"
+    );
 
     // Load test audio
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Skipping test: audio not found at {}", audio_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let audio_bytes = std::fs::read(audio_path).expect("Failed to read audio");
     let samples: Vec<f32> = audio_bytes[44..]
@@ -127,14 +124,15 @@ fn test_transcription_produces_meaningful_text() {
 ///
 /// If cross-attention weights are zero, the decoder cannot attend to
 /// encoder outputs, resulting in garbage transcription.
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_cross_attention_weights_loaded() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -189,14 +187,15 @@ fn test_cross_attention_weights_loaded() {
 /// NOTE: `decoder.generate()` does NOT apply token suppression (that's done in `WhisperApr::decode()`).
 /// Without suppression, the model may repeat special tokens like TRANSCRIBE (50358).
 /// This is expected behavior - the test verifies generation doesn't hang.
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_decoder_generates_tokens_quickly() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -249,62 +248,62 @@ fn test_decoder_generates_tokens_quickly() {
 }
 
 /// List all tensor names in APR file for debugging
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_list_tensor_names() {
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
-    let reader = whisper_apr::format::AprReader::new(model_bytes).expect("parse apr");
+    let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
 
     println!("Tensor names in APR file:");
-    for (i, tensor) in reader.tensors.iter().enumerate() {
-        println!("  {}: {} {:?}", i, tensor.name, tensor.shape);
+    for (i, name) in reader.tensor_names().iter().enumerate() {
+        println!("  {}: {}", i, name);
     }
 }
 
 /// Test APR file has vocabulary embedded
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_apr_has_vocabulary() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
-    let reader = whisper_apr::format::AprReader::new(model_bytes).expect("Failed to parse APR");
+    let reader =
+        whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("Failed to parse APR");
+    let model = WhisperApr::load_from_apr(&model_bytes).expect("Failed to load model");
+    let tokenizer = model.tokenizer();
 
-    println!("APR has vocab: {}", reader.has_vocabulary());
-    if reader.has_vocabulary() {
-        if let Some(vocab) = reader.read_vocabulary::<Vec<String>>() {
-            println!("Vocab size: {}", vocab.len());
+    println!("Vocab size: {}", tokenizer.vocab_size());
 
-            // Print what key tokens decode to
-            println!("Token mappings:");
-            for token_id in [
-                11, 13, 60, 257, 264, 281, 286, 291, 293, 295, 309, 359, 393, 407, 440, 485, 503,
-                542, 550, 764, 779, 1904, 1936, 2159, 3549, 5255, 9009, 50257,
-            ] {
-                if let Some(bytes) = vocab.get_bytes(token_id) {
-                    let text = String::from_utf8_lossy(bytes);
-                    println!("  Token {}: {:?} -> \"{}\"", token_id, bytes, text);
-                }
-            }
-        } else {
-            println!("Failed to read vocab");
+    // Print what key tokens decode to
+    println!("Token mappings:");
+    for token_id in [
+        11, 13, 60, 257, 264, 281, 286, 291, 293, 295, 309, 359, 393, 407, 440, 485, 503, 542, 550,
+        764, 779, 1904, 1936, 2159, 3549, 5255, 9009, 50257,
+    ] {
+        if let Ok(text) = tokenizer.decode(&[token_id]) {
+            println!("  Token {}: \"{}\"", token_id, text);
         }
     }
 
-    // Check header
-    println!("Header n_vocab: {}", reader.header.n_vocab);
+    // Check header config
+    let config = whisper_apr::format::metadata_to_model_config(reader.metadata());
+    println!("Header n_vocab: {}", config.n_vocab);
 }
 
 /// Test encoder produces non-trivial output for real audio
 /// Compare batch forward() vs incremental forward_one() to find the bug
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_batch_vs_incremental_logits() {
     // Try fp32 model first, fall back to int8
     let model_path = if std::path::Path::new("models/whisper-tiny.apr").exists() {
@@ -314,13 +313,15 @@ fn test_batch_vs_incremental_logits() {
     };
     println!("Using model: {}", model_path);
     let model_path = model_path;
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load");
@@ -391,21 +392,22 @@ fn test_batch_vs_incremental_logits() {
     );
 }
 
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_encoder_produces_meaningful_output() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Skip if audio not available
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Skipping test: audio not found at {}", audio_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -520,14 +522,15 @@ fn test_encoder_produces_meaningful_output() {
 }
 
 /// Test that logits vary across vocabulary (not dominated by single token)
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_logits_vary_across_vocabulary() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -581,14 +584,15 @@ fn test_logits_vary_across_vocabulary() {
 ///
 /// This verifies that the cross-attention mechanism is actually working: the decoder
 /// should produce different outputs when attending to different encoder states.
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_cross_attention_forward_varies_with_encoder() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -644,12 +648,14 @@ fn test_cross_attention_forward_varies_with_encoder() {
 /// Test that token embeddings vary across different tokens
 ///
 /// If all tokens embed to the same vector, the model can't distinguish them.
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_token_embeddings_vary() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -699,12 +705,14 @@ fn test_token_embeddings_vary() {
 }
 
 /// Test that positional embeddings vary across positions
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_positional_embeddings_vary() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -759,7 +767,8 @@ fn test_positional_embeddings_vary() {
 /// This test verifies the model doesn't get stuck in a repetition loop.
 /// If the model produces the same token repeatedly, something is wrong
 /// with cross-attention or KV cache state.
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_decoder_produces_varied_output() {
     // Try f32 model first (more accurate), fall back to int8
     let model_path = if std::path::Path::new("models/whisper-tiny.apr").exists() {
@@ -767,14 +776,16 @@ fn test_decoder_produces_varied_output() {
     } else {
         "models/whisper-tiny-int8.apr"
     };
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -889,23 +900,25 @@ fn test_decoder_produces_varied_output() {
 }
 
 /// Test what token 3549 decodes to and verify special tokens
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_token_3549_identity() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
-    let reader = whisper_apr::format::AprReader::new(model_bytes.clone()).expect("parse apr");
+    let model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
+    let tokenizer = model.tokenizer();
 
-    if let Some(vocab) = reader.read_vocabulary::<Vec<String>>() {
-        println!("Vocabulary size: {}", vocab.len());
+    if tokenizer.vocab_size() > 0 {
+        println!("Vocabulary size: {}", tokenizer.vocab_size());
 
         // Check token 3549
-        if let Some(bytes) = vocab.get_bytes(3549) {
-            let text = String::from_utf8_lossy(bytes);
-            println!("Token 3549: {:?} -> '{}'", bytes, text);
+        if let Ok(text) = tokenizer.decode(&[3549]) {
+            println!("Token 3549: '{}'", text);
         } else {
             println!("Token 3549 NOT FOUND in vocabulary");
         }
@@ -913,8 +926,7 @@ fn test_token_3549_identity() {
         // Check ALL special tokens (50256-50365 range)
         println!("\n=== SPECIAL TOKENS ===");
         for token_id in 50254..50270 {
-            if let Some(bytes) = vocab.get_bytes(token_id) {
-                let text = String::from_utf8_lossy(bytes);
+            if let Ok(text) = tokenizer.decode(&[token_id]) {
                 println!("Token {}: '{}'", token_id, text);
             } else {
                 println!("Token {}: NOT FOUND", token_id);
@@ -942,19 +954,21 @@ fn test_token_3549_identity() {
 }
 
 /// Test token embedding statistics
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_token_embedding_stats() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
-    let reader = whisper_apr::format::AprReader::new(model_bytes.clone()).expect("parse apr");
+    let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
 
     // Check token embedding weights
-    match reader.load_tensor("decoder.token_embedding") {
-        Ok(te) => {
+    match reader.get_tensor_as_f32("decoder.token_embedding") {
+        Some(te) => {
             let n_vocab = 51865;
             let d_model = 384;
             println!(
@@ -987,19 +1001,21 @@ fn test_token_embedding_stats() {
                 mean, nonzero, d_model
             );
         }
-        Err(e) => {
-            println!("MISSING: decoder.token_embedding - {:?}", e);
+        None => {
+            println!("MISSING: decoder.token_embedding");
         }
     }
 }
 
 /// Diagnostic test to verify cross-attention varies with encoder output
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_cross_attention_varies_with_encoder() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -1055,17 +1071,20 @@ fn test_cross_attention_varies_with_encoder() {
 }
 
 /// Diagnostic test to check encoder output statistics
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_encoder_output_stats() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -1148,15 +1167,17 @@ fn test_encoder_output_stats() {
 }
 
 /// Diagnostic test to check cross-attention weight statistics
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_cross_attention_weight_stats() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
-    let reader = whisper_apr::format::AprReader::new(model_bytes.clone()).expect("parse apr");
+    let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
 
     // Check cross-attention weights for layer 0
     let prefixes = [
@@ -1167,8 +1188,8 @@ fn test_cross_attention_weight_stats() {
     ];
 
     for prefix in prefixes {
-        match reader.load_tensor(prefix) {
-            Ok(w) => {
+        match reader.get_tensor_as_f32(prefix) {
+            Some(w) => {
                 let min = w
                     .iter()
                     .cloned()
@@ -1198,8 +1219,8 @@ fn test_cross_attention_weight_stats() {
                     prefix
                 );
             }
-            Err(e) => {
-                println!("MISSING: {} - {:?}", prefix, e);
+            None => {
+                println!("MISSING: {}", prefix);
             }
         }
     }
@@ -1213,12 +1234,12 @@ fn test_cross_attention_weight_stats() {
     ];
 
     for prefix in bias_prefixes {
-        match reader.load_tensor(prefix) {
-            Ok(b) => {
+        match reader.get_tensor_as_f32(prefix) {
+            Some(b) => {
                 let nonzero = b.iter().filter(|&&x: &&f32| x.abs() > 1e-8).count();
                 println!("{}: len={}, nonzero={}", prefix, b.len(), nonzero);
             }
-            Err(_) => {
+            None => {
                 println!("MISSING (expected for K): {}", prefix);
             }
         }
@@ -1232,30 +1253,29 @@ fn test_cross_attention_weight_stats() {
 ///
 /// IGNORED: Model hallucination issue - produces repetitive output instead of
 /// meaningful transcription. See WAPR-MODEL-QUALITY for tracking.
-//#[test]
+#[test]
 #[ignore = "model hallucination: repetitive output instead of transcription (WAPR-MODEL-QUALITY)"]
 fn test_transcription_matches_reference() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Check if vocabulary is embedded in APR file
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
-    let reader =
-        whisper_apr::format::AprReader::new(model_bytes.clone()).expect("Failed to parse APR");
-    if !reader.has_vocabulary() {
-        eprintln!("Skipping test: APR file has no vocabulary embedded.");
-        return;
-    }
-
     let model = WhisperApr::load_from_apr(&model_bytes).expect("Failed to load model");
+    assert!(
+        model.tokenizer().vocab_size() > 0,
+        "APR model must have vocabulary embedded"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let audio_bytes = std::fs::read(audio_path).expect("Failed to read audio");
     let samples: Vec<f32> = audio_bytes[44..]
@@ -1292,17 +1312,20 @@ fn test_transcription_matches_reference() {
 
 /// Diagnostic test to trace hidden state magnitudes through decoder layers
 /// This helps identify where logit magnitude growth occurs
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_decoder_hidden_state_trace() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -1436,19 +1459,21 @@ fn test_decoder_hidden_state_trace() {
 }
 
 /// Diagnostic test to check layer norm weight scale
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_layernorm_scale_debug() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
-    let reader = whisper_apr::format::AprReader::new(model_bytes).expect("parse apr");
+    let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
 
     // Check decoder layer norm weight
     let ln_weight = reader
-        .load_tensor("decoder.layer_norm.weight")
+        .get_tensor_as_f32("decoder.layer_norm.weight")
         .expect("load ln weight");
     println!("decoder.layer_norm.weight: {} elements", ln_weight.len());
     println!("  first 10: {:?}", &ln_weight[..10.min(ln_weight.len())]);
@@ -1459,7 +1484,7 @@ fn test_layernorm_scale_debug() {
 
     // Also check a block's layer norm for comparison
     let ln1_weight = reader
-        .load_tensor("decoder.layers.0.self_attn_layer_norm.weight")
+        .get_tensor_as_f32("decoder.layers.0.self_attn_layer_norm.weight")
         .expect("load ln1 weight");
     println!("\ndecoder.layers.0.self_attn_layer_norm.weight:");
     println!("  first 10: {:?}", &ln1_weight[..10.min(ln1_weight.len())]);
@@ -1477,18 +1502,20 @@ fn test_layernorm_scale_debug() {
 }
 
 /// Test with f32 model to compare with int8
-//#[test]
+#[test]
+#[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_f32_model_generation() {
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        println!("Skipping: f32 model not found");
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
