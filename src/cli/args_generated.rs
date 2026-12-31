@@ -1262,6 +1262,10 @@ pub struct ScoreArgs {
     /// What the reference is; required with --reference or --set
     #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
+
+    /// Baseline JSON report from a prior `score --json` run; exits non-zero if WER regresses
+    #[arg(long, requires = "reference_kind")]
+    pub baseline: Option<PathBuf>,
 }
 
 /// Arguments for diagnose command

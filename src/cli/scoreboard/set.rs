@@ -50,12 +50,16 @@ pub(super) fn run_set_to(
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
     let rows = score_list(list)?;
+    let (errors, words) = pooled(&rows);
+    let current_wer = wer_percent(errors.total(), words);
     if global.json {
         let report = report::set_report(kind, &rows)?;
         writeln!(out, "{report}")?;
+        if let Some(base) = args.baseline.as_deref() {
+            super::baseline::check_baseline(base, kind, current_wer)?;
+        }
         return Ok(CommandResult::success(report));
     }
-    let (errors, words) = pooled(&rows);
     let run_in = run_file(&rows, errors.longest_lost_run)
         .map_or_else(String::new, |name| format!(" in {name}"));
     for row in &rows {
@@ -69,6 +73,9 @@ pub(super) fn run_set_to(
     let range = range_text(&rows);
     let line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
     writeln!(out, "{line}")?;
+    if let Some(base) = args.baseline.as_deref() {
+        super::baseline::check_baseline(base, kind, current_wer)?;
+    }
     Ok(CommandResult::success(line))
 }
 
