@@ -218,26 +218,31 @@ impl Int4LinearBlock {
         }
         let row_bytes = self.in_dim.div_ceil(2);
         let groups_per_row = self.in_dim.div_ceil(self.group_size);
-        let mut output = Vec::with_capacity(self.out_dim);
-        for row_idx in 0..self.out_dim {
+        let expected_packed = self.out_dim.checked_mul(row_bytes);
+        let expected_scales = self.out_dim.checked_mul(groups_per_row);
+        if expected_packed != Some(self.packed_weights.len())
+            || expected_scales != Some(self.scales.len())
+        {
+            return Err("packed weight or scale slice out of bounds");
+        }
+        let compute_row = |row_idx: usize| -> f32 {
             let b_start = row_idx * row_bytes;
             let s_start = row_idx * groups_per_row;
-            let row_packed = self
-                .packed_weights
-                .get(b_start..b_start + row_bytes)
-                .ok_or("packed weight slice out of bounds")?;
-            let row_scales = self
-                .scales
-                .get(s_start..s_start + groups_per_row)
-                .ok_or("scale slice out of bounds")?;
+            let row_packed = &self.packed_weights[b_start..b_start + row_bytes];
+            let row_scales = &self.scales[s_start..s_start + groups_per_row];
             let base = self
                 .bias
                 .as_ref()
                 .and_then(|vec| vec.get(row_idx).copied())
                 .unwrap_or(0.0);
-            output.push(base + row_dot(row_packed, row_scales, input, self.group_size));
+            base + row_dot(row_packed, row_scales, input, self.group_size)
+        };
+        #[cfg(feature = "parallel")]
+        if self.out_dim >= 512 {
+            use rayon::prelude::*;
+            return Ok((0..self.out_dim).into_par_iter().map(compute_row).collect());
         }
-        Ok(output)
+        Ok((0..self.out_dim).map(compute_row).collect())
     }
 
     /// Total heap bytes for packed nibbles, per-group scales, and optional bias.
@@ -265,6 +270,132 @@ impl Int4LinearBlock {
     pub const fn group_size(&self) -> usize {
         self.group_size
     }
+
+    /// Optional bias vector (`[out_dim]`).
+    #[must_use]
+    pub fn bias_slice(&self) -> Option<&[f32]> {
+        self.bias.as_deref()
+    }
+
+    /// Dequantize packed INT4 weights into row-major IEEE-754 FP16 bits (`[out_dim, in_dim]`).
+    ///
+    /// # Errors
+    /// Returns an error if dimensions are zero, size overflows, or packed/scale slices do not
+    /// match `(out_dim, in_dim, group_size)`.
+    pub fn dequantize_to_f16(&self) -> Result<Vec<u16>, &'static str> {
+        if self.in_dim == 0 || self.out_dim == 0 || self.group_size == 0 {
+            return Err("invalid zero dimension or group_size in INT4 block");
+        }
+        let total_elems = self
+            .out_dim
+            .checked_mul(self.in_dim)
+            .ok_or("dequantize_to_f16 output size overflow")?;
+        let row_bytes = self.in_dim.div_ceil(2);
+        let groups_per_row = self.in_dim.div_ceil(self.group_size);
+        let expected_packed = self.out_dim.checked_mul(row_bytes);
+        let expected_scales = self.out_dim.checked_mul(groups_per_row);
+        if expected_packed != Some(self.packed_weights.len())
+            || expected_scales != Some(self.scales.len())
+        {
+            return Err("packed weight or scale slice out of bounds");
+        }
+        let in_dim = self.in_dim;
+        let group_size = self.group_size;
+        let packed = &self.packed_weights;
+        let scales = &self.scales;
+        let mut out = vec![0_u16; total_elems];
+
+        let deq_row = |row_idx: usize, dst: &mut [u16]| {
+            let row_packed = &packed[row_idx * row_bytes..(row_idx + 1) * row_bytes];
+            let row_scales = &scales[row_idx * groups_per_row..(row_idx + 1) * groups_per_row];
+            for (g, &scale) in row_scales.iter().enumerate() {
+                let start = g * group_size;
+                let end = (start + group_size).min(in_dim);
+                if scale == 0.0 {
+                    continue;
+                }
+                for (offset, slot) in dst[start..end].iter_mut().enumerate() {
+                    let col = start + offset;
+                    let byte = row_packed[col / 2];
+                    let nibble = if col % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                    *slot = f32_to_f16(NIBBLE_LUT[nibble as usize] * scale);
+                }
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(in_dim)
+                .enumerate()
+                .for_each(|(row_idx, dst)| deq_row(row_idx, dst));
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            for (row_idx, dst) in out.chunks_exact_mut(in_dim).enumerate() {
+                deq_row(row_idx, dst);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Convert an `f32` value to IEEE-754 binary16 bits (round-to-nearest-even),
+/// clamping finite magnitudes above `65504.0` to `±65504.0` to avoid FP16 Inf.
+#[must_use]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        return sign | if mant != 0 { 0x7E00 } else { 0x7C00 };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7BFF;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        return f32_subnormal_to_f16(sign, unbiased, mant);
+    }
+    f32_normal_to_f16(sign, unbiased, mant)
+}
+
+#[inline]
+fn f32_subnormal_to_f16(sign: u16, unbiased: i32, mant: u32) -> u16 {
+    let full_mant = mant | 0x0080_0000;
+    let shift = (-14 - unbiased + 13) as u32;
+    let half = 1_u32 << (shift - 1);
+    let rem = full_mant & ((1_u32 << shift) - 1);
+    let mut q = full_mant >> shift;
+    if rem > half || (rem == half && (q & 1) != 0) {
+        q += 1;
+    }
+    sign | (q as u16)
+}
+
+#[inline]
+fn f32_normal_to_f16(sign: u16, unbiased: i32, mant: u32) -> u16 {
+    let h_exp = (unbiased + 15) as u32;
+    let rem = mant & 0x1FFF;
+    let mut h_mant = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+        h_mant += 1;
+    }
+    if h_mant == 0x0400 {
+        let next_exp = h_exp + 1;
+        return sign
+            | if next_exp >= 31 {
+                0x7BFF
+            } else {
+                (next_exp as u16) << 10
+            };
+    }
+    sign | ((h_exp as u16) << 10) | (h_mant as u16)
 }
 
 fn validate_bias(bias: Option<&[f32]>, out_dim: usize) -> Result<Option<Vec<f32>>, &'static str> {
@@ -466,5 +597,93 @@ mod tiled_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn f32_to_f16_matches_ieee754_vectors_and_clamps_overflow() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f32_to_f16(1.0), 0x3C00);
+        assert_eq!(f32_to_f16(-2.0), 0xC000);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(65504.0), 0x7BFF);
+        assert_eq!(f32_to_f16(-65504.0), 0xFBFF);
+        assert_eq!(f32_to_f16(100_000.0), 0x7BFF);
+        assert_eq!(f32_to_f16(-100_000.0), 0xFBFF);
+        assert_eq!(f32_to_f16(65520.0), 0x7BFF);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-24)), 0x0001);
+        // Exponent -25: exact 2^-25 is tie between 0 and 2^-24 -> rounds to even (0x0000);
+        // strictly above 2^-25 rounds up to smallest FP16 subnormal (0x0001 / 0x8001).
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25) * 1.0001), 0x0001);
+        assert_eq!(f32_to_f16(-2.0_f32.powi(-25) * 1.0001), 0x8001);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-26)), 0x0000);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
+        assert_ne!(f32_to_f16(f32::NAN) & 0x03FF, 0);
+    }
+
+    fn f16_bits_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits & 0x8000) << 16;
+        let exp = u32::from((bits >> 10) & 0x1F);
+        let mant = u32::from(bits & 0x03FF);
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let val = (mant as f32) * 2.0_f32.powi(-24);
+            return if sign != 0 { -val } else { val };
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+        }
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+    #[test]
+    fn dequantize_to_f16_matches_int4_matvec() {
+        let (out_dim, in_dim) = (9, 64);
+        let weights: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.09)
+            .collect();
+        let bias: Vec<f32> = (0..out_dim).map(|i| i as f32 * 0.02).collect();
+        let block = Int4LinearBlock::from_f32(&weights, Some(&bias), out_dim, in_dim, 32)
+            .expect("from_f32");
+        assert_eq!(block.bias_slice(), Some(bias.as_slice()));
+
+        let f16_w = block.dequantize_to_f16().expect("dequantize_to_f16");
+        assert_eq!(f16_w.len(), out_dim * in_dim);
+
+        let inp: Vec<f32> = (0..in_dim).map(|i| (i as f32 - 32.0) * 0.05).collect();
+        let expected = block.matvec(&inp).expect("matvec");
+        for o in 0..out_dim {
+            let mut acc = bias[o];
+            for k in 0..in_dim {
+                acc += f16_bits_to_f32(f16_w[o * in_dim + k]) * inp[k];
+            }
+            let diff = (acc - expected[o]).abs();
+            assert!(diff < 1e-2, "row={o} diff={diff}");
+        }
+
+        // Malformed / zero-dim / truncated blocks must return Err rather than panicking.
+        let zero_in = Int4LinearBlock {
+            packed_weights: Vec::new(),
+            scales: Vec::new(),
+            bias: None,
+            out_dim: 4,
+            in_dim: 0,
+            group_size: 32,
+        };
+        assert!(zero_in.dequantize_to_f16().is_err());
+
+        let truncated = Int4LinearBlock {
+            packed_weights: vec![0; 2],
+            scales: vec![1.0; 2],
+            bias: None,
+            out_dim: 4,
+            in_dim: 32,
+            group_size: 32,
+        };
+        assert!(truncated.dequantize_to_f16().is_err());
     }
 }

@@ -2,6 +2,8 @@
 
 pub mod block;
 pub mod conv_subsampling;
+#[cfg(feature = "cuda")]
+pub mod cuda;
 pub mod weights;
 
 pub use block::FastConformerBlock;
@@ -177,6 +179,35 @@ impl FastConformerEncoder {
     #[must_use]
     pub const fn config(&self) -> FastConformerConfig {
         self.config
+    }
+
+    /// Total FP16 weight bytes and largest single projection size (in bytes) uploaded
+    /// to GPU for this encoder's linear layers.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn fp16_weight_bytes_and_max(&self) -> (u64, u64) {
+        let (mut total, mut max_layer) = self.subsampling.fp16_weight_bytes_and_max();
+        for layer in &self.layers {
+            let (lt, lm) = layer.fp16_weight_bytes_and_max();
+            total = total.saturating_add(lt);
+            max_layer = max_layer.max(lm);
+        }
+        (total, max_layer)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) const fn subsampling(&self) -> &ConvSubsampling8x {
+        &self.subsampling
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn layers(&self) -> &[FastConformerBlock] {
+        &self.layers
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) const fn final_norm(&self) -> Option<&NormParams> {
+        self.final_norm.as_ref()
     }
 
     /// Encode `[n_frames, n_mels]` mel frames into `(hidden, out_frames)` (`# Errors`: bad shape/NaN).

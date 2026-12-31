@@ -42,6 +42,24 @@ impl FeedForward {
         }
         self.down_proj.apply(&hidden)
     }
+
+    #[cfg(feature = "cuda")]
+    fn forward_with_linear<F>(
+        &self,
+        input: &[f32],
+        up_idx: usize,
+        down_idx: usize,
+        linear_fn: &mut F,
+    ) -> Result<Vec<f32>, String>
+    where
+        F: FnMut(usize, &[f32]) -> Result<Vec<f32>, String>,
+    {
+        let mut hidden = linear_fn(up_idx, &self.norm.apply(input))?;
+        for val in &mut hidden {
+            *val = silu(*val);
+        }
+        linear_fn(down_idx, &hidden)
+    }
 }
 
 /// Sinusoidal Transformer-XL relative position encodings for offsets `-(n-1)..=(n-1)`.
@@ -122,6 +140,37 @@ impl SelfAttention {
         let normed = self.norm.apply(input);
         let qkv = [0, 1, 2].map(|idx| self.qkv_out[idx].apply(&normed));
         let pos_proj = self.pos_proj.apply(&rel_pos_sinusoidal(n_frames, dim));
+        let context = self.compute_context(&qkv, &pos_proj, n_frames, dim);
+        self.qkv_out[3].apply(&context)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn forward_with_linear<F>(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        dim: usize,
+        linear_fn: &mut F,
+    ) -> Result<Vec<f32>, String>
+    where
+        F: FnMut(usize, &[f32]) -> Result<Vec<f32>, String>,
+    {
+        let normed = self.norm.apply(input);
+        let q = linear_fn(2, &normed)?;
+        let k = linear_fn(3, &normed)?;
+        let v = linear_fn(4, &normed)?;
+        let pos_proj = linear_fn(5, &rel_pos_sinusoidal(n_frames, dim))?;
+        let context = self.compute_context(&[q, k, v], &pos_proj, n_frames, dim);
+        linear_fn(6, &context)
+    }
+
+    fn compute_context(
+        &self,
+        qkv: &[Vec<f32>; 3],
+        pos_proj: &[f32],
+        n_frames: usize,
+        dim: usize,
+    ) -> Vec<f32> {
         let head_dim = dim / self.n_heads;
         let mut context = vec![0.0_f32; n_frames * dim];
         #[cfg(feature = "parallel")]
@@ -139,8 +188,8 @@ impl SelfAttention {
                     let mut scores = vec![0.0_f32; n_frames];
                     for q_idx in 0..n_frames {
                         attend_query_head(
-                            &qkv,
-                            &pos_proj,
+                            qkv,
+                            pos_proj,
                             biases,
                             &mut h_ctx[q_idx * head_dim..(q_idx + 1) * head_dim],
                             &mut scores,
@@ -157,7 +206,7 @@ impl SelfAttention {
                     dst.copy_from_slice(&h_ctx[q_idx * head_dim..(q_idx + 1) * head_dim]);
                 }
             }
-            self.qkv_out[3].apply(&context)
+            context
         }
         #[cfg(not(feature = "parallel"))]
         {
@@ -170,8 +219,8 @@ impl SelfAttention {
                 );
                 for q_idx in 0..n_frames {
                     attend_query(
-                        &qkv,
-                        &pos_proj,
+                        qkv,
+                        pos_proj,
                         biases,
                         &mut context,
                         &mut scores,
@@ -179,7 +228,7 @@ impl SelfAttention {
                     );
                 }
             }
-            self.qkv_out[3].apply(&context)
+            context
         }
     }
 }
@@ -385,6 +434,27 @@ impl ConvModule {
 
     fn forward(&self, input: &[f32], n_frames: usize, dim: usize) -> Vec<f32> {
         let expanded = self.pw_in.apply(&self.pre_norm.apply(input));
+        let normed = self.post_pw_in(&expanded, n_frames, dim);
+        self.pw_out.apply(&normed)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn forward_with_linear<F>(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        dim: usize,
+        linear_fn: &mut F,
+    ) -> Result<Vec<f32>, String>
+    where
+        F: FnMut(usize, &[f32]) -> Result<Vec<f32>, String>,
+    {
+        let expanded = linear_fn(7, &self.pre_norm.apply(input))?;
+        let normed = self.post_pw_in(&expanded, n_frames, dim);
+        linear_fn(8, &normed)
+    }
+
+    fn post_pw_in(&self, expanded: &[f32], n_frames: usize, dim: usize) -> Vec<f32> {
         let mut gated = Vec::with_capacity(expanded.len() / 2);
         for frame in expanded.chunks_exact(dim * 2) {
             let (lhs, rhs) = frame.split_at(dim);
@@ -396,7 +466,7 @@ impl ConvModule {
         for val in &mut normed {
             *val = silu(*val);
         }
-        self.pw_out.apply(&normed)
+        normed
     }
 
     fn depthwise_conv1d(&self, input: &[f32], n_frames: usize, dim: usize) -> Vec<f32> {
@@ -503,6 +573,83 @@ impl FastConformerBlock {
         let out = self.final_norm.apply(&hidden);
         if !out.iter().all(|val| val.is_finite()) {
             return Err("non-finite block output");
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn fp16_weight_bytes_and_max(&self) -> (u64, u64) {
+        let sizes = [
+            self.ffn[0].up_proj.fp16_weight_bytes(),
+            self.ffn[0].down_proj.fp16_weight_bytes(),
+            self.attn.qkv_out[0].fp16_weight_bytes(),
+            self.attn.qkv_out[1].fp16_weight_bytes(),
+            self.attn.qkv_out[2].fp16_weight_bytes(),
+            self.attn.pos_proj.fp16_weight_bytes(),
+            self.attn.qkv_out[3].fp16_weight_bytes(),
+            self.conv.pw_in.fp16_weight_bytes(),
+            self.conv.pw_out.fp16_weight_bytes(),
+            self.ffn[1].up_proj.fp16_weight_bytes(),
+            self.ffn[1].down_proj.fp16_weight_bytes(),
+        ];
+        sizes.into_iter().fold((0_u64, 0_u64), |(tot, mx), sz| {
+            (tot.saturating_add(sz), mx.max(sz))
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn linear_layers(&self) -> [&LinearLayer; 11] {
+        [
+            &self.ffn[0].up_proj,
+            &self.ffn[0].down_proj,
+            &self.attn.qkv_out[0],
+            &self.attn.qkv_out[1],
+            &self.attn.qkv_out[2],
+            &self.attn.pos_proj,
+            &self.attn.qkv_out[3],
+            &self.conv.pw_in,
+            &self.conv.pw_out,
+            &self.ffn[1].up_proj,
+            &self.ffn[1].down_proj,
+        ]
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn forward_with_linear<F>(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        mut linear_fn: F,
+    ) -> Result<Vec<f32>, String>
+    where
+        F: FnMut(usize, &[f32]) -> Result<Vec<f32>, String>,
+    {
+        let dim = self.d_model;
+        let expected = n_frames
+            .checked_mul(dim)
+            .ok_or_else(|| "block input length overflow".to_string())?;
+        if n_frames == 0 || input.len() != expected {
+            return Err("block input length must match n_frames * d_model".to_string());
+        }
+        if !input.iter().all(|val| val.is_finite()) {
+            return Err("block input contains non-finite values".to_string());
+        }
+        let mut hidden = Vec::from(input);
+        let ffn0_out = self.ffn[0].forward_with_linear(&hidden, 0, 1, &mut linear_fn)?;
+        add_scaled(&mut hidden, &ffn0_out, 0.5);
+        let attn_out = self
+            .attn
+            .forward_with_linear(&hidden, n_frames, dim, &mut linear_fn)?;
+        add_scaled(&mut hidden, &attn_out, 1.0);
+        let conv_out = self
+            .conv
+            .forward_with_linear(&hidden, n_frames, dim, &mut linear_fn)?;
+        add_scaled(&mut hidden, &conv_out, 1.0);
+        let ffn1_out = self.ffn[1].forward_with_linear(&hidden, 9, 10, &mut linear_fn)?;
+        add_scaled(&mut hidden, &ffn1_out, 0.5);
+        let out = self.final_norm.apply(&hidden);
+        if !out.iter().all(|val| val.is_finite()) {
+            return Err("non-finite block output".to_string());
         }
         Ok(out)
     }

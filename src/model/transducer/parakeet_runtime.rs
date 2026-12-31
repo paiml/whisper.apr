@@ -197,8 +197,82 @@ impl ParakeetTdtModel {
     pub fn transcribe_pcm(
         &self,
         pcm: &[f32],
-        mut hotword_bias: Option<HotwordBiasFn<'_>>,
+        hotword_bias: Option<HotwordBiasFn<'_>>,
     ) -> Result<ParakeetTranscript, &'static str> {
+        let mut backend = CpuParakeetBackend;
+        self.transcribe_pcm_with_backend(pcm, hotword_bias, &mut backend)
+    }
+
+    /// Build a GPU-resident CUDA FastConformer encoder (plus joint `out_proj`) from this model.
+    ///
+    /// # Errors
+    /// Returns an error if CUDA stream/cuBLAS initialization or FP16 VRAM upload fails.
+    #[cfg(feature = "cuda")]
+    pub fn build_cuda_encoder(
+        &self,
+        ctx: &trueno_gpu::driver::CudaContext,
+    ) -> Result<crate::model::fastconformer::cuda::FastConformerCuda, String> {
+        let mut cuda_enc =
+            crate::model::fastconformer::cuda::FastConformerCuda::from_encoder(ctx, &self.encoder)?;
+        cuda_enc.attach_joint_out_proj(ctx, self.joint.out_proj())?;
+        Ok(cuda_enc)
+    }
+
+    /// Run `PCM -> NemoMelExtractor -> bucket -> CUDA FastConformer -> TDT greedy decode (GPU joint out_proj)`.
+    ///
+    /// # Errors
+    /// Returns an error if `pcm` contains non-finite values, or if mel extraction,
+    /// CUDA encoder forward pass, predictor step, joint network, or TDT decoding fails.
+    #[cfg(feature = "cuda")]
+    pub fn transcribe_pcm_cuda(
+        &self,
+        cuda_enc: &mut crate::model::fastconformer::cuda::FastConformerCuda,
+        ctx: &trueno_gpu::driver::CudaContext,
+        pcm: &[f32],
+        hotword_bias: Option<HotwordBiasFn<'_>>,
+    ) -> Result<ParakeetTranscript, String> {
+        let mut backend = CudaParakeetBackend { cuda_enc, ctx };
+        self.transcribe_pcm_with_backend(pcm, hotword_bias, &mut backend)
+    }
+
+    /// Warm up cuBLAS kernels on `cuda_enc` with a single 32-frame zero mel window.
+    ///
+    /// # Errors
+    /// Returns an error if the warmup forward pass fails on GPU.
+    #[cfg(feature = "cuda")]
+    pub fn warmup_cuda_encoder(
+        &self,
+        cuda_enc: &mut crate::model::fastconformer::cuda::FastConformerCuda,
+        ctx: &trueno_gpu::driver::CudaContext,
+    ) -> Result<(), String> {
+        let n_frames = self.bucket_multiple.max(32);
+        let dummy_mel = vec![0.0_f32; n_frames * self.mel_config.n_mels];
+        let _ = cuda_enc.forward(ctx, &self.encoder, &dummy_mel, n_frames)?;
+        Ok(())
+    }
+
+    /// Exact FP16 GPU weight upload bytes `(total_weight_bytes, max_single_layer_bytes)`
+    /// across all uploaded FastConformer linear layers and the TDT joint output projection.
+    #[must_use]
+    pub fn gpu_fp16_weight_bytes(&self) -> (u64, u64) {
+        let (enc_total, enc_max) = self.encoder.fp16_weight_bytes_and_max();
+        let joint_bytes = self.joint.out_proj_fp16_weight_bytes();
+        (
+            enc_total.saturating_add(joint_bytes),
+            enc_max.max(joint_bytes),
+        )
+    }
+
+    fn transcribe_pcm_with_backend<E, B>(
+        &self,
+        pcm: &[f32],
+        mut hotword_bias: Option<HotwordBiasFn<'_>>,
+        backend: &mut B,
+    ) -> Result<ParakeetTranscript, E>
+    where
+        E: From<&'static str>,
+        B: ParakeetBackend<E>,
+    {
         if pcm.is_empty() {
             return Ok(ParakeetTranscript {
                 tokens: Vec::new(),
@@ -208,16 +282,21 @@ impl ParakeetTdtModel {
             });
         }
         if !pcm.iter().all(|val| val.is_finite()) {
-            return Err("pcm contains non-finite values");
+            return Err(E::from("pcm contains non-finite values"));
         }
         let sr = self.mel_config.sample_rate;
         let duration_secs = pcm.len() as f32 / sr as f32;
         if !duration_secs.is_finite() {
-            return Err("audio duration is non-finite");
+            return Err(E::from("audio duration is non-finite"));
         }
         let windows = super::windowing::plan_audio_windows(pcm, sr);
         if windows.len() == 1 {
-            return self.transcribe_single_window(pcm, duration_secs, hotword_bias);
+            return self.transcribe_single_window_with_backend(
+                pcm,
+                duration_secs,
+                hotword_bias,
+                backend,
+            );
         }
         let mut all_tokens = Vec::new();
         let mut total_enc_frames = 0_usize;
@@ -228,9 +307,16 @@ impl ParakeetTdtModel {
             let part = match hotword_bias.as_mut() {
                 Some(cb) => {
                     let mut reborrow = |logits: &mut [f32], emitted: &[u32]| cb(logits, emitted);
-                    self.transcribe_single_window(slice, win_dur, Some(&mut reborrow))?
+                    self.transcribe_single_window_with_backend(
+                        slice,
+                        win_dur,
+                        Some(&mut reborrow),
+                        backend,
+                    )?
                 }
-                None => self.transcribe_single_window(slice, win_dur, None)?,
+                None => {
+                    self.transcribe_single_window_with_backend(slice, win_dur, None, backend)?
+                }
             };
             total_enc_frames = total_enc_frames.saturating_add(part.encoder_frames);
             total_padded_mel = total_padded_mel.saturating_add(part.padded_mel_frames);
@@ -249,13 +335,18 @@ impl ParakeetTdtModel {
         })
     }
 
-    fn transcribe_single_window(
+    fn transcribe_single_window_with_backend<E, B>(
         &self,
         pcm: &[f32],
         duration_secs: f32,
         hotword_bias: Option<HotwordBiasFn<'_>>,
-    ) -> Result<ParakeetTranscript, &'static str> {
-        let (mel_flat, raw_frames) = self.mel_extractor.extract(pcm)?;
+        backend: &mut B,
+    ) -> Result<ParakeetTranscript, E>
+    where
+        E: From<&'static str>,
+        B: ParakeetBackend<E>,
+    {
+        let (mel_flat, raw_frames) = self.mel_extractor.extract(pcm).map_err(E::from)?;
         if raw_frames == 0 {
             return Ok(ParakeetTranscript {
                 tokens: Vec::new(),
@@ -267,23 +358,29 @@ impl ParakeetTdtModel {
         let n_mels = self.mel_config.n_mels;
         let expected_mel = raw_frames
             .checked_mul(n_mels)
-            .ok_or("mel feature length overflow")?;
+            .ok_or_else(|| E::from("mel feature length overflow"))?;
         if mel_flat.len() != expected_mel {
-            return Err("mel feature length mismatch");
+            return Err(E::from("mel feature length mismatch"));
         }
         let mel_rows: Vec<Vec<f32>> = mel_flat.chunks_exact(n_mels).map(<[f32]>::to_vec).collect();
         let padded_rows = bucket_mel_frames(&mel_rows, self.bucket_multiple);
         let padded_mel_frames = padded_rows.len();
         let padded_cap = padded_mel_frames
             .checked_mul(n_mels)
-            .ok_or("padded mel length overflow")?;
+            .ok_or_else(|| E::from("padded mel length overflow"))?;
         let mut padded_flat = Vec::with_capacity(padded_cap);
         for row in &padded_rows {
             padded_flat.extend_from_slice(row);
         }
-        let (enc_hidden, padded_enc) = self.encoder.forward(&padded_flat, padded_mel_frames)?;
+        let (enc_hidden, padded_enc) =
+            backend.encode(&self.encoder, &padded_flat, padded_mel_frames)?;
         let encoder_frames = ConvSubsampling8x::subsampled_len(raw_frames).min(padded_enc);
-        let tokens = self.decode_encoder_frames(&enc_hidden, encoder_frames, hotword_bias)?;
+        let tokens = self.decode_encoder_frames_with_backend(
+            &enc_hidden,
+            encoder_frames,
+            hotword_bias,
+            backend,
+        )?;
         Ok(ParakeetTranscript {
             tokens,
             encoder_frames,
@@ -292,18 +389,29 @@ impl ParakeetTdtModel {
         })
     }
 
-    fn decode_encoder_frames(
+    fn decode_encoder_frames_with_backend<E, B>(
         &self,
         enc_hidden: &[f32],
         encoder_frames: usize,
         hotword_bias: Option<HotwordBiasFn<'_>>,
-    ) -> Result<Vec<TransducerToken>, &'static str> {
+        backend: &mut B,
+    ) -> Result<Vec<TransducerToken>, E>
+    where
+        E: From<&'static str>,
+        B: ParakeetBackend<E>,
+    {
         let d_model = self.encoder.config().d_model;
         let init = self.predictor.init_state();
-        let (mut pred_out, mut pred_state) =
-            self.predictor.step(self.decoder_config.blank_id, &init)?;
+        let (mut pred_out, mut pred_state) = self
+            .predictor
+            .step(self.decoder_config.blank_id, &init)
+            .map_err(E::from)?;
+        let mut pred_h = self.joint.project_predictor(&pred_out).map_err(E::from)?;
         let mut pred_len = 0_usize;
-        TdtDecoder::decode_greedy(
+        let mut cached_frame: Option<usize> = None;
+        let mut cached_enc_h: Vec<f32> = Vec::new();
+        let mut backend_err: Option<E> = None;
+        let decoded = TdtDecoder::decode_greedy(
             &self.decoder_config,
             encoder_frames,
             |frame, emitted_ids| {
@@ -312,21 +420,91 @@ impl ParakeetTdtModel {
                         .get(pred_len)
                         .ok_or("emitted token index out of bounds")?;
                     (pred_out, pred_state) = self.predictor.step(tok_id, &pred_state)?;
+                    pred_h = self.joint.project_predictor(&pred_out)?;
                     pred_len += 1;
                 }
-                let start = frame
-                    .checked_mul(d_model)
-                    .ok_or("encoder frame offset overflow")?;
-                let end = start
-                    .checked_add(d_model)
-                    .ok_or("encoder frame end overflow")?;
-                let enc_frame = enc_hidden
-                    .get(start..end)
-                    .ok_or("encoder frame out of bounds")?;
-                self.joint.forward(enc_frame, &pred_out, None)
+                if cached_frame != Some(frame) {
+                    let start = frame
+                        .checked_mul(d_model)
+                        .ok_or("encoder frame offset overflow")?;
+                    let end = start
+                        .checked_add(d_model)
+                        .ok_or("encoder frame end overflow")?;
+                    let enc_frame = enc_hidden
+                        .get(start..end)
+                        .ok_or("encoder frame out of bounds")?;
+                    cached_enc_h = self.joint.project_encoder(enc_frame)?;
+                    cached_frame = Some(frame);
+                }
+                let combined = TdtJointNetwork::combine_projected(&cached_enc_h, &pred_h)?;
+                match backend.joint_out(&combined) {
+                    Ok(Some(logits)) => return self.joint.split_logits_pub(logits, None),
+                    Ok(None) => {}
+                    Err(err) => {
+                        backend_err = Some(err);
+                        return Err("parakeet backend joint_out failed");
+                    }
+                }
+                self.joint.forward_projected(&cached_enc_h, &pred_h, None)
             },
             hotword_bias,
-        )
+        );
+        match decoded {
+            Ok(tokens) => Ok(tokens),
+            Err(msg) => Err(backend_err.unwrap_or_else(|| E::from(msg))),
+        }
+    }
+}
+
+trait ParakeetBackend<E> {
+    fn encode(
+        &mut self,
+        encoder: &FastConformerEncoder,
+        mel: &[f32],
+        n_frames: usize,
+    ) -> Result<(Vec<f32>, usize), E>;
+
+    fn joint_out(&mut self, combined: &[f32]) -> Result<Option<Vec<f32>>, E>;
+}
+
+struct CpuParakeetBackend;
+
+impl ParakeetBackend<&'static str> for CpuParakeetBackend {
+    fn encode(
+        &mut self,
+        encoder: &FastConformerEncoder,
+        mel: &[f32],
+        n_frames: usize,
+    ) -> Result<(Vec<f32>, usize), &'static str> {
+        encoder.forward(mel, n_frames)
+    }
+
+    fn joint_out(&mut self, _combined: &[f32]) -> Result<Option<Vec<f32>>, &'static str> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct CudaParakeetBackend<'a> {
+    cuda_enc: &'a mut crate::model::fastconformer::cuda::FastConformerCuda,
+    ctx: &'a trueno_gpu::driver::CudaContext,
+}
+
+#[cfg(feature = "cuda")]
+impl ParakeetBackend<String> for CudaParakeetBackend<'_> {
+    fn encode(
+        &mut self,
+        encoder: &FastConformerEncoder,
+        mel: &[f32],
+        n_frames: usize,
+    ) -> Result<(Vec<f32>, usize), String> {
+        self.cuda_enc.forward(self.ctx, encoder, mel, n_frames)
+    }
+
+    fn joint_out(&mut self, combined: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        self.cuda_enc
+            .run_joint_out_proj(self.ctx, combined)
+            .map(Some)
     }
 }
 

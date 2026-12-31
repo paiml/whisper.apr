@@ -490,46 +490,67 @@ impl WhisperApr {
     ) -> WhisperResult<TranscriptionResult> {
         #[cfg(feature = "std")]
         if let Some(ref parakeet) = self.parakeet {
-            let (written_terms, pronunciations) =
-                model::transducer::hotwords::parse_hotword_entries(&options.hotwords);
-            let booster = (!written_terms.is_empty())
-                .then(|| {
-                    parakeet.vocab().map(|vocab| {
-                        model::transducer::hotwords::TdtHotwordBooster::from_terms(
-                            vocab,
-                            &written_terms,
-                            model::transducer::hotwords::DEFAULT_TDT_HOTWORD_BIAS,
-                            parakeet.decoder_config().blank_id,
-                        )
-                    })
-                })
-                .flatten();
-            let mut hook = |logits: &mut [f32], emitted: &[u32]| {
-                if let Some(ref b) = booster {
-                    b.apply_bias(logits, emitted);
-                }
-            };
-            let bias_opt: Option<model::transducer::HotwordBiasFn<'_>> =
-                if booster.as_ref().is_some_and(|b| !b.is_empty()) {
-                    Some(&mut hook)
-                } else {
-                    None
-                };
-            let out = parakeet
-                .transcribe_pcm(audio, bias_opt)
-                .map_err(|e| error::WhisperError::Inference(e.to_string()))?;
-            let (mut text, mut segments) = parakeet.decode_to_segments(&out);
-            Self::apply_parakeet_pronunciations(&mut text, &mut segments, &pronunciations);
-            let language = options.language.unwrap_or_else(|| "en".to_string());
-            return Ok(TranscriptionResult {
-                text,
-                language,
-                segments,
-                profiling: None,
+            return Self::transcribe_parakeet_with(parakeet, audio, options, |pcm, bias| {
+                parakeet
+                    .transcribe_pcm(pcm, bias)
+                    .map_err(|e| error::WhisperError::Inference(e.to_string()))
             });
         }
         Self::transcribe_windows(audio, &options, |window, window_options| {
             self.transcribe_single_chunk(window, window_options.clone())
+        })
+    }
+
+    /// Shared Parakeet hotword-boosting + pronunciation-replacement wrapper used by
+    /// both CPU `WhisperApr::transcribe` and CUDA `WhisperCuda::transcribe_gpu`.
+    #[cfg(feature = "std")]
+    pub(crate) fn transcribe_parakeet_with<F>(
+        parakeet: &model::transducer::parakeet_runtime::ParakeetTdtModel,
+        audio: &[f32],
+        options: TranscribeOptions,
+        run_pcm: F,
+    ) -> WhisperResult<TranscriptionResult>
+    where
+        F: FnOnce(
+            &[f32],
+            Option<model::transducer::HotwordBiasFn<'_>>,
+        )
+            -> WhisperResult<model::transducer::parakeet_runtime::ParakeetTranscript>,
+    {
+        let (written_terms, pronunciations) =
+            model::transducer::hotwords::parse_hotword_entries(&options.hotwords);
+        let booster = (!written_terms.is_empty())
+            .then(|| {
+                parakeet.vocab().map(|vocab| {
+                    model::transducer::hotwords::TdtHotwordBooster::from_terms(
+                        vocab,
+                        &written_terms,
+                        model::transducer::hotwords::DEFAULT_TDT_HOTWORD_BIAS,
+                        parakeet.decoder_config().blank_id,
+                    )
+                })
+            })
+            .flatten();
+        let mut hook = |logits: &mut [f32], emitted: &[u32]| {
+            if let Some(ref b) = booster {
+                b.apply_bias(logits, emitted);
+            }
+        };
+        let bias_opt: Option<model::transducer::HotwordBiasFn<'_>> =
+            if booster.as_ref().is_some_and(|b| !b.is_empty()) {
+                Some(&mut hook)
+            } else {
+                None
+            };
+        let out = run_pcm(audio, bias_opt)?;
+        let (mut text, mut segments) = parakeet.decode_to_segments(&out);
+        Self::apply_parakeet_pronunciations(&mut text, &mut segments, &pronunciations);
+        let language = options.language.unwrap_or_else(|| "en".to_string());
+        Ok(TranscriptionResult {
+            text,
+            language,
+            segments,
+            profiling: None,
         })
     }
 
@@ -2984,6 +3005,14 @@ impl WhisperApr {
         self.try_into_cuda(device_ordinal).map_err(|(_, err)| err)
     }
 
+    /// Exact FP16 GPU weight upload size `(total_weight_bytes, max_single_layer_bytes)`
+    /// when backed by a Parakeet-TDT model, or `None` for Whisper/Moonshine models.
+    #[cfg(all(feature = "realizar-gpu", feature = "std"))]
+    #[must_use]
+    pub(crate) fn parakeet_gpu_fp16_weight_bytes(&self) -> Option<(u64, u64)> {
+        self.parakeet.as_ref().map(|p| p.gpu_fp16_weight_bytes())
+    }
+
     /// Try to move this model onto CUDA, returning `self` intact on failure (#228).
     #[cfg(feature = "realizar-gpu")]
     pub(crate) fn try_into_cuda(
@@ -3012,41 +3041,71 @@ impl WhisperApr {
         let conv_stem = self.conv_stem;
         let resampler = self.resampler;
         let weights_loaded = self.weights_loaded;
-        cuda::WhisperCuda::try_new_with_components(
-            self.encoder,
-            self.decoder,
-            self.config,
-            bpe_tokenizer,
-            mel_filters,
-            device_ordinal,
-        )
-        .map_err(|(encoder, decoder, config, bpe, mel, err)| {
-            (
-                Self {
-                    config,
-                    encoder,
-                    decoder,
-                    tokenizer: tokenizer::Tokenizer::Bpe(bpe),
-                    mel_filters: Some(mel),
-                    conv_stem,
-                    resampler,
-                    weights_loaded,
-                    #[cfg(feature = "std")]
-                    parakeet: None,
-                },
-                err,
+        #[cfg(feature = "std")]
+        {
+            cuda::WhisperCuda::try_new_with_components_and_parakeet(
+                self.encoder,
+                self.decoder,
+                self.config,
+                bpe_tokenizer,
+                mel_filters,
+                self.parakeet,
+                device_ordinal,
             )
-        })
+            .map_err(|(encoder, decoder, config, bpe, mel, parakeet, err)| {
+                (
+                    Self {
+                        config,
+                        encoder,
+                        decoder,
+                        tokenizer: tokenizer::Tokenizer::Bpe(bpe),
+                        mel_filters: Some(mel),
+                        conv_stem,
+                        resampler,
+                        weights_loaded,
+                        parakeet,
+                    },
+                    err,
+                )
+            })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cuda::WhisperCuda::try_new_with_components(
+                self.encoder,
+                self.decoder,
+                self.config,
+                bpe_tokenizer,
+                mel_filters,
+                device_ordinal,
+            )
+            .map_err(|(encoder, decoder, config, bpe, mel, err)| {
+                (
+                    Self {
+                        config,
+                        encoder,
+                        decoder,
+                        tokenizer: tokenizer::Tokenizer::Bpe(bpe),
+                        mel_filters: Some(mel),
+                        conv_stem,
+                        resampler,
+                        weights_loaded,
+                    },
+                    err,
+                )
+            })
+        }
     }
 
-    /// Reconstruct a CPU `WhisperApr` from `WhisperCuda::into_components` (#228).
-    #[cfg(feature = "realizar-gpu")]
-    pub(crate) fn from_cuda_components(
+    /// Reconstruct a CPU `WhisperApr` preserving an optional Parakeet runtime (#228, #248).
+    #[cfg(all(feature = "realizar-gpu", feature = "std"))]
+    pub(crate) fn from_cuda_components_with_parakeet(
         encoder: model::Encoder,
         decoder: model::Decoder,
         config: model::ModelConfig,
         tokenizer: tokenizer::BpeTokenizer,
         mel_filters: audio::MelFilterbank,
+        parakeet: Option<Box<model::transducer::parakeet_runtime::ParakeetTdtModel>>,
         weights_loaded: bool,
     ) -> Self {
         Self {
@@ -3058,8 +3117,7 @@ impl WhisperApr {
             conv_stem: None,
             resampler: None,
             weights_loaded,
-            #[cfg(feature = "std")]
-            parakeet: None,
+            parakeet,
         }
     }
 
