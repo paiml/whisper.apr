@@ -2,7 +2,7 @@
 schema_version: "1.0"
 kind: library
 entrypoints: [src/lib.rs]
-contract_count: 15
+contract_count: 18
 ---
 <!-- CONTRACT_COUNT_START -->18<!-- CONTRACT_COUNT_END -->
 
