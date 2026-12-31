@@ -339,16 +339,67 @@ impl WhisperCuda {
         mel_filters: MelFilterbank,
         device_ordinal: i32,
     ) -> WhisperResult<Self> {
+        Self::try_new_with_components(
+            encoder,
+            decoder,
+            config,
+            tokenizer,
+            mel_filters,
+            device_ordinal,
+        )
+        .map_err(|(_, _, _, _, _, err)| err)
+    }
+
+    /// Create a CUDA model or return the original host components on failure (#228).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn try_new_with_components(
+        encoder: Encoder,
+        decoder: Decoder,
+        config: ModelConfig,
+        tokenizer: BpeTokenizer,
+        mel_filters: MelFilterbank,
+        device_ordinal: i32,
+    ) -> Result<
+        Self,
+        (
+            Encoder,
+            Decoder,
+            ModelConfig,
+            BpeTokenizer,
+            MelFilterbank,
+            WhisperError,
+        ),
+    > {
         if !CudaExecutor::is_available() {
-            return Err(WhisperError::Inference(
-                "CUDA not available. Install CUDA drivers or use CPU backend.".into(),
+            return Err((
+                encoder,
+                decoder,
+                config,
+                tokenizer,
+                mel_filters,
+                WhisperError::Inference(
+                    "CUDA not available. Install CUDA drivers or use CPU backend.".into(),
+                ),
             ));
         }
 
-        require_deterministic_gemm()?;
+        if let Err(err) = require_deterministic_gemm() {
+            return Err((encoder, decoder, config, tokenizer, mel_filters, err));
+        }
 
-        let executor = CudaExecutor::new(device_ordinal)
-            .map_err(|e| WhisperError::Inference(format!("CUDA initialization failed: {e}")))?;
+        let executor = match CudaExecutor::new(device_ordinal) {
+            Ok(exec) => exec,
+            Err(e) => {
+                return Err((
+                    encoder,
+                    decoder,
+                    config,
+                    tokenizer,
+                    mel_filters,
+                    WhisperError::Inference(format!("CUDA initialization failed: {e}")),
+                ));
+            }
+        };
 
         let device_name = executor
             .device_name()
@@ -410,9 +461,25 @@ impl WhisperCuda {
         };
 
         // Initialize GPU KV caches for decoder self-attention
-        model.init_gpu_kv_cache()?;
+        if let Err(err) = model.init_gpu_kv_cache() {
+            let (enc, dec, cfg, tok, mel) = model.into_components();
+            return Err((enc, dec, cfg, tok, mel, err));
+        }
 
         Ok(model)
+    }
+
+    /// Drop GPU resources and return the untouched host model components (#228).
+    pub(crate) fn into_components(
+        self,
+    ) -> (Encoder, Decoder, ModelConfig, BpeTokenizer, MelFilterbank) {
+        (
+            self.encoder,
+            self.decoder,
+            self.config,
+            self.tokenizer,
+            self.mel_filters,
+        )
     }
 
     /// Enable APR-style inference tracing (realizar::InferenceTracer).

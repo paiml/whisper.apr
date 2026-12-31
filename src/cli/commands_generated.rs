@@ -503,7 +503,7 @@ pub(crate) fn execute_whisper_decode(
 ) -> CliResult<crate::TranscriptionResult> {
     #[cfg(feature = "realizar-gpu")]
     if use_gpu {
-        return run_gpu_transcription(whisper, samples, options, global);
+        return run_gpu_transcription(whisper, samples, options, global, true);
     }
     #[cfg(not(feature = "realizar-gpu"))]
     if use_gpu {
@@ -539,60 +539,78 @@ fn load_audio_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<Loa
     Ok(LoadedAudio { samples, load_ms })
 }
 
-/// Run GPU-accelerated transcription via CUDA backend.
+/// Run GPU-accelerated transcription via CUDA backend (#228).
+///
+/// When `strict_gpu` is `true` (`--gpu`), any memory-fit refusal, upload/init
+/// failure, or warm-up failure returns an error. When `strict_gpu` is `false`
+/// (auto-GPU), any pre-decode failure recovers the CPU model and runs on CPU
+/// before decoding starts; once decoding starts, no mid-file switch occurs.
 #[cfg(feature = "realizar-gpu")]
 fn run_gpu_transcription(
     whisper: WhisperApr,
     samples: &[f32],
     options: TranscribeOptions,
     global: &Args,
+    strict_gpu: bool,
 ) -> CliResult<crate::TranscriptionResult> {
-    // whisper.apr#145: on a shared-memory (Jetson) device, refuse before the upload,
-    // naming the memory it needs. Discrete GPUs keep weights in VRAM: no host check.
-    if crate::cli::gpu_fit::is_shared_memory_device() {
-        let need =
-            crate::cli::gpu_fit::gpu_upload_bytes_needed(whisper.config().parameter_count() as u64);
-        if let Some(msg) = crate::cli::gpu_fit::gpu_fit_refusal(
-            need,
-            crate::cli::gpu_fit::available_memory_bytes(),
-        ) {
-            return Err(CliError::InvalidArgument(msg));
-        }
-    }
-
-    let mut cuda_model = whisper
-        .into_cuda(0)
-        .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
-
-    if global.verbose {
-        eprintln!("[INFO] Running on GPU: {}", cuda_model.device_name());
-        let (free, total) = cuda_model.memory_info();
-        eprintln!(
-            "[INFO] GPU memory: {:.1}GB free / {:.1}GB total",
-            free as f64 / 1e9,
-            total as f64 / 1e9
-        );
-    }
-
-    // WAPR-PERF-020: Pre-compile GPU kernels for predictable latency
-    // This moves ~2s compilation overhead from first transcription to model init
-    let warmup_start = std::time::Instant::now();
-    if let Err(e) = cuda_model.warmup() {
-        if global.verbose {
-            eprintln!("[WARN] GPU warmup failed: {}", e);
-        }
-    } else if global.verbose {
-        eprintln!(
-            "[INFO] GPU warmup: {:.1}ms",
-            warmup_start.elapsed().as_millis()
-        );
-    }
-
-    // WAPR-PERF-004: Use GPU-accelerated transcription path
-    // The encoder runs on the GPU; token generation is shared with the CPU path.
-    cuda_model
-        .transcribe_gpu(samples, options)
-        .map_err(|e| CliError::InvalidArgument(e.to_string()))
+    let weights_loaded = whisper.has_weights();
+    crate::cli::gpu_fit::run_with_gpu_fallback(
+        strict_gpu,
+        whisper,
+        |model| {
+            // whisper.apr#145: on a shared-memory (Jetson) device, refuse before
+            // the upload, naming the memory it needs. Discrete GPUs keep weights in VRAM.
+            if crate::cli::gpu_fit::is_shared_memory_device() {
+                let need = crate::cli::gpu_fit::gpu_upload_bytes_needed(
+                    model.config().parameter_count() as u64,
+                );
+                if let Some(msg) = crate::cli::gpu_fit::gpu_fit_refusal(
+                    need,
+                    crate::cli::gpu_fit::available_memory_bytes(),
+                ) {
+                    return Err((model, CliError::InvalidArgument(msg)));
+                }
+            }
+            model
+                .try_into_cuda(0)
+                .map_err(|(m, e)| (m, CliError::InvalidArgument(e.to_string())))
+        },
+        |cuda_model| {
+            let warmup_start = std::time::Instant::now();
+            cuda_model
+                .warmup()
+                .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+            if global.verbose {
+                eprintln!("[INFO] Running on GPU: {}", cuda_model.device_name());
+                let (free, total) = cuda_model.memory_info();
+                eprintln!(
+                    "[INFO] GPU memory: {:.1}GB free / {:.1}GB total",
+                    free as f64 / 1e9,
+                    total as f64 / 1e9
+                );
+                eprintln!(
+                    "[INFO] GPU warmup: {:.1}ms",
+                    warmup_start.elapsed().as_millis()
+                );
+            }
+            Ok(())
+        },
+        |cuda_model| {
+            let (enc, dec, cfg, tok, mel) = cuda_model.into_components();
+            WhisperApr::from_cuda_components(enc, dec, cfg, tok, mel, weights_loaded)
+        },
+        |mut cuda_model| {
+            cuda_model
+                .transcribe_gpu(samples, options.clone())
+                .map_err(|e| CliError::InvalidArgument(e.to_string()))
+        },
+        |cpu_model| Ok(cpu_model.transcribe(samples, options.clone())?),
+        |stage, err| {
+            if !global.quiet {
+                eprintln!("[INFO] {stage} ({err}); using CPU before decoding");
+            }
+        },
+    )
 }
 
 /// Finalize transcription: compute RTF, emit profile, write output, and run summarization.
@@ -632,6 +650,49 @@ fn finalize_transcription(
     Ok(rtf)
 }
 
+/// Dispatch a single transcription window according to `gpu_selection` (#228).
+///
+/// Fails closed when `GpuSelection::ExplicitGpu` is requested without the
+/// `realizar-gpu` feature instead of silently falling back to CPU.
+pub(crate) fn dispatch_transcribe_backend(
+    whisper: WhisperApr,
+    samples: &[f32],
+    options: TranscribeOptions,
+    gpu_selection: crate::cli::gpu_fit::GpuSelection,
+    global: &Args,
+) -> CliResult<crate::TranscriptionResult> {
+    match gpu_selection {
+        #[cfg(feature = "realizar-gpu")]
+        crate::cli::gpu_fit::GpuSelection::ExplicitGpu => {
+            run_gpu_transcription(whisper, samples, options, global, true)
+        }
+        #[cfg(feature = "realizar-gpu")]
+        crate::cli::gpu_fit::GpuSelection::AutoGpu => {
+            run_gpu_transcription(whisper, samples, options, global, false)
+        }
+        #[cfg(not(feature = "realizar-gpu"))]
+        crate::cli::gpu_fit::GpuSelection::ExplicitGpu => {
+            let _ = (whisper, samples, options, global);
+            Err(CliError::InvalidArgument(
+                "GPU decoding requires the `realizar-gpu` feature".to_string(),
+            ))
+        }
+        #[cfg(not(feature = "realizar-gpu"))]
+        crate::cli::gpu_fit::GpuSelection::AutoGpu => {
+            let _ = global;
+            Ok(whisper.transcribe(samples, options)?)
+        }
+        crate::cli::gpu_fit::GpuSelection::Cpu { notice } => {
+            if let Some(line) = notice {
+                if !global.quiet {
+                    eprintln!("{line}");
+                }
+            }
+            Ok(whisper.transcribe(samples, options)?)
+        }
+    }
+}
+
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
@@ -664,12 +725,28 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     let transcribe_start = Instant::now();
     let options = build_transcribe_options(&args, global.verbose);
 
+    #[cfg(feature = "realizar-gpu")]
+    let cuda_available = !use_gpu && !args.no_gpu && realizar::cuda::CudaExecutor::is_available();
+    #[cfg(not(feature = "realizar-gpu"))]
+    let cuda_available = false;
+
+    let gpu_selection =
+        crate::cli::gpu_fit::select_gpu_backend(&crate::cli::gpu_fit::AutoGpuInput {
+            gpu_flag: use_gpu,
+            no_gpu_flag: args.no_gpu,
+            cuda_available,
+            shared_memory_device: crate::cli::gpu_fit::is_shared_memory_device(),
+            model_type: whisper.model_type(),
+            language: &args.language,
+            hotwords_empty: args.hotwords.iter().all(|w| w.trim().is_empty()),
+            is_txt_format: args.format == OutputFormatArg::Txt,
+            beam_size: args.beam_size,
+            prompt_empty: args.prompt.trim().is_empty(),
+            translate: args.translate,
+        });
+
     let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
-        #[cfg(feature = "realizar-gpu")]
-        if use_gpu {
-            return run_gpu_transcription(whisper, samples, options, global);
-        }
-        Ok(whisper.transcribe(samples, options)?)
+        dispatch_transcribe_backend(whisper, samples, options, gpu_selection, global)
     };
     let result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
 
@@ -6822,6 +6899,36 @@ mod folder_output_tests {
         assert!(
             inf_srt.contains("1\n00:00:00,000 --> 00:00:00,000"),
             "{inf_srt}"
+        );
+    }
+
+    /// #228 — `ExplicitGpu` must fail closed when compiled without `realizar-gpu`.
+    #[cfg(not(feature = "realizar-gpu"))]
+    #[test]
+    fn dispatch_explicit_gpu_fails_closed_without_realizar_gpu_feature() {
+        use clap::Parser;
+        let mut cfg = crate::model::ModelConfig::tiny();
+        cfg.n_audio_layer = 1;
+        cfg.n_text_layer = 1;
+        cfg.n_audio_state = 8;
+        cfg.n_text_state = 8;
+        cfg.n_audio_head = 1;
+        cfg.n_text_head = 1;
+        let whisper = WhisperApr::from_config(cfg);
+        let global = Args::try_parse_from(["whisper-apr", "-q", "transcribe", "-f", "x.wav"])
+            .expect("parse args");
+        let err = dispatch_transcribe_backend(
+            whisper,
+            &[],
+            TranscribeOptions::default(),
+            crate::cli::gpu_fit::GpuSelection::ExplicitGpu,
+            &global,
+        )
+        .expect_err("ExplicitGpu must fail closed without realizar-gpu");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("realizar-gpu"),
+            "error must name realizar-gpu feature, got: {msg}"
         );
     }
 }
