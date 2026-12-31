@@ -15,6 +15,9 @@ mod pad;
 mod resampler;
 mod ring_buffer;
 mod streaming;
+#[cfg(test)]
+#[path = "streaming_tests_223.rs"]
+mod streaming_tests_223;
 pub mod wav;
 
 pub use aprender::audio::{MelConfig, MelFilterbank};

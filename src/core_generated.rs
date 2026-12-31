@@ -3466,36 +3466,210 @@ pub struct StreamingSession<'a> {
 }
 
 impl StreamingSession<'_> {
-    /// Push audio samples and get partial result if available
+    /// Push audio samples and return any completed chunk(s) or partial result
+    ///
+    /// When pushed audio completes one or more chunks (including pushes longer
+    /// than 30 seconds), every ready chunk is transcribed and concatenated into
+    /// a final `PartialTranscriptionResult` (`is_final: true`) instead of
+    /// stalling or dropping unread samples.
     ///
     /// # Arguments
     /// * `audio` - Audio samples at the configured input sample rate
     ///
     /// # Returns
-    /// Optional partial transcription if enough audio has accumulated
+    /// Optional transcription result (final if one or more chunks completed,
+    /// interim partial if enough speech accumulated, or `None` for silence)
     ///
     /// # Errors
     /// Returns error if transcription fails
     pub fn push(&mut self, audio: &[f32]) -> WhisperResult<Option<PartialTranscriptionResult>> {
-        self.processor.push_audio(audio);
-        self.processor.process();
+        let whisper = self.whisper;
+        let options = self.options.clone();
+        Self::push_processor_with_result(
+            &mut self.processor,
+            &mut self.last_partial_text,
+            audio,
+            |chunk, is_final| whisper.transcribe_partial(chunk, options.clone(), is_final),
+        )
+    }
 
-        // Check for partial result
-        if self.processor.has_partial() {
-            if let Some(partial_audio) = self.processor.get_partial() {
-                let result =
-                    self.whisper
-                        .transcribe_partial(&partial_audio, self.options.clone(), false)?;
+    /// Push audio samples using a custom transcription closure
+    ///
+    /// Provides a model-free seam (analogous to `WhisperApr::transcribe_windows`)
+    /// so callers and tests can verify multi-chunk streaming without loading
+    /// full model weights.
+    ///
+    /// # Errors
+    /// Returns any error returned by `transcribe`
+    pub fn push_with<F>(
+        &mut self,
+        audio: &[f32],
+        transcribe: F,
+    ) -> WhisperResult<Option<PartialTranscriptionResult>>
+    where
+        F: FnMut(&[f32]) -> WhisperResult<String>,
+    {
+        let language = self.options.language.as_deref().unwrap_or("en");
+        Self::push_processor_with(
+            &mut self.processor,
+            &mut self.last_partial_text,
+            language,
+            audio,
+            transcribe,
+        )
+    }
 
-                // Deduplicate (don't return same text twice)
-                if result.text != self.last_partial_text {
-                    result.text.clone_into(&mut self.last_partial_text);
+    /// Push audio through a standalone `StreamingProcessor` using a custom
+    /// transcription closure (model-free testable seam).
+    ///
+    /// # Errors
+    /// Returns any error returned by `transcribe`
+    pub(crate) fn push_processor_with<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        language: &str,
+        audio: &[f32],
+        mut transcribe: F,
+    ) -> WhisperResult<Option<PartialTranscriptionResult>>
+    where
+        F: FnMut(&[f32]) -> WhisperResult<String>,
+    {
+        let lang = language.to_string();
+        Self::push_processor_with_result(processor, last_partial_text, audio, |chunk, is_final| {
+            let text = transcribe(chunk)?;
+            let duration_secs = chunk.len() as f32 / audio::SAMPLE_RATE as f32;
+            Ok(PartialTranscriptionResult {
+                text,
+                language: lang.clone(),
+                is_final,
+                confidence: 1.0,
+                duration_secs,
+                processing_time_secs: 0.0,
+            })
+        })
+    }
+
+    /// Core streaming push loop shared by native and WASM sessions.
+    pub(crate) fn push_processor_with_result<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        audio: &[f32],
+        mut transcribe: F,
+    ) -> WhisperResult<Option<PartialTranscriptionResult>>
+    where
+        F: FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+    {
+        let mut combined: Option<PartialTranscriptionResult> = None;
+
+        if audio.is_empty() {
+            Self::drain_ready_chunks(processor, last_partial_text, &mut combined, &mut transcribe)?;
+        } else {
+            Self::push_audio_slices(
+                processor,
+                last_partial_text,
+                audio,
+                &mut combined,
+                &mut transcribe,
+            )?;
+        }
+
+        if combined.is_some() {
+            return Ok(combined);
+        }
+
+        // Check for interim partial result when no full chunk completed
+        if processor.has_partial() {
+            if let Some(partial_audio) = processor.get_partial() {
+                let result = transcribe(&partial_audio, false)?;
+                if result.text != *last_partial_text {
+                    result.text.clone_into(last_partial_text);
                     return Ok(Some(result));
                 }
             }
         }
 
         Ok(None)
+    }
+
+    /// Feed `audio` in ring-buffer-sized slices, draining ready chunks fail-closed.
+    fn push_audio_slices<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        audio: &[f32],
+        combined: &mut Option<PartialTranscriptionResult>,
+        transcribe: &mut F,
+    ) -> WhisperResult<()>
+    where
+        F: FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+    {
+        let mut offset = 0;
+        while offset < audio.len() {
+            if processor.input_available_write() == 0 {
+                Self::drain_ready_chunks(processor, last_partial_text, combined, transcribe)?;
+            }
+            let avail = processor.input_available_write();
+            if avail == 0 {
+                return Err(crate::WhisperError::Audio(
+                    "streaming input buffer is full and cannot drain".to_string(),
+                ));
+            }
+            let end = offset.saturating_add(avail).min(audio.len());
+            processor.push_audio(&audio[offset..end]);
+            offset = end;
+            Self::drain_ready_chunks(processor, last_partial_text, combined, transcribe)?;
+        }
+        Ok(())
+    }
+
+    /// Drain all ready chunks from `processor`, transcribing and merging each one.
+    fn drain_ready_chunks<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        combined: &mut Option<PartialTranscriptionResult>,
+        transcribe: &mut F,
+    ) -> WhisperResult<()>
+    where
+        F: FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+    {
+        loop {
+            processor.process();
+            if !processor.has_chunk() {
+                break;
+            }
+            let Some(chunk) = processor.get_chunk() else {
+                break;
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let result = transcribe(&chunk, true)?;
+            Self::merge_partial_result(combined, result);
+            last_partial_text.clear();
+        }
+        Ok(())
+    }
+
+    /// Merge a newly transcribed chunk result into an accumulator.
+    fn merge_partial_result(
+        acc: &mut Option<PartialTranscriptionResult>,
+        mut next: PartialTranscriptionResult,
+    ) {
+        let Some(existing) = acc.as_mut() else {
+            next.text = next.text.trim().to_string();
+            *acc = Some(next);
+            return;
+        };
+        let next_trimmed = next.text.trim();
+        if !next_trimmed.is_empty() {
+            if !existing.text.trim().is_empty() {
+                existing.text.push(' ');
+            }
+            existing.text.push_str(next_trimmed);
+        }
+        existing.is_final = existing.is_final || next.is_final;
+        existing.duration_secs += next.duration_secs;
+        existing.processing_time_secs += next.processing_time_secs;
+        existing.confidence = next.confidence;
     }
 
     /// Check if a full chunk is ready
@@ -3544,15 +3718,82 @@ impl StreamingSession<'_> {
     /// # Errors
     /// Returns error if transcription fails
     pub fn flush(&mut self) -> WhisperResult<Option<PartialTranscriptionResult>> {
-        if let Some(chunk) = self.processor.flush() {
-            let result = self
-                .whisper
-                .transcribe_partial(&chunk, self.options.clone(), true)?;
-            self.last_partial_text.clear();
-            Ok(Some(result))
-        } else {
-            Ok(None)
+        let whisper = self.whisper;
+        let options = self.options.clone();
+        Self::flush_processor_with_result(
+            &mut self.processor,
+            &mut self.last_partial_text,
+            |chunk, is_final| whisper.transcribe_partial(chunk, options.clone(), is_final),
+        )
+    }
+
+    /// Flush any remaining audio using a custom transcription closure
+    ///
+    /// # Errors
+    /// Returns any error returned by `transcribe`
+    pub fn flush_with<F>(
+        &mut self,
+        transcribe: F,
+    ) -> WhisperResult<Option<PartialTranscriptionResult>>
+    where
+        F: FnMut(&[f32]) -> WhisperResult<String>,
+    {
+        let language = self.options.language.as_deref().unwrap_or("en");
+        Self::flush_processor_with(
+            &mut self.processor,
+            &mut self.last_partial_text,
+            language,
+            transcribe,
+        )
+    }
+
+    /// Flush a standalone `StreamingProcessor` using a custom transcription closure
+    ///
+    /// # Errors
+    /// Returns any error returned by `transcribe`
+    pub(crate) fn flush_processor_with<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        language: &str,
+        mut transcribe: F,
+    ) -> WhisperResult<Option<PartialTranscriptionResult>>
+    where
+        F: FnMut(&[f32]) -> WhisperResult<String>,
+    {
+        let lang = language.to_string();
+        Self::flush_processor_with_result(processor, last_partial_text, |chunk, is_final| {
+            let text = transcribe(chunk)?;
+            let duration_secs = chunk.len() as f32 / audio::SAMPLE_RATE as f32;
+            Ok(PartialTranscriptionResult {
+                text,
+                language: lang.clone(),
+                is_final,
+                confidence: 1.0,
+                duration_secs,
+                processing_time_secs: 0.0,
+            })
+        })
+    }
+
+    /// Core streaming flush shared by native and WASM sessions.
+    pub(crate) fn flush_processor_with_result<F>(
+        processor: &mut audio::StreamingProcessor,
+        last_partial_text: &mut String,
+        mut transcribe: F,
+    ) -> WhisperResult<Option<PartialTranscriptionResult>>
+    where
+        F: FnMut(&[f32], bool) -> WhisperResult<PartialTranscriptionResult>,
+    {
+        let mut combined: Option<PartialTranscriptionResult> = None;
+        Self::drain_ready_chunks(processor, last_partial_text, &mut combined, &mut transcribe)?;
+
+        if let Some(chunk) = processor.flush() {
+            let result = transcribe(&chunk, true)?;
+            Self::merge_partial_result(&mut combined, result);
+            last_partial_text.clear();
         }
+
+        Ok(combined)
     }
 
     /// Reset the session state

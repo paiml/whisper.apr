@@ -383,14 +383,15 @@ fn test_vad_detect_with_energy_accumulation() {
 fn test_vad_is_speech_frame_boundary_conditions() {
     let vad = VoiceActivityDetector::default();
 
-    // is_speech_frame requires: energy > noise_floor * energy_threshold AND zcr in range
+    // is_speech_frame requires: energy > noise_floor * energy_threshold AND 0.0 < zcr < zcr_threshold
     // noise_floor default is 0.001, energy_threshold default is 2.0
     // So energy threshold is ~0.002
-    // ZCR range is 0.05 < zcr < zcr_threshold (default 0.3)
 
-    // Test ZCR boundary at 0.05 (with sufficient energy)
-    assert!(!vad.is_speech_frame(0.1, 0.04)); // Below ZCR min threshold
-    assert!(vad.is_speech_frame(0.1, 0.06)); // Above ZCR min threshold
+    // Pure DC (zcr == 0.0) is rejected, while low-ZCR voiced speech passes
+    assert!(!vad.is_speech_frame(0.1, 0.0)); // Pure DC
+    assert!(vad.is_speech_frame(0.1, 0.015)); // Voiced speech (120 Hz at 16 kHz)
+    assert!(vad.is_speech_frame(0.1, 0.04)); // Voiced speech (< 0.05)
+    assert!(vad.is_speech_frame(0.1, 0.06)); // Above 0.05
 
     // Test ZCR boundary at zcr_threshold (default 0.3)
     assert!(vad.is_speech_frame(0.1, 0.25)); // Below ZCR max
@@ -1044,8 +1045,8 @@ fn test_process_frame_noise_floor_update_only_in_silence() {
     let mut vad = VoiceActivityDetector::default();
     let initial_noise_floor = vad.noise_floor;
 
-    // Process a few silence frames to update noise floor
-    let low_energy = vec![0.01; 480];
+    // Process a few quiet background frames below threshold to update noise floor
+    let low_energy = vec![0.0005; 480];
     for _ in 0..10 {
         vad.process_frame(&low_energy);
     }
@@ -1629,16 +1630,14 @@ fn test_process_frame_noise_floor_adapts_only_in_silence() {
 
     let initial_noise_floor = vad.noise_floor;
 
-    // Process low-energy frames in Silence state -- noise floor should adapt
+    // Process low-energy frames below threshold in Silence state -- noise floor should adapt
     let low_energy_frame: Vec<f32> = (0..480)
         .map(|i| {
-            // Low amplitude square wave -- gives ZCR < 0.05 (block size 50)
-            // so it won't be classified as speech
-
+            // Very low amplitude background hum below energy threshold (0.002)
             if (i / 50) % 2 == 0 {
-                0.01
+                0.0005
             } else {
-                -0.01
+                -0.0005
             }
         })
         .collect();
@@ -1758,17 +1757,25 @@ fn test_is_speech_frame_energy_at_boundary() {
 
 /// Test ZCR threshold edge cases at both boundaries.
 ///
-/// Speech requires 0.05 < zcr < zcr_threshold (default 0.3).
+/// Speech requires 0.0 < zcr < zcr_threshold (default 0.3).
 /// Tests values at and around both boundaries.
 #[test]
 fn test_is_speech_frame_zcr_at_boundaries() {
     let vad = VoiceActivityDetector::default();
     let good_energy = 0.5; // Well above threshold
 
-    // ZCR at lower boundary
+    // ZCR at lower boundary (DC rejected, voiced low-ZCR accepted)
     assert!(
-        !vad.is_speech_frame(good_energy, 0.05),
-        "ZCR == 0.05 should not be speech (not > 0.05)"
+        !vad.is_speech_frame(good_energy, 0.0),
+        "ZCR == 0.0 (pure DC) should not be speech"
+    );
+    assert!(
+        vad.is_speech_frame(good_energy, 0.015),
+        "Voiced low ZCR (0.015) should be speech"
+    );
+    assert!(
+        vad.is_speech_frame(good_energy, 0.05),
+        "ZCR == 0.05 should be speech"
     );
     assert!(
         vad.is_speech_frame(good_energy, 0.050_01),
