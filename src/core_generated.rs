@@ -1437,10 +1437,30 @@ impl WhisperApr {
         let n_vocab = config.n_vocab as usize;
         let max_tokens = config.n_text_ctx as usize;
 
+        enum DecodeCacheState {
+            Single {
+                cache: model::DecoderKVCache,
+                processed: usize,
+            },
+            Beam(inference::PrefixKvCache<model::DecoderKVCache>),
+        }
+
         // Create KV cache for incremental decoding (O(n) instead of O(n²))
-        // Uses decoder's create_kv_cache() which dispatches GQA vs MHA automatically
-        let cache = RefCell::new(model_decoder.create_kv_cache());
-        let processed_count = RefCell::new(0usize);
+        // Uses decoder's create_kv_cache() which dispatches GQA vs MHA automatically.
+        // For beam search (beam_size > 1), each hypothesis gets its own prefix KV cache (#197)
+        // without allocating an unused single-hypothesis cache.
+        let use_beam_cache = matches!(
+            options.strategy,
+            DecodingStrategy::BeamSearch { beam_size, .. } if beam_size > 1
+        );
+        let cache_state = RefCell::new(if use_beam_cache {
+            DecodeCacheState::Beam(inference::PrefixKvCache::new())
+        } else {
+            DecodeCacheState::Single {
+                cache: model_decoder.create_kv_cache(),
+                processed: 0,
+            }
+        });
 
         // Create Whisper token suppressor using realizar's LogitProcessor architecture
         // This provides composable, reusable pre-sampling transforms
@@ -1470,22 +1490,45 @@ impl WhisperApr {
         let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
 
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
-            let seq_len = tokens.len();
-            let already_processed = *processed_count.borrow();
+            let mut logits = match &mut *cache_state.borrow_mut() {
+                DecodeCacheState::Beam(beam_cache) => {
+                    if tokens.is_empty() {
+                        vec![f32::NEG_INFINITY; n_vocab]
+                    } else {
+                        beam_cache.eval(
+                            tokens,
+                            || model_decoder.create_kv_cache(),
+                            |hyp_cache, token| {
+                                model_decoder.forward_one_with_scratch(
+                                    token,
+                                    audio_features,
+                                    hyp_cache,
+                                    &mut scratch.borrow_mut(),
+                                )
+                            },
+                        )?
+                    }
+                }
+                DecodeCacheState::Single { cache, processed } => {
+                    let seq_len = tokens.len();
+                    let already_processed = *processed;
 
-            // Process only the tokens we haven't seen yet
-            let mut logits = vec![f32::NEG_INFINITY; n_vocab];
+                    // Process only the tokens we haven't seen yet
+                    let mut single_logits = vec![f32::NEG_INFINITY; n_vocab];
 
-            for &token in tokens.iter().take(seq_len).skip(already_processed) {
-                logits = model_decoder.forward_one_with_scratch(
-                    token,
-                    audio_features,
-                    &mut cache.borrow_mut(),
-                    &mut scratch.borrow_mut(),
-                )?;
-            }
+                    for &token in tokens.iter().take(seq_len).skip(already_processed) {
+                        single_logits = model_decoder.forward_one_with_scratch(
+                            token,
+                            audio_features,
+                            cache,
+                            &mut scratch.borrow_mut(),
+                        )?;
+                    }
 
-            *processed_count.borrow_mut() = seq_len;
+                    *processed = seq_len;
+                    single_logits
+                }
+            };
 
             // Apply Whisper-specific token suppression via LogitProcessor
             // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
@@ -6948,6 +6991,135 @@ mod tests {
         // 5 second overlap = 10-15 words of context
         let expected_overlap_words = overlap_seconds * 2.5;
         assert!(expected_overlap_words >= 10.0);
+    }
+
+    /// #197 — Real `model::Decoder` parity: with non-zero self-attention Q/K/V/O
+    /// and positional embeddings, two distinct prefixes ending in the same token
+    /// produce measurably distinct logits (proving KV-cache sensitivity), interleaved
+    /// beam hypotheses match standalone fresh-cache decoding bit-for-bit, and
+    /// `WhisperApr::decode_features` runs end-to-end with `BeamSearch { beam_size: 2 }`.
+    #[test]
+    fn beam_prefix_kv_cache_matches_standalone_decoder_logits_bit_exact() {
+        let mut cfg = model::ModelConfig::tiny();
+        cfg.n_vocab = 51865;
+        cfg.n_audio_layer = 1;
+        cfg.n_text_layer = 1;
+        cfg.n_audio_state = 8;
+        cfg.n_text_state = 8;
+        cfg.n_audio_head = 1;
+        cfg.n_text_head = 1;
+        cfg.n_text_ctx = 8;
+
+        let mut decoder = model::Decoder::new(&cfg);
+        for (i, v) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *v = ((i % 13) as f32 - 6.0) * 0.08;
+        }
+        for (i, v) in decoder.positional_embedding_mut().iter_mut().enumerate() {
+            *v = ((i % 11) as f32 - 5.0) * 0.04;
+        }
+        let make_mat = |seed: usize| -> Vec<f32> {
+            (0..64)
+                .map(|i| (((i * 7 + seed * 13) % 19) as f32 - 9.0) * 0.06)
+                .collect()
+        };
+        {
+            let attn = decoder.blocks_mut()[0].self_attn_mut();
+            attn.w_q_mut().set_weight(&make_mat(1));
+            attn.w_k_mut().set_weight(&make_mat(2));
+            attn.w_v_mut().set_weight(&make_mat(3));
+            attn.w_o_mut().set_weight(&make_mat(4));
+        }
+        decoder.finalize_weights();
+
+        let audio_features: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let mut beam_cache = inference::PrefixKvCache::<model::DecoderKVCache>::new();
+        let mut scratch = decoder.create_decoder_scratch();
+
+        // Interleave two hypotheses in beam-search step order, ending in the SAME
+        // token (21) after distinct prefixes ([1, 20] vs [1, 10]) to prove non-vacuity.
+        let interleaved: &[&[u32]] = &[&[1], &[1, 10], &[1, 20], &[1, 20, 21], &[1, 10, 21]];
+        let mut logits_1_20_21 = Vec::new();
+        let mut logits_1_10_21 = Vec::new();
+        for &seq in interleaved {
+            let beam_logits = beam_cache
+                .eval(
+                    seq,
+                    || decoder.create_kv_cache(),
+                    |hyp_cache, tok| {
+                        decoder.forward_one_with_scratch(
+                            tok,
+                            &audio_features,
+                            hyp_cache,
+                            &mut scratch,
+                        )
+                    },
+                )
+                .expect("beam forward_one");
+
+            // Decode the exact same sequence alone with a fresh cache
+            let mut alone_cache = decoder.create_kv_cache();
+            let mut alone_scratch = decoder.create_decoder_scratch();
+            let mut alone_logits = Vec::new();
+            for &tok in seq {
+                alone_logits = decoder
+                    .forward_one_with_scratch(
+                        tok,
+                        &audio_features,
+                        &mut alone_cache,
+                        &mut alone_scratch,
+                    )
+                    .expect("alone forward_one");
+            }
+
+            assert_eq!(
+                beam_logits, alone_logits,
+                "interleaved beam logits diverged from standalone logits for seq {seq:?}"
+            );
+            assert!(
+                beam_logits.iter().all(|v| v.is_finite()),
+                "logits must all be finite for seq {seq:?}"
+            );
+            if seq == [1, 20, 21] {
+                logits_1_20_21 = beam_logits;
+            } else if seq == [1, 10, 21] {
+                logits_1_10_21 = beam_logits;
+            }
+        }
+
+        // Non-vacuity: distinct prefixes ending in the same token 21 MUST differ.
+        assert_ne!(
+            logits_1_20_21, logits_1_10_21,
+            "KV-cache self-attention must distinguish [1, 20, 21] from [1, 10, 21]"
+        );
+
+        // End-to-end wiring check through WhisperApr::decode_features with beam_size = 2.
+        let opts = TranscribeOptions {
+            strategy: DecodingStrategy::BeamSearch {
+                beam_size: 2,
+                temperature: 0.0,
+                patience: 1.0,
+            },
+            ..Default::default()
+        };
+        let init = [
+            tokenizer::special_tokens::SOT,
+            tokenizer::special_tokens::LANG_BASE,
+            tokenizer::special_tokens::TRANSCRIBE,
+        ];
+        let out = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            tokenizer::special_tokens::EOT,
+            |_| None,
+            &audio_features,
+            &init,
+            &opts,
+        )
+        .expect("decode_features beam search");
+        assert!(
+            out.starts_with(&init) && out.len() > init.len(),
+            "expected beam decode output starting with SOT prefix, got {out:?}"
+        );
     }
 
     /// #198 — For each of the three Whisper vocabularies (51864 English-only,

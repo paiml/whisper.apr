@@ -24,6 +24,7 @@
 mod beam;
 pub mod chunk_guards;
 mod greedy;
+mod prefix_cache;
 pub mod processors;
 mod streaming;
 #[cfg(feature = "std")]
@@ -33,6 +34,7 @@ pub mod tdt_trainer;
 
 pub use beam::{BeamSearchDecoder, Hypothesis};
 pub use greedy::GreedyDecoder;
+pub use prefix_cache::PrefixKvCache;
 pub use processors::WhisperTokenSuppressor;
 pub use streaming::{
     StreamingConfig, StreamingResult, StreamingStats, StreamingTranscriber, TranscriberState,
