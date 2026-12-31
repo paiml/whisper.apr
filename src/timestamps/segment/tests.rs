@@ -807,6 +807,30 @@ fn punctuation_before_a_space_still_ends_a_sentence() {
     assert_eq!(sentences, ["Wait...", "what?", "Yes!", "Done."]);
 }
 
+/// #229 — Chinese and Japanese full-width `。`, `！`, `？` end a sentence
+/// whatever follows, keeping closing `」`, `』`, `”`, and `）` attached.
+#[test]
+fn fullwidth_cjk_marks_end_sentences_and_keep_closers() {
+    assert_eq!(
+        split_sentences("第一句。第二句！第三句？"),
+        ["第一句。", "第二句！", "第三句？"]
+    );
+    assert_eq!(
+        split_sentences("「本当？」『はい！』「終わり。」（補足。）次。"),
+        [
+            "「本当？」",
+            "『はい！』",
+            "「終わり。」",
+            "（補足。）",
+            "次。"
+        ]
+    );
+    assert_eq!(
+        split_sentences("他说\u{201c}好了。\u{201d}下一句。"),
+        ["他说\u{201c}好了。\u{201d}", "下一句。"]
+    );
+}
+
 /// #188 — For all three Whisper vocabularies (51864 English-only, 51865 v2,
 /// 51866 large-v3 / turbo), `<|0.00|>` maps to 0.00 s and `<|notimestamps|>`
 /// is never treated as a timestamp.

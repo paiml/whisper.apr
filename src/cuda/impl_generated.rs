@@ -2943,8 +2943,10 @@ impl WhisperCuda {
             tokens.push(next_token);
         }
 
-        // Decode tokens to text, skipping special tokens
-        let text = self.tokenizer.decode_with_options(&tokens, true)?;
+        // Decode tokens to text, skipping special tokens >= specials.eot (#198)
+        let text = self
+            .tokenizer
+            .decode_with_eot(&tokens, true, specials.eot)?;
 
         // Get language from options or default to "en"
         let language = options.language.clone().unwrap_or_else(|| "en".to_string());
@@ -3422,7 +3424,9 @@ impl WhisperCuda {
         self.tracer.start_step(TraceStep::Decode);
 
         let generated = crate::WhisperApr::strip_initial_prefix(&tokens, initial_tokens.len());
-        let text = self.tokenizer.decode_with_options(generated, true)?;
+        let text = self
+            .tokenizer
+            .decode_with_eot(generated, true, specials.eot)?;
 
         // Trace decode result (iteration=0 for final decode, last token, vocab_size)
         let last_token = generated.last().copied().unwrap_or(0);
@@ -3500,7 +3504,9 @@ impl WhisperCuda {
         specials: &crate::tokenizer::special_tokens::SpecialTokens,
         tokenizer: &BpeTokenizer,
     ) -> Vec<crate::Segment> {
-        crate::WhisperApr::segments_from_tokens(tokens, specials, |ts| tokenizer.decode(ts).ok())
+        crate::WhisperApr::segments_from_tokens(tokens, specials, |ts| {
+            tokenizer.decode_with_eot(ts, true, specials.eot).ok()
+        })
     }
 
     /// Print trace summary to stderr.

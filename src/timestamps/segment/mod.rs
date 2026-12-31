@@ -325,21 +325,36 @@ pub fn split_long_segments(segments: &[Segment], max_duration: f32) -> Vec<Segme
 fn is_sentence_closer(ch: char) -> bool {
     matches!(
         ch,
-        '"' | '\'' | ')' | ']' | '}' | '\u{2019}' | '\u{201d}' | '\u{00bb}' | '\u{203a}'
+        '"' | '\''
+            | ')'
+            | ']'
+            | '}'
+            | '\u{2019}'
+            | '\u{201d}'
+            | '\u{00bb}'
+            | '\u{203a}'
+            | '\u{300d}' // 」
+            | '\u{300f}' // 』
+            | '\u{ff09}' // ）
     )
 }
 
-/// Split text at sentence boundaries
+/// Split text at sentence boundaries (ASCII `.`, `!`, `?` and CJK `。`, `！`, `？`, #229).
 fn split_sentences(text: &str) -> Vec<String> {
     let mut sentences = Vec::new();
     let mut start = 0;
 
     for (idx, ch) in text.char_indices() {
-        if !matches!(ch, '.' | '!' | '?') {
+        if idx < start {
+            continue;
+        }
+        let is_fullwidth = matches!(ch, '\u{3002}' | '\u{ff01}' | '\u{ff1f}');
+        let is_ascii = matches!(ch, '.' | '!' | '?');
+        if !is_fullwidth && !is_ascii {
             continue;
         }
         let after = text[idx + ch.len_utf8()..].trim_start_matches(is_sentence_closer);
-        if after.is_empty() || after.starts_with(char::is_whitespace) {
+        if is_fullwidth || after.is_empty() || after.starts_with(char::is_whitespace) {
             let end = text.len() - after.len();
             let trimmed = text[start..end].trim();
             if !trimmed.is_empty() {

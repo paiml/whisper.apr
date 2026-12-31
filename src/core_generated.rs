@@ -466,7 +466,10 @@ impl WhisperApr {
         else {
             return Vec::new();
         };
-        Self::segments_from_tokens(tokens, &specials, |ts| self.tokenizer.decode(ts).ok())
+        let eot = self.eot_token();
+        Self::segments_from_tokens(tokens, &specials, |ts| {
+            self.tokenizer.decode_with_eot(ts, eot).ok()
+        })
     }
 
     fn transcribe_single_chunk(
@@ -587,9 +590,11 @@ impl WhisperApr {
         #[cfg(feature = "std")]
         let dec_ms = start_dec.map(|s| s.elapsed().as_secs_f64() * 1000.0);
 
-        // 6. Convert generated tokens (excluding initial prompt/SOT prefix) to text (#213)
+        // 6. Convert generated tokens (excluding initial prompt/SOT prefix) to text (#213, #198)
         let generated = Self::strip_initial_prefix(&tokens, initial_tokens.len());
-        let text = self.tokenizer.decode(generated)?;
+        let text = self
+            .tokenizer
+            .decode_with_eot(generated, self.eot_token())?;
 
         // 7. Extract segments with timestamps from generated tokens only
         let segments = self.segments_from_decode(generated);
@@ -1040,14 +1045,47 @@ impl WhisperApr {
         timestamps::split_long_segments(&[whole], Self::MAX_SUBTITLE_SECS)
     }
 
-    /// The words of the cues, separated by one space.
+    /// Whether `ch` belongs to a CJK / full-width block where adjacent cues are
+    /// joined without inserting an ASCII space (#229).
+    const fn is_cjk_no_space_boundary(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{3000}'..='\u{303F}' // CJK Symbols and Punctuation (。、「」『』)
+            | '\u{3040}'..='\u{309F}' // Hiragana
+            | '\u{30A0}'..='\u{30FF}' // Katakana
+            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+            | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            | '\u{FF00}'..='\u{FFEF}' // Halfwidth and Fullwidth Forms (！？（）)
+        )
+    }
+
+    /// Join the cue texts without inserting spaces between CJK cues while keeping
+    /// a single space between Latin/non-CJK cues (#229).
     fn text_of(segments: &[Segment]) -> String {
-        segments
-            .iter()
-            .map(|seg| seg.text.trim())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+        let mut out = String::new();
+        for seg in segments {
+            let piece = seg.text.trim();
+            if piece.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                let prev_cjk = out
+                    .chars()
+                    .next_back()
+                    .is_some_and(Self::is_cjk_no_space_boundary);
+                let next_cjk = piece
+                    .chars()
+                    .next()
+                    .is_some_and(Self::is_cjk_no_space_boundary);
+                if !(prev_cjk || next_cjk) {
+                    out.push(' ');
+                }
+            }
+            out.push_str(piece);
+        }
+        out
     }
 
     /// Stitch per-window segments onto one timeline.
@@ -1131,12 +1169,13 @@ impl WhisperApr {
         self.decoder.forward_probed(tokens, &audio_features, probe)
     }
 
-    /// Get the end-of-transcription token ID for the current model
-    fn eot_token(&self) -> u32 {
+    /// Get the end-of-transcription token ID for the current model (#198).
+    pub(crate) fn eot_token(&self) -> u32 {
         if self.config.model_family == format::ModelFamily::Moonshine {
             2 // SentencePiece EOS token
         } else {
-            tokenizer::special_tokens::EOT
+            tokenizer::special_tokens::SpecialTokens::from_vocab_size(self.config.n_vocab as usize)
+                .map_or(tokenizer::special_tokens::EOT, |s| s.eot)
         }
     }
 
@@ -2918,7 +2957,7 @@ impl WhisperApr {
             let segments = self.segments_from_decode(&tokens);
 
             // Convert to text
-            let text = self.tokenizer.decode(&tokens)?;
+            let text = self.tokenizer.decode_with_eot(&tokens, self.eot_token())?;
 
             results.push(TranscriptionResult {
                 text,
@@ -2991,7 +3030,7 @@ impl WhisperApr {
 
             let segments = self.segments_from_decode(&tokens);
 
-            let text = self.tokenizer.decode(&tokens)?;
+            let text = self.tokenizer.decode_with_eot(&tokens, self.eot_token())?;
 
             results.push(TranscriptionResult {
                 text,
@@ -7081,6 +7120,90 @@ mod tests {
             out.starts_with(&init) && out.len() > init.len(),
             "expected beam decode output starting with SOT prefix, got {out:?}"
         );
+    }
+
+    /// #198 — For each of the three Whisper vocabularies (51864 English-only,
+    /// 51865 multilingual v2, 51866 large-v3/turbo), `eot_token()` returns that
+    /// vocabulary's EOT (`50256` / `50257` / `50257`), the greedy decoder stops
+    /// at that EOT, and neither `Vocabulary::decode_with_eot` nor
+    /// `BpeTokenizer::decode_with_eot` lets the end token reach the text.
+    #[test]
+    fn eot_token_and_decoders_stop_at_vocab_eot_for_all_three_vocabs() {
+        let cases = [
+            ("english_only_51864", 51864u32, 50256u32),
+            ("multilingual_v2_51865", 51865u32, 50257u32),
+            ("multilingual_v3_51866", 51866u32, 50257u32),
+        ];
+
+        for (label, n_vocab, expected_eot) in cases {
+            let mut cfg = model::ModelConfig::tiny();
+            cfg.n_vocab = n_vocab;
+            cfg.n_audio_layer = 1;
+            cfg.n_text_layer = 1;
+            cfg.n_audio_state = 8;
+            cfg.n_text_state = 8;
+            cfg.n_audio_head = 1;
+            cfg.n_text_head = 1;
+            let model = WhisperApr::from_config(cfg);
+            let eot = model.eot_token();
+            assert_eq!(eot, expected_eot, "{label}: eot_token mismatch");
+
+            // Greedy decoder must stop immediately when logits pick `eot` (50256 on en-only).
+            let decoder = inference::GreedyDecoder::new(16);
+            let mut steps = 0usize;
+            let decoded = decoder
+                .decode(
+                    |_| {
+                        steps += 1;
+                        let mut logits = vec![-10.0_f32; n_vocab as usize];
+                        if steps == 1 {
+                            logits[72] = 10.0; // 'H'
+                        } else {
+                            logits[eot as usize] = 10.0;
+                        }
+                        Ok(logits)
+                    },
+                    &[50258],
+                    eot,
+                )
+                .expect("greedy decode");
+            assert_eq!(
+                steps, 2,
+                "{label}: decoder must stop on EOT ({eot}) at step 2"
+            );
+            assert_eq!(decoded, vec![50258, 72, eot], "{label}: decoded tokens");
+
+            // Even if token 50256 has literal bytes in the vocabulary table,
+            // decode_with_eot must skip `eot` so "<|endoftext|>" never reaches text.
+            let mut vocab = tokenizer::Vocabulary::with_base_tokens();
+            while vocab.len() <= expected_eot as usize {
+                let id = vocab.len();
+                let bytes = if id == expected_eot as usize {
+                    b"<|endoftext|>".to_vec()
+                } else {
+                    b"x".to_vec()
+                };
+                vocab.add_token(bytes);
+            }
+            let bpe = tokenizer::BpeTokenizer::new(vocab.clone());
+            let tok = tokenizer::Tokenizer::Bpe(bpe.clone());
+            let stream = [72u32, 105, eot]; // "Hi" + EOT
+            assert_eq!(
+                vocab.decode_with_eot(&stream, eot).as_deref(),
+                Some("Hi"),
+                "{label}: Vocabulary::decode_with_eot must omit EOT ({eot})"
+            );
+            assert_eq!(
+                bpe.decode_with_eot(&stream, true, eot).expect("bpe decode"),
+                "Hi",
+                "{label}: BpeTokenizer::decode_with_eot must omit EOT ({eot})"
+            );
+            assert_eq!(
+                tok.decode_with_eot(&stream, eot).expect("tok decode"),
+                "Hi",
+                "{label}: Tokenizer::decode_with_eot must omit EOT ({eot})"
+            );
+        }
     }
 
     // =========================================================================
