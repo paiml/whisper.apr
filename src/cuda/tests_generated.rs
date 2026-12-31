@@ -108,7 +108,7 @@ enum DecodeBackend {
 /// Run a timed decode loop using the specified backend, returning tokens and elapsed time.
 #[cfg(feature = "cuda")]
 fn benchmark_decode_loop(
-    cuda_model: &mut crate::cuda::CudaWhisperApr,
+    cuda_model: &mut WhisperCuda,
     encoder_output: &[f32],
     initial_tokens: &[u32],
     num_decode_tokens: usize,
@@ -145,8 +145,8 @@ fn benchmark_decode_loop(
 /// Benchmark CUDA graph replay vs direct execution for cross-attention decoder
 #[cfg(feature = "cuda")]
 fn benchmark_graph_vs_direct(
-    cuda_model: &mut crate::cuda::CudaWhisperApr,
-    enc_gpu: &[f32],
+    cuda_model: &mut WhisperCuda,
+    enc_gpu: &GpuResidentTensor<f32>,
     token_embedding: &[f32],
     enc_seq_len: usize,
     n_layers: u32,
@@ -2429,12 +2429,13 @@ fn test_encoder_performance_diagnostic() {
     // Time convolution frontend
     let conv_start = std::time::Instant::now();
     let conv_output = apr
-        .encoder
+        .encoder()
         .conv_frontend()
+        .expect("Whisper encoder must have conv frontend")
         .forward(&mel)
         .expect("Conv failed");
     let conv_time = conv_start.elapsed();
-    let conv_frames = conv_output.len() / apr.encoder.d_model();
+    let conv_frames = conv_output.len() / apr.encoder().d_model();
     eprintln!("\n[Convolutional Frontend]");
     eprintln!("  Input frames: {}", mel_frames);
     eprintln!("  Output frames: {}", conv_frames);
@@ -2443,10 +2444,10 @@ fn test_encoder_performance_diagnostic() {
     // Time positional embedding addition (should be trivial)
     let pe_start = std::time::Instant::now();
     let mut x = conv_output.clone();
-    let pe = apr.encoder.positional_embedding();
+    let pe = apr.encoder().positional_embedding();
     for pos in 0..conv_frames {
-        for d in 0..apr.encoder.d_model() {
-            x[pos * apr.encoder.d_model() + d] += pe[pos * apr.encoder.d_model() + d];
+        for d in 0..apr.encoder().d_model() {
+            x[pos * apr.encoder().d_model() + d] += pe[pos * apr.encoder().d_model() + d];
         }
     }
     let pe_time = pe_start.elapsed();
@@ -2455,29 +2456,31 @@ fn test_encoder_performance_diagnostic() {
 
     // Time single encoder block
     let block_start = std::time::Instant::now();
-    let _block_output = apr.encoder.blocks()[0].forward(&x).expect("Block 0 failed");
+    let _block_output = apr.encoder().blocks()[0]
+        .forward(&x)
+        .expect("Block 0 failed");
     let block_time = block_start.elapsed();
     eprintln!("\n[Single Encoder Block (Layer 0)]");
     eprintln!("  Time: {:?}", block_time);
     eprintln!(
         "  Projected: {:?} for {} layers",
-        block_time * apr.encoder.n_layers() as u32,
-        apr.encoder.n_layers()
+        block_time * apr.encoder().n_layers() as u32,
+        apr.encoder().n_layers()
     );
 
     // Time full encoder
     let encoder_start = std::time::Instant::now();
-    let _encoder_output = apr.encoder.forward_mel(&mel).expect("Encoder failed");
+    let _encoder_output = apr.encoder().forward_mel(&mel).expect("Encoder failed");
     let encoder_time = encoder_start.elapsed();
     eprintln!("\n[Full Encoder (forward_mel)]");
     eprintln!("  Time: {:?}", encoder_time);
 
     // Breakdown analysis
-    let total_expected = conv_time + pe_time + block_time * apr.encoder.n_layers() as u32;
+    let total_expected = conv_time + pe_time + block_time * apr.encoder().n_layers() as u32;
     eprintln!("\n[Analysis]");
     eprintln!(
         "  Expected (conv + pe + {} blocks): {:?}",
-        apr.encoder.n_layers(),
+        apr.encoder().n_layers(),
         total_expected
     );
     eprintln!("  Actual: {:?}", encoder_time);
@@ -2506,19 +2509,19 @@ fn test_encoder_performance_diagnostic() {
     eprintln!("\n[Weight Finalization]");
     eprintln!(
         "  Block 0 self_attn finalized: {}",
-        apr.encoder.blocks()[0].self_attn.is_finalized()
+        apr.encoder().blocks()[0].self_attn.is_finalized()
     );
     eprintln!(
         "  Block 0 FFN finalized: {}",
-        apr.encoder.blocks()[0].ffn.is_finalized()
+        apr.encoder().blocks()[0].ffn.is_finalized()
     );
 
     // Detailed encoder block breakdown
     eprintln!("\n[Encoder Block Breakdown (Layer 0)]");
 
     // Use the block output from above test (x has positional embedding added)
-    let block = &apr.encoder.blocks()[0];
-    let d_model = apr.encoder.d_model();
+    let block = &apr.encoder().blocks()[0];
+    let d_model = apr.encoder().d_model();
 
     // Layer Norm 1
     let ln1_start = std::time::Instant::now();
@@ -2823,8 +2826,8 @@ fn test_gpu_stream_decoder_multi_iteration() {
 fn benchmark_captured_graph(
     graph: &trueno_gpu::driver::CudaGraph,
     stream: &trueno_gpu::driver::CudaStream,
-    cuda_model: &mut CudaWhisperApr,
-    x_gpu: &GpuResidentTensor,
+    cuda_model: &mut WhisperCuda,
+    x_gpu: &GpuResidentTensor<f32>,
 ) {
     match graph.instantiate() {
         Ok(exec) => {
@@ -3617,7 +3620,10 @@ fn test_gpu_conv1d_vs_cpu() {
 
     // === CPU Conv1d (do all CPU work first to avoid borrow issues) ===
     let (cpu_conv1_gelu, cpu_conv2_gelu, cpu_frontend, cpu_seq_after_conv1) = {
-        let conv_frontend = cuda_model.encoder.conv_frontend();
+        let conv_frontend = cuda_model
+            .encoder
+            .conv_frontend()
+            .expect("Whisper encoder must have conv frontend");
 
         eprintln!("\n[Step 1] CPU Conv1...");
         let cpu_conv1 = conv_frontend.conv1.forward(&mel).expect("CPU conv1");
@@ -4081,6 +4087,7 @@ fn test_encoder_layer_by_layer_divergence() {
     let cpu_conv_output = cuda_model
         .encoder
         .conv_frontend()
+        .expect("Whisper encoder must have conv frontend")
         .forward(&mel)
         .expect("CPU conv");
     let seq_len = cpu_conv_output.len() / d_model;
@@ -4347,6 +4354,7 @@ fn test_encoder_single_layer_step_by_step() {
     let cpu_conv_output = cuda_model
         .encoder
         .conv_frontend()
+        .expect("Whisper encoder must have conv frontend")
         .forward(&mel)
         .expect("CPU conv");
     let seq_len = cpu_conv_output.len() / d_model;

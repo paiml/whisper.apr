@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::cli::args::{Args, ScoreArgs};
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 
+use super::baseline::{check_baseline, BaselineKind};
 use super::{
     count_word_errors, read_words, reference_file_words, report, summary_line, summary_with_range,
     wer_percent, WordErrors,
@@ -50,12 +51,16 @@ pub(super) fn run_set_to(
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
     let rows = score_list(list)?;
+    let (errors, words) = pooled(&rows);
+    let current_wer = wer_percent(errors.total(), words);
     if global.json {
         let report = report::set_report(kind, &rows)?;
         writeln!(out, "{report}")?;
+        if let Some(base) = args.baseline.as_deref() {
+            check_baseline(base, BaselineKind::Set, kind, current_wer)?;
+        }
         return Ok(CommandResult::success(report));
     }
-    let (errors, words) = pooled(&rows);
     let run_in = run_file(&rows, errors.longest_lost_run)
         .map_or_else(String::new, |name| format!(" in {name}"));
     for row in &rows {
@@ -69,6 +74,9 @@ pub(super) fn run_set_to(
     let range = range_text(&rows);
     let line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
     writeln!(out, "{line}")?;
+    if let Some(base) = args.baseline.as_deref() {
+        check_baseline(base, BaselineKind::Set, kind, current_wer)?;
+    }
     Ok(CommandResult::success(line))
 }
 

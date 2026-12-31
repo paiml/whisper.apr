@@ -2,7 +2,6 @@
 //!
 //! The word rules are the same for every engine; see the `--reference` help text.
 
-use std::fs;
 use std::path::Path;
 
 use clap::ValueEnum;
@@ -251,7 +250,7 @@ fn read_words(path: &Path) -> CliResult<Vec<String>> {
     if !path.exists() {
         return Err(CliError::FileNotFound(path.display().to_string()));
     }
-    let content = fs::read_to_string(path)?;
+    let content = crate::cli::fs_io::read_to_string(path)?;
     let is_srt = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("srt"));
@@ -313,12 +312,22 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
         s
     };
     println!("{line}");
+    if let Some(base) = args.baseline.as_deref() {
+        baseline::check_baseline(
+            base,
+            baseline::BaselineKind::File,
+            kind,
+            wer_percent(errors.total(), reference.len()),
+        )?;
+    }
     Ok(CommandResult::success(line))
 }
 
+mod baseline;
 mod report;
 mod set;
 mod terms;
+pub use baseline::{check_baseline, load_baseline, Baseline, BaselineKind};
 pub use set::run_set;
 pub use terms::{count_term_errors, load_terms, TermErrors};
 

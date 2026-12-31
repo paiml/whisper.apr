@@ -23,14 +23,14 @@ pub(super) fn run_probe(
     // GH-42: global flags (--verbose, --quiet, --json) not yet used in probe
     crate::cli::commands::warn_ignored_global(global, "probe");
     // Load model
-    let model_bytes =
-        fs::read(&args.model).map_err(|e| CliError::InvalidArgument(format!("Model: {e}")))?;
+    let model_bytes = crate::cli::fs_io::read_bytes(&args.model)
+        .map_err(|e| CliError::InvalidArgument(format!("Model: {e}")))?;
     let whisper = WhisperApr::load_from_apr(&model_bytes)
         .map_err(|e| CliError::InvalidArgument(format!("Model load: {e}")))?;
 
     // Load audio
-    let audio_bytes =
-        fs::read(&args.audio).map_err(|e| CliError::InvalidArgument(format!("Audio: {e}")))?;
+    let audio_bytes = crate::cli::fs_io::read_bytes(&args.audio)
+        .map_err(|e| CliError::InvalidArgument(format!("Audio: {e}")))?;
     let samples = super::super::commands::load_audio_samples(args.audio.as_path(), &audio_bytes)?;
 
     // Determine decoder input tokens
@@ -180,8 +180,8 @@ pub(super) fn run_parity(
 
 /// Load and parse a probe output JSON file.
 fn load_probe_output(path: &Path, label: &str) -> CliResult<ProbeOutput> {
-    let json =
-        fs::read_to_string(path).map_err(|e| CliError::InvalidArgument(format!("{label}: {e}")))?;
+    let json = crate::cli::fs_io::read_to_string(path)
+        .map_err(|e| CliError::InvalidArgument(format!("{label}: {e}")))?;
     serde_json::from_str(&json)
         .map_err(|e| CliError::InvalidArgument(format!("Parse {label}: {e}")))
 }
@@ -306,8 +306,8 @@ pub(super) fn run_config_check(
     // GH-42: global flags (--verbose, --quiet, --json) not yet used in config-check
     crate::cli::commands::warn_ignored_global(global, "config-check");
     // Load model
-    let model_bytes =
-        fs::read(&args.model).map_err(|e| CliError::InvalidArgument(format!("Model: {e}")))?;
+    let model_bytes = crate::cli::fs_io::read_bytes(&args.model)
+        .map_err(|e| CliError::InvalidArgument(format!("Model: {e}")))?;
     let whisper = WhisperApr::load_from_apr(&model_bytes)
         .map_err(|e| CliError::InvalidArgument(format!("Model load: {e}")))?;
 
