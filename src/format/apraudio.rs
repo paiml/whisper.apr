@@ -10,6 +10,9 @@
 //! - `[24..32]` : `payload_len: u64` (exact byte length after header)
 //! - `[32..64]` : `payload_blake3: [u8; 32]` (BLAKE3-256 of payload bytes)
 
+#[cfg(not(feature = "std"))]
+use alloc::{format, vec::Vec};
+
 use crate::error::{WhisperError, WhisperResult};
 
 /// Fixed 64-byte header size for `.apraudio` shards.
@@ -171,15 +174,16 @@ pub fn blake3_256(input: &[u8]) -> [u8; 32] {
     let root_cv = if input.len() <= CHUNK_LEN {
         compress_chunk(input, 0, true)
     } else {
-        let mut stack: Vec<[u32; 8]> = Vec::new();
-        let chunks: Vec<&[u8]> = input.chunks(CHUNK_LEN).collect();
-        let last_idx = chunks.len() - 1;
-        for (i, chunk) in chunks.iter().enumerate() {
+        let mut stack = [[0u32; 8]; 54];
+        let mut stack_len = 0usize;
+        let last_idx = input.len().div_ceil(CHUNK_LEN) - 1;
+        for (i, chunk) in input.chunks(CHUNK_LEN).enumerate() {
             let mut cv = compress_chunk(chunk, i as u64, false);
             if i < last_idx {
                 let mut total = (i as u64) + 1;
                 while total & 1 == 0 {
-                    let left = stack.pop().unwrap_or(IV);
+                    stack_len -= 1;
+                    let left = stack[stack_len];
                     cv = first_8_words(compress(
                         &IV,
                         &parent_block(left, cv),
@@ -190,11 +194,15 @@ pub fn blake3_256(input: &[u8]) -> [u8; 32] {
                     total >>= 1;
                 }
             }
-            stack.push(cv);
+            stack[stack_len] = cv;
+            stack_len += 1;
         }
-        let mut right = stack.pop().unwrap_or(IV);
-        while let Some(left) = stack.pop() {
-            let flags = PARENT | if stack.is_empty() { ROOT } else { 0 };
+        stack_len -= 1;
+        let mut right = stack[stack_len];
+        while stack_len > 0 {
+            stack_len -= 1;
+            let left = stack[stack_len];
+            let flags = PARENT | if stack_len == 0 { ROOT } else { 0 };
             right = first_8_words(compress(
                 &IV,
                 &parent_block(left, right),
@@ -443,6 +451,8 @@ pub fn write_apraudio_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::{string::String, vec};
 
     fn to_hex(bytes: &[u8; 32]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
