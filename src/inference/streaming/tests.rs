@@ -1341,8 +1341,10 @@ fn test_create_partial_result_chunk_index_after_two_full_chunks() {
     let mut transcriber = StreamingTranscriber::new(deterministic_streaming_config(true));
 
     // Process two full chunks
+    // 9 frames (4320 samples) fills one 4000-sample chunk without overflowing a 3rd chunk
+    // once #223 preserves unread samples in the input buffer.
     for _ in 0..2 {
-        let full = vec![0.1f32; 5000];
+        let full = vec![0.1f32; 4320];
         transcriber.push_audio(&full);
         let _ = transcriber.process().expect("process should succeed");
     }
@@ -1358,15 +1360,14 @@ fn test_create_partial_result_chunk_index_after_two_full_chunks() {
     transcriber.push_audio(&partial_audio);
 
     let result = transcriber.process().expect("process should succeed");
-    if let Some(partial) = result {
-        assert_eq!(
-            partial.chunk_index, current_index,
-            "partial chunk_index should match transcriber chunk_index ({})",
-            current_index
-        );
-        assert!(!partial.is_final);
-        assert_eq!(partial.text, "[listening...]");
-    }
+    let partial = result.expect("should return partial after two full chunks");
+    assert_eq!(
+        partial.chunk_index, current_index,
+        "partial chunk_index should match transcriber chunk_index ({})",
+        current_index
+    );
+    assert!(!partial.is_final);
+    assert_eq!(partial.text, "[listening...]");
 }
 
 /// Verify that create_partial_result with very high progress (~96%)
