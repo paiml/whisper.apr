@@ -112,27 +112,27 @@ impl SegmentExtractor {
     }
 }
 
-/// Extract segments with timestamps from token sequence
+/// Extract segments with timestamps from token sequence using vocabulary-specific special tokens.
 ///
-/// # Arguments
-/// * `tokens` - Token sequence from decoder
-/// * `tokenizer_decode` - Function to decode tokens to text
-///
-/// # Returns
-/// Vector of segments with timestamps and text
-pub fn extract_segments<F>(tokens: &[u32], mut tokenizer_decode: F) -> Vec<Segment>
+/// Uses `specials.timestamp_base` (`50363` for English-only 51864, `50364` for
+/// multilingual v1/v2 51865, `50365` for large-v3 / turbo 51866) so `<|0.00|>`
+/// always maps to `0.00 s` and `<|notimestamps|>` is never treated as a time (#188).
+pub fn extract_segments_with_specials<F>(
+    tokens: &[u32],
+    specials: &special_tokens::SpecialTokens,
+    mut tokenizer_decode: F,
+) -> Vec<Segment>
 where
     F: FnMut(&[u32]) -> Option<String>,
 {
     let mut extractor = SegmentExtractor::new();
 
     for &token in tokens {
-        if is_control_token(token) {
+        if specials.is_control_token(token) {
             continue;
         }
 
-        if special_tokens::is_timestamp(token) {
-            let time = special_tokens::timestamp_to_seconds(token).unwrap_or(0.0);
+        if let Some(time) = specials.timestamp_to_seconds(token) {
             extractor.handle_timestamp(time, &mut tokenizer_decode);
         } else {
             extractor.current_tokens.push(token);
@@ -141,6 +141,28 @@ where
 
     extractor.finalize_remaining(&mut tokenizer_decode);
     extractor.segments
+}
+
+/// Extract segments with timestamps from token sequence (v2 51865 layout).
+///
+/// Prefer [`extract_segments_with_specials`] when the model's [`special_tokens::SpecialTokens`]
+/// are known.
+///
+/// # Arguments
+/// * `tokens` - Token sequence from decoder
+/// * `tokenizer_decode` - Function to decode tokens to text
+///
+/// # Returns
+/// Vector of segments with timestamps and text
+pub fn extract_segments<F>(tokens: &[u32], tokenizer_decode: F) -> Vec<Segment>
+where
+    F: FnMut(&[u32]) -> Option<String>,
+{
+    extract_segments_with_specials(
+        tokens,
+        &special_tokens::SpecialTokens::multilingual(),
+        tokenizer_decode,
+    )
 }
 
 /// Check if a token is a control token (SOT, EOT, LANG, TASK, etc.)
@@ -207,10 +229,19 @@ pub fn get_timestamps(tokens: &[u32]) -> Vec<(usize, f32)> {
         .collect()
 }
 
-/// Check if token sequence has timestamps
+/// Check if token sequence has timestamps using vocabulary-specific special tokens (#188).
+#[must_use]
+pub fn has_timestamps_with_specials(
+    tokens: &[u32],
+    specials: &special_tokens::SpecialTokens,
+) -> bool {
+    tokens.iter().any(|&t| specials.is_timestamp(t))
+}
+
+/// Check if token sequence has timestamps (v2 51865 layout).
 #[must_use]
 pub fn has_timestamps(tokens: &[u32]) -> bool {
-    tokens.iter().any(|&t| special_tokens::is_timestamp(t))
+    has_timestamps_with_specials(tokens, &special_tokens::SpecialTokens::multilingual())
 }
 
 /// Count text tokens (non-special, non-timestamp)

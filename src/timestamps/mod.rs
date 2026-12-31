@@ -33,8 +33,9 @@ pub use alignment::{
 pub use boundaries::{BoundaryConfig, BoundaryDetector, WordBoundary};
 pub use interpolation::{InterpolationConfig, TimestampInterpolator, TokenTimestamp};
 pub use segment::{
-    count_text_tokens, estimate_duration_from_tokens, extract_segments, get_timestamps,
-    has_timestamps, is_control_token, is_timestamp, merge_segments, parse_timestamp_pairs,
+    count_text_tokens, estimate_duration_from_tokens, extract_segments,
+    extract_segments_with_specials, get_timestamps, has_timestamps, has_timestamps_with_specials,
+    is_control_token, is_timestamp, merge_segments, parse_timestamp_pairs,
     seconds_to_timestamp_token, split_long_segments, timestamp_to_seconds, MAX_TIMESTAMP_SECONDS,
     MAX_TIMESTAMP_TOKENS, TIMESTAMP_RESOLUTION,
 };
