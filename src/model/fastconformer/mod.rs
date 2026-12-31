@@ -99,13 +99,13 @@ impl FastConformerConfig {
     }
 }
 
-/// FastConformer acoustic encoder (`ConvSubsampling8x` + stacked blocks + final `LayerNorm`).
+/// FastConformer acoustic encoder (`ConvSubsampling8x` + stacked blocks + optional final `LayerNorm`).
 #[derive(Debug, Clone)]
 pub struct FastConformerEncoder {
     config: FastConformerConfig,
     subsampling: ConvSubsampling8x,
     layers: Vec<FastConformerBlock>,
-    final_norm: NormParams,
+    final_norm: Option<NormParams>,
 }
 
 impl FastConformerEncoder {
@@ -120,7 +120,7 @@ impl FastConformerEncoder {
             config,
             subsampling,
             layers,
-            final_norm: NormParams::new(config.d_model),
+            final_norm: Some(NormParams::new(config.d_model)),
         })
     }
 
@@ -131,6 +131,20 @@ impl FastConformerEncoder {
     pub fn from_weights(
         config: FastConformerConfig,
         weights: FastConformerEncoderWeights,
+    ) -> Result<Self, &'static str> {
+        Self::from_weights_with_final_norm(config, weights, true)
+    }
+
+    /// Build a [`FastConformerEncoder`] from validated trained weights, optionally
+    /// omitting the post-stack `final_norm` (HuggingFace `ParakeetForTDT` applies
+    /// per-layer `norm_out` with no extra final encoder norm).
+    ///
+    /// # Errors
+    /// Returns an error if `config`, layer count, or any weight tensor is invalid.
+    pub fn from_weights_with_final_norm(
+        config: FastConformerConfig,
+        weights: FastConformerEncoderWeights,
+        apply_final_norm: bool,
     ) -> Result<Self, &'static str> {
         config.validate()?;
         if weights.layers.len() != config.n_layers {
@@ -143,7 +157,14 @@ impl FastConformerEncoder {
             .into_iter()
             .map(|layer_w| FastConformerBlock::from_weights(config, layer_w))
             .collect::<Result<Vec<_>, _>>()?;
-        let final_norm = NormParams::from_weights(weights.final_norm, config.d_model)?;
+        let final_norm = if apply_final_norm {
+            Some(NormParams::from_weights(
+                weights.final_norm,
+                config.d_model,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             config,
             subsampling,
@@ -171,7 +192,10 @@ impl FastConformerEncoder {
         for layer in &self.layers {
             hidden = layer.forward(&hidden, out_frames)?;
         }
-        let out = self.final_norm.apply(&hidden);
+        let out = match &self.final_norm {
+            Some(norm) => norm.apply(&hidden),
+            None => hidden,
+        };
         if !out.iter().all(|val| val.is_finite()) {
             return Err("non-finite encoder output");
         }

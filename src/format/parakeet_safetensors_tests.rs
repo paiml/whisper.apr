@@ -452,3 +452,15 @@ fn test_vocab_tsv_rejects_blank_interior_lines_and_preserves_crlf() {
     assert!(ParakeetVocab::from_vocab_tsv("\n<unk>\t0.0\n").is_err());
     assert!(ParakeetVocab::from_vocab_tsv("<unk>\t0.0\n\n").is_err());
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn test_parakeet_vocab_from_hf_tokenizer_json() {
+    let json = r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"\u2581Hello":1,"\u2581world.":2}}}"#;
+    let vocab = ParakeetVocab::from_hf_tokenizer_json(json).expect("parse hf tokenizer.json");
+    assert_eq!(vocab.len(), 3);
+    assert_eq!(vocab.decode_ids(&[1, 2, 3], 3), "Hello world.");
+
+    let gap = r#"{"model":{"vocab":{"a":0,"b":2}}}"#;
+    assert!(ParakeetVocab::from_hf_tokenizer_json(gap).is_err());
+}

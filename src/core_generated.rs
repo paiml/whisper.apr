@@ -316,6 +316,9 @@ pub struct WhisperApr {
     resampler: Option<audio::SincResampler>,
     /// Whether trained weights have been loaded
     weights_loaded: bool,
+    /// Optional Parakeet-TDT runtime loaded from an `APR2_TDT` bundle (`WAPR-TDT-001`)
+    #[cfg(feature = "std")]
+    parakeet: Option<Box<model::transducer::parakeet_runtime::ParakeetTdtModel>>,
 }
 
 impl WhisperApr {
@@ -359,6 +362,21 @@ impl WhisperApr {
             conv_stem,
             resampler: None,
             weights_loaded: false,
+            #[cfg(feature = "std")]
+            parakeet: None,
+        }
+    }
+
+    /// Returns `true` when this instance is backed by a Parakeet-TDT (`APR2_TDT`) model.
+    #[must_use]
+    pub const fn is_parakeet(&self) -> bool {
+        #[cfg(feature = "std")]
+        {
+            self.parakeet.is_some()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            false
         }
     }
 
@@ -470,6 +488,20 @@ impl WhisperApr {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
+        #[cfg(feature = "std")]
+        if let Some(ref parakeet) = self.parakeet {
+            let out = parakeet
+                .transcribe_pcm(audio, None)
+                .map_err(|e| error::WhisperError::Inference(e.to_string()))?;
+            let (text, segments) = parakeet.decode_to_segments(&out);
+            let language = options.language.unwrap_or_else(|| "en".to_string());
+            return Ok(TranscriptionResult {
+                text,
+                language,
+                segments,
+                profiling: None,
+            });
+        }
         Self::transcribe_windows(audio, &options, |window, window_options| {
             self.transcribe_single_chunk(window, window_options.clone())
         })
@@ -1949,6 +1981,18 @@ impl WhisperApr {
 
         // Phase 1: Parsing header
         callback(&tracker.to_progress());
+        #[cfg(feature = "std")]
+        if data.starts_with(format::parakeet_apr_io::PARAKEET_APR_MAGIC) {
+            let parakeet =
+                model::transducer::parakeet_runtime::ParakeetTdtModel::load_from_apr(data)
+                    .map_err(|e| error::WhisperError::Format(e.to_string()))?;
+            let mut shell = Self::from_config(model::ModelConfig::tiny());
+            shell.weights_loaded = true;
+            shell.parakeet = Some(Box::new(parakeet));
+            tracker.complete();
+            callback(&tracker.to_progress());
+            return Ok(shell);
+        }
         // #94 + checksum: refuse v1 by version and a corrupt trailer before parsing.
         format::precheck_apr_bytes(data)?;
         let reader = format::AprV2ReaderRef::from_bytes(data)
@@ -2031,6 +2075,8 @@ impl WhisperApr {
             conv_stem,
             resampler: None,
             weights_loaded: true,
+            #[cfg(feature = "std")]
+            parakeet: None,
         })
     }
 
@@ -2941,6 +2987,8 @@ impl WhisperApr {
                     conv_stem,
                     resampler,
                     weights_loaded,
+                    #[cfg(feature = "std")]
+                    parakeet: None,
                 },
                 err,
             )
@@ -2966,6 +3014,8 @@ impl WhisperApr {
             conv_stem: None,
             resampler: None,
             weights_loaded,
+            #[cfg(feature = "std")]
+            parakeet: None,
         }
     }
 

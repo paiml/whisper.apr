@@ -47,11 +47,30 @@ impl LinearLayer {
     }
 
     pub(crate) fn apply(&self, input: &[f32]) -> Vec<f32> {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            let n_rows = input.len() / self.in_dim;
+            if n_rows >= 8 {
+                let mut out = vec![0.0_f32; n_rows * self.out_dim];
+                out.par_chunks_exact_mut(self.out_dim)
+                    .zip(input.par_chunks_exact(self.in_dim))
+                    .for_each(|(out_row, row)| {
+                        for ((dst, w_row), &bia) in out_row
+                            .iter_mut()
+                            .zip(self.weight.chunks_exact(self.in_dim))
+                            .zip(&self.bias)
+                        {
+                            *dst = crate::simd::dot_nalloc(row, w_row) + bia;
+                        }
+                    });
+                return out;
+            }
+        }
         let mut out = Vec::with_capacity((input.len() / self.in_dim) * self.out_dim);
         for row in input.chunks_exact(self.in_dim) {
             for (w_row, &bia) in self.weight.chunks_exact(self.in_dim).zip(&self.bias) {
-                let acc: f32 = row.iter().zip(w_row).map(|(&lhs, &rhs)| lhs * rhs).sum();
-                out.push(acc + bia);
+                out.push(crate::simd::dot_nalloc(row, w_row) + bia);
             }
         }
         out

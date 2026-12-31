@@ -195,6 +195,8 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         )),
         Command::Score(s) => run_score(s.clone(), &args),
         Command::Align(a) => crate::cli::align_cmd::run_align(a, &args),
+        #[cfg(feature = "std")]
+        Command::Tdt(t) => crate::cli::tdt_cli::run_tdt(t, &args),
     }
 }
 
@@ -728,7 +730,10 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     let options = build_transcribe_options(&args, global.verbose);
 
     #[cfg(feature = "realizar-gpu")]
-    let cuda_available = !use_gpu && !args.no_gpu && realizar::cuda::CudaExecutor::is_available();
+    let cuda_available = !whisper.is_parakeet()
+        && !use_gpu
+        && !args.no_gpu
+        && realizar::cuda::CudaExecutor::is_available();
     #[cfg(not(feature = "realizar-gpu"))]
     let cuda_available = false;
 

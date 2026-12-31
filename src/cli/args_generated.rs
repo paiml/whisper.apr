@@ -191,6 +191,10 @@ pub enum Command {
 
     /// Force-align known reference text against audio with whole-sample timestamps (#236)
     Align(crate::cli::align_cmd::AlignArgs),
+
+    /// Parakeet-TDT model conversion tools (WAPR-TDT-001)
+    #[cfg(feature = "std")]
+    Tdt(crate::cli::tdt_cli::TdtCliArgs),
 }
 
 /// Arguments for transcribe command

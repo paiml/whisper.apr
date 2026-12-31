@@ -34,6 +34,8 @@ pub mod output;
 pub mod parity;
 pub mod scoreboard;
 #[cfg(feature = "std")]
+pub mod tdt_cli;
+#[cfg(feature = "std")]
 pub mod tdt_cmd;
 pub(crate) mod transcribe_options;
 #[cfg(test)]

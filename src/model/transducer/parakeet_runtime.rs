@@ -1,6 +1,7 @@
 //! End-to-end Parakeet-TDT acoustic-to-token runtime (`WAPR-TDT-001`).
 
 use crate::audio::nemo_mel::{NemoMelConfig, NemoMelExtractor};
+use crate::format::parakeet_safetensors::ParakeetVocab;
 use crate::model::fastconformer::{ConvSubsampling8x, FastConformerConfig, FastConformerEncoder};
 
 use super::int4_linear::Int4LinearBlock;
@@ -52,6 +53,7 @@ pub struct ParakeetTdtModel {
     joint: TdtJointNetwork,
     decoder_config: TransducerConfig,
     bucket_multiple: usize,
+    vocab: Option<ParakeetVocab>,
 }
 
 impl ParakeetTdtModel {
@@ -87,6 +89,7 @@ impl ParakeetTdtModel {
             joint,
             decoder_config,
             bucket_multiple,
+            vocab: None,
         })
     }
 
@@ -147,6 +150,39 @@ impl ParakeetTdtModel {
     #[must_use]
     pub const fn bucket_multiple(&self) -> usize {
         self.bucket_multiple
+    }
+
+    /// Attach a SentencePiece vocabulary for text and segment decoding.
+    #[must_use]
+    pub fn with_vocab(mut self, vocab: ParakeetVocab) -> Self {
+        self.vocab = Some(vocab);
+        self
+    }
+
+    /// Return the attached vocabulary, if any.
+    #[must_use]
+    pub const fn vocab(&self) -> Option<&ParakeetVocab> {
+        self.vocab.as_ref()
+    }
+
+    /// Decode emitted transducer tokens into full text and timed [`crate::Segment`] cues
+    /// suitable for SRT/VTT/JSON output.
+    #[must_use]
+    pub fn decode_to_segments(
+        &self,
+        transcript: &ParakeetTranscript,
+    ) -> (String, Vec<crate::Segment>) {
+        let Some(vocab) = self.vocab.as_ref() else {
+            let ids: Vec<u32> = transcript.tokens.iter().map(|t| t.token_id).collect();
+            let text = ids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            return (text, Vec::new());
+        };
+        let shift = self.decoder_config.frame_shift_secs;
+        let blank = self.decoder_config.blank_id;
+        let all_ids: Vec<u32> = transcript.tokens.iter().map(|t| t.token_id).collect();
+        let full_text = vocab.decode_ids(&all_ids, blank);
+        let segments = group_tokens_into_segments(&transcript.tokens, vocab, blank, shift);
+        (full_text, segments)
     }
 
     /// Run `PCM -> NemoMelExtractor -> bucket -> FastConformer -> TDT greedy decode`.
@@ -272,6 +308,60 @@ fn det_weights(len: usize, scale: f32, seed: usize) -> Vec<f32> {
             (mixed as f32 - 9.0) * step
         })
         .collect()
+}
+
+fn flush_segment(
+    buf: &mut Vec<TransducerToken>,
+    vocab: &ParakeetVocab,
+    blank_id: u32,
+    frame_shift: f32,
+    out: &mut Vec<crate::Segment>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let ids: Vec<u32> = buf.iter().map(|t| t.token_id).collect();
+    let text = vocab.decode_ids(&ids, blank_id);
+    if !text.is_empty() {
+        let start = buf[0].start_secs(frame_shift);
+        let end = buf[buf.len() - 1].end_secs(frame_shift).max(start);
+        out.push(crate::Segment {
+            start,
+            end,
+            text,
+            tokens: ids,
+        });
+    }
+    buf.clear();
+}
+
+fn group_tokens_into_segments(
+    tokens: &[TransducerToken],
+    vocab: &ParakeetVocab,
+    blank_id: u32,
+    frame_shift: f32,
+) -> Vec<crate::Segment> {
+    const MAX_PAUSE_SECS: f32 = 0.8;
+    const MAX_TOKENS_PER_CUE: usize = 24;
+    let mut segments = Vec::new();
+    let mut cur: Vec<TransducerToken> = Vec::new();
+    for &tok in tokens {
+        let piece = vocab.token(tok.token_id).unwrap_or("");
+        let starts_word = piece.starts_with('\u{2581}');
+        if let Some(prev) = cur.last() {
+            let gap = tok.start_secs(frame_shift) - prev.end_secs(frame_shift);
+            if gap >= MAX_PAUSE_SECS || (cur.len() >= MAX_TOKENS_PER_CUE && starts_word) {
+                flush_segment(&mut cur, vocab, blank_id, frame_shift, &mut segments);
+            }
+        }
+        cur.push(tok);
+        let ends_sentence = piece.ends_with('.') || piece.ends_with('?') || piece.ends_with('!');
+        if ends_sentence {
+            flush_segment(&mut cur, vocab, blank_id, frame_shift, &mut segments);
+        }
+    }
+    flush_segment(&mut cur, vocab, blank_id, frame_shift, &mut segments);
+    segments
 }
 
 #[cfg(test)]
