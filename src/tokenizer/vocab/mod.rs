@@ -504,15 +504,17 @@ impl Vocabulary {
             .position(|r| r.first.as_slice() == first && r.second.as_slice() == second)
     }
 
-    /// Decode token IDs to string
+    /// Decode token IDs to string, skipping special tokens `>= eot` (#198).
     ///
     /// # Arguments
     /// * `tokens` - Token IDs to decode
+    /// * `eot` - End-of-text token ID for the model's vocabulary (`50256` for
+    ///   English-only 51864, `50257` for multilingual 51865/51866)
     ///
     /// # Returns
-    /// Decoded string, or None if any token is invalid
+    /// Decoded string, or None if any non-special token is invalid
     #[must_use]
-    pub fn decode(&self, tokens: &[u32]) -> Option<String> {
+    pub fn decode_with_eot(&self, tokens: &[u32], eot: u32) -> Option<String> {
         if tokens.is_empty() {
             return Some(String::new());
         }
@@ -521,7 +523,7 @@ impl Vocabulary {
         let mut bytes = Vec::new();
         for &token_id in tokens {
             // Skip special tokens for text output
-            if token_id >= special_tokens::EOT {
+            if token_id >= eot {
                 continue;
             }
             let token_bytes = self.get_bytes(token_id)?;
@@ -530,6 +532,24 @@ impl Vocabulary {
 
         // Convert bytes to UTF-8 string (lossy conversion for robustness)
         Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Decode token IDs to string
+    ///
+    /// Derives `eot` from the vocabulary size when known (51864 -> 50256,
+    /// 51865/51866 -> 50257), falling back to [`special_tokens::EOT`].
+    /// Prefer [`Self::decode_with_eot`] when the model's `SpecialTokens` are known.
+    ///
+    /// # Arguments
+    /// * `tokens` - Token IDs to decode
+    ///
+    /// # Returns
+    /// Decoded string, or None if any token is invalid
+    #[must_use]
+    pub fn decode(&self, tokens: &[u32]) -> Option<String> {
+        let eot = special_tokens::SpecialTokens::from_vocab_size(self.id_to_bytes.len())
+            .map_or(special_tokens::EOT, |s| s.eot);
+        self.decode_with_eot(tokens, eot)
     }
 
     /// Get number of merge rules

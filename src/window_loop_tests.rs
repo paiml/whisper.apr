@@ -397,3 +397,88 @@ fn a_long_untimed_recording_keeps_numbers_and_domains_whole() {
     let cues: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(cues, ["It costs 3.5 dollars.", "See example.com today."]);
 }
+
+/// #229 — Over-30 s Chinese/Japanese recording WITHOUT time marks: cues split on
+/// `。`/`！`/`？` (keeping `」`/`』`/`”`/`）`) and joined text adds no spaces.
+#[test]
+fn long_cjk_untimed_recording_splits_fullwidth_and_adds_no_spaces() {
+    let options = TranscribeOptions::default();
+    let w1 = "今日は晴れです。「本当？」そうです！";
+    let w2 = "明日も晴れです。（確定。）";
+    let mut call = 0usize;
+    let out = WhisperApr::transcribe_windows(&audio(65), &options, |_, _| {
+        call += 1;
+        let text = match call {
+            1 => w1,
+            2 => w2,
+            _ => "",
+        };
+        Ok(TranscriptionResult {
+            text: text.to_string(),
+            ..result(vec![])
+        })
+    })
+    .expect("the stand-in decoder never fails");
+    let cues: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(
+        cues,
+        [
+            "今日は晴れです。",
+            "「本当？」",
+            "そうです！",
+            "明日も晴れです。",
+            "（確定。）"
+        ]
+    );
+    assert_eq!(
+        out.text,
+        "今日は晴れです。「本当？」そうです！明日も晴れです。（確定。）"
+    );
+}
+
+/// #229 — Over-30 s Chinese/Japanese recording WITH time marks: joined text
+/// preserves exact model output with zero added spaces, while English keeps spaces.
+#[test]
+fn long_cjk_timed_recording_joins_without_spaces_and_english_keeps_spaces() {
+    let seg = |start, end, text: &str| Segment {
+        start,
+        end,
+        text: text.to_string(),
+        tokens: vec![],
+    };
+    let options = TranscribeOptions::default();
+    let mut call = 0usize;
+    let cjk = WhisperApr::transcribe_windows(&audio(65), &options, |_, _| {
+        call += 1;
+        let segs = match call {
+            1 => vec![seg(0.0, 14.0, "第一句。"), seg(14.0, 28.0, "第二句！")],
+            2 => vec![seg(0.0, 15.0, "「第三句？」"), seg(15.0, 25.0, "第四句。")],
+            _ => vec![],
+        };
+        Ok(result(segs))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(cjk.text, "第一句。第二句！「第三句？」第四句。");
+
+    let mut en_call = 0usize;
+    let en = WhisperApr::transcribe_windows(&audio(65), &options, |_, _| {
+        en_call += 1;
+        let segs = match en_call {
+            1 => vec![
+                seg(0.0, 14.0, "First sentence."),
+                seg(14.0, 28.0, "Second one."),
+            ],
+            2 => vec![
+                seg(0.0, 15.0, "Third sentence."),
+                seg(15.0, 25.0, "Fourth one."),
+            ],
+            _ => vec![],
+        };
+        Ok(result(segs))
+    })
+    .expect("the stand-in decoder never fails");
+    assert_eq!(
+        en.text,
+        "First sentence. Second one. Third sentence. Fourth one."
+    );
+}

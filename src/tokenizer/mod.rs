@@ -169,6 +169,31 @@ impl BpeTokenizer {
         self.decode_with_options(tokens, false)
     }
 
+    /// Decode token IDs to text, filtering special tokens `>= eot` (#198).
+    ///
+    /// # Errors
+    /// Returns error if any non-special token ID is invalid.
+    pub fn decode_with_eot(
+        &self,
+        tokens: &[u32],
+        skip_special: bool,
+        eot: u32,
+    ) -> WhisperResult<String> {
+        if tokens.is_empty() {
+            return Ok(String::new());
+        }
+
+        let filtered: Vec<u32> = if skip_special {
+            tokens.iter().filter(|&&t| t < eot).copied().collect()
+        } else {
+            tokens.to_vec()
+        };
+
+        self.vocab
+            .decode_with_eot(&filtered, eot)
+            .ok_or_else(|| WhisperError::Tokenizer("invalid token ID".into()))
+    }
+
     /// Decode token IDs to text, filtering special tokens
     ///
     /// # Arguments
@@ -181,23 +206,9 @@ impl BpeTokenizer {
     /// # Errors
     /// Returns error if any token ID is invalid
     pub fn decode_with_options(&self, tokens: &[u32], skip_special: bool) -> WhisperResult<String> {
-        if tokens.is_empty() {
-            return Ok(String::new());
-        }
-
-        let filtered: Vec<u32> = if skip_special {
-            tokens
-                .iter()
-                .filter(|&&t| t < special_tokens::EOT)
-                .copied()
-                .collect()
-        } else {
-            tokens.to_vec()
-        };
-
-        self.vocab
-            .decode(&filtered)
-            .ok_or_else(|| WhisperError::Tokenizer("invalid token ID".into()))
+        let eot = special_tokens::SpecialTokens::from_vocab_size(self.vocab.len())
+            .map_or(special_tokens::EOT, |s| s.eot);
+        self.decode_with_eot(tokens, skip_special, eot)
     }
 
     /// Get vocabulary reference
@@ -247,6 +258,17 @@ impl Tokenizer {
     pub fn decode(&self, tokens: &[u32]) -> WhisperResult<String> {
         match self {
             Self::Bpe(t) => t.decode(tokens),
+            Self::SentencePiece(t) => t.decode(tokens),
+        }
+    }
+
+    /// Decode token IDs to text, skipping special tokens `>= eot` for BPE (#198).
+    ///
+    /// # Errors
+    /// Returns error if decoding fails
+    pub fn decode_with_eot(&self, tokens: &[u32], eot: u32) -> WhisperResult<String> {
+        match self {
+            Self::Bpe(t) => t.decode_with_eot(tokens, true, eot),
             Self::SentencePiece(t) => t.decode(tokens),
         }
     }
