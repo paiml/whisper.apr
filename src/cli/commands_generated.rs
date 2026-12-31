@@ -1439,7 +1439,9 @@ fn compute_mirrored_output_path(
 fn atomic_write_transcription(output_path: &Path, content: &str) -> Result<(), CliError> {
     // Ensure parent directory exists (spec §H point 106)
     if let Some(parent) = output_path.parent() {
-        crate::cli::fs_io::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            crate::cli::fs_io::create_dir_all(parent)?;
+        }
     }
 
     // Create temporary file for atomic write

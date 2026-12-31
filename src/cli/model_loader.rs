@@ -744,10 +744,20 @@ const GGUF_MAGIC: u32 = 0x4655_4747;
 /// matching whisper.cpp's mmap-based loading strategy.
 fn load_model_from_path(path: &std::path::Path) -> ModelLoaderResult<WhisperApr> {
     let file = crate::cli::fs_io::open_file(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| crate::cli::fs_io::with_path(path, &e))?;
+    if meta.is_dir() {
+        return Err(ModelLoaderError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: is a directory", path.display()),
+        )));
+    }
 
     // SAFETY: The file is opened read-only and not modified during the lifetime
     // of the mmap. The mmap is used only within this function scope.
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    let mmap =
+        unsafe { memmap2::Mmap::map(&file).map_err(|e| crate::cli::fs_io::with_path(path, &e))? };
     let bytes: &[u8] = &mmap;
 
     // Check for GGUF magic in first 4 bytes
@@ -917,6 +927,24 @@ mod tests {
             base_path.ends_with("moonshine-base.apr"),
             "Path should end with moonshine-base.apr: {}",
             base_path.display()
+        );
+    }
+
+    #[test]
+    fn load_model_from_path_directory_names_path() {
+        let dir =
+            std::env::temp_dir().join(format!("whisper_apr_model_dir_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let err = load_model_from_path(&dir).expect_err("directory must fail model load");
+        let _ = std::fs::remove_dir(&dir);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&dir.display().to_string()),
+            "expected error to name directory path, got: {msg}"
+        );
+        assert!(
+            msg.contains("is a directory"),
+            "expected error to explain directory rejection, got: {msg}"
         );
     }
 }
