@@ -7,8 +7,10 @@ type Res<T> = Result<T, &'static str>;
 
 /// 8-byte magic header identifying a Parakeet-TDT APR v2 container.
 pub const PARAKEET_APR_MAGIC: &[u8; 8] = b"APR2_TDT";
-/// Supported binary container format version.
+/// Supported binary container format version (v1: tensors only).
 pub const PARAKEET_APR_VERSION: u32 = 1;
+/// Binary container format version v2 (tensors + embedded SentencePiece vocabulary).
+pub const PARAKEET_APR_VERSION_V2: u32 = 2;
 /// Group size (weights per scale factor) for packed symmetric INT4 tensors.
 pub const INT4_GROUP_SIZE: usize = 32;
 
@@ -49,7 +51,7 @@ pub struct PackedInt4Tensor {
     pub data: Vec<u8>,
 }
 
-/// Complete in-memory bundle of Parakeet-TDT metadata and FP32/INT4 tensors.
+/// Complete in-memory bundle of Parakeet-TDT metadata, FP32/INT4 tensors, and optional vocabulary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParakeetAprBundle {
     /// Header metadata including license and attribution provenance.
@@ -58,6 +60,8 @@ pub struct ParakeetAprBundle {
     pub f32_tensors: Vec<(String, Vec<usize>, Vec<f32>)>,
     /// Group-quantized INT4 tensors as `(name, packed_tensor)`.
     pub int4_tensors: Vec<(String, PackedInt4Tensor)>,
+    /// Optional embedded vocabulary pieces (written in v2; empty in v1).
+    pub vocab: Vec<String>,
 }
 
 /// Compute a 32-bit FNV-1a checksum over `data`.
@@ -165,9 +169,14 @@ pub fn write_parakeet_apr_bytes(bundle: &ParakeetAprBundle) -> Res<Vec<u8>> {
         .checked_add(int4s.len())
         .ok_or("tensor count overflow")?;
     validate_metadata(meta, total)?;
+    let version = if bundle.vocab.is_empty() {
+        PARAKEET_APR_VERSION
+    } else {
+        PARAKEET_APR_VERSION_V2
+    };
     let mut out = Vec::new();
     out.extend_from_slice(PARAKEET_APR_MAGIC);
-    out.extend_from_slice(&PARAKEET_APR_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     for field in [&meta.arch, &meta.license, &meta.attribution, &meta.quant] {
         push_str(&mut out, field)?;
     }
@@ -188,6 +197,12 @@ pub fn write_parakeet_apr_bytes(bundle: &ParakeetAprBundle) -> Res<Vec<u8>> {
         push_f32s(&mut out, &packed.scales)?;
         push_u32(&mut out, packed.data.len())?;
         out.extend_from_slice(&packed.data);
+    }
+    if !bundle.vocab.is_empty() {
+        push_u32(&mut out, bundle.vocab.len())?;
+        for piece in &bundle.vocab {
+            push_str(&mut out, piece)?;
+        }
     }
     out.extend_from_slice(&fnv1a_32(&out).to_le_bytes());
     Ok(out)
@@ -311,7 +326,11 @@ pub fn read_parakeet_apr_bytes(bytes: &[u8]) -> Res<ParakeetAprBundle> {
     ensure(stored == fnv1a_32(body), "APR checksum mismatch")?;
     let mut cur = Cursor { buf: body, pos: 0 };
     ensure(cur.take(8)? == PARAKEET_APR_MAGIC, "bad APR magic")?;
-    ensure(cur.read_u32()? == PARAKEET_APR_VERSION, "bad APR version")?;
+    let version = cur.read_u32()?;
+    ensure(
+        version == PARAKEET_APR_VERSION || version == PARAKEET_APR_VERSION_V2,
+        "bad APR version",
+    )?;
     let metadata = ParakeetAprMetadata {
         arch: cur.read_str()?,
         license: cur.read_str()?,
@@ -321,6 +340,11 @@ pub fn read_parakeet_apr_bytes(bytes: &[u8]) -> Res<ParakeetAprBundle> {
     };
     let f32_tensors = cur.read_list(MIN_F32_ENTRY_BYTES, read_f32_entry)?;
     let int4_tensors = cur.read_list(MIN_INT4_ENTRY_BYTES, read_int4_entry)?;
+    let vocab = if version == PARAKEET_APR_VERSION_V2 {
+        cur.read_list(4, Cursor::read_str)?
+    } else {
+        Vec::new()
+    };
     ensure(cur.pos == body.len(), "trailing bytes in APR payload")?;
     let total = f32_tensors
         .len()
@@ -331,6 +355,7 @@ pub fn read_parakeet_apr_bytes(bytes: &[u8]) -> Res<ParakeetAprBundle> {
         metadata,
         f32_tensors,
         int4_tensors,
+        vocab,
     })
 }
 

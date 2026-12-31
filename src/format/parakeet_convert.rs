@@ -47,10 +47,15 @@ impl ParakeetQuantMode {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParakeetKeyMapper;
 
-const KEY_PREFIX_MAP: [(&str, &str); 4] = [
+const KEY_PREFIX_MAP: [(&str, &str); 9] = [
     ("encoder.pre_encode.", "parakeet.encoder.pre_encode."),
+    ("encoder.subsampling.", "parakeet.encoder.subsampling."),
     ("encoder.layers.", "parakeet.encoder.layers."),
+    ("encoder_projector.", "parakeet.joint.enc_proj."),
     ("decoder.prediction.", "parakeet.predictor."),
+    ("decoder.embedding.", "parakeet.predictor.embedding."),
+    ("decoder.lstm.", "parakeet.predictor.lstm."),
+    ("decoder.decoder_projector.", "parakeet.joint.pred_proj."),
     ("joint.", "parakeet.joint."),
 ];
 

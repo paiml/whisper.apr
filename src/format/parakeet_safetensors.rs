@@ -9,7 +9,7 @@ type Res<T> = Result<T, &'static str>;
 
 const MAX_JSON_DEPTH: usize = 64;
 
-/// Supported floating-point element dtypes in a `.safetensors` header.
+/// Supported element dtypes in a `.safetensors` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetensorDtype {
     /// 32-bit IEEE-754 float (`"F32"`).
@@ -18,6 +18,8 @@ pub enum SafetensorDtype {
     F16,
     /// 16-bit brain float (`"BF16"`).
     Bf16,
+    /// 64-bit signed integer (`"I64"`, e.g. PyTorch `num_batches_tracked` counters).
+    I64,
 }
 
 impl SafetensorDtype {
@@ -27,6 +29,7 @@ impl SafetensorDtype {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
+            Self::I64 => 8,
         }
     }
 }
@@ -253,6 +256,7 @@ fn parse_dtype(label: &str) -> Res<SafetensorDtype> {
         "F32" => Ok(SafetensorDtype::F32),
         "F16" => Ok(SafetensorDtype::F16),
         "BF16" => Ok(SafetensorDtype::Bf16),
+        "I64" => Ok(SafetensorDtype::I64),
         _ => Err("unsupported safetensors dtype"),
     }
 }
@@ -414,6 +418,9 @@ pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
 }
 
 fn decode_finite_f32_slice(raw: &[u8], dtype: SafetensorDtype, count: usize) -> Res<Vec<f32>> {
+    if dtype == SafetensorDtype::I64 {
+        return Err("cannot decode I64 tensor as f32");
+    }
     let mut out = Vec::with_capacity(count);
     let elem_bytes = dtype.element_bytes();
     for chunk in raw.chunks_exact(elem_bytes) {
@@ -421,6 +428,7 @@ fn decode_finite_f32_slice(raw: &[u8], dtype: SafetensorDtype, count: usize) -> 
             SafetensorDtype::F32 => f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
             SafetensorDtype::F16 => f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])),
             SafetensorDtype::Bf16 => bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])),
+            SafetensorDtype::I64 => return Err("cannot decode I64 tensor as f32"),
         };
         if !val.is_finite() {
             return Err("non-finite tensor value");
@@ -488,6 +496,52 @@ impl ParakeetVocab {
         Ok(Self(tokens))
     }
 
+    /// Parse a HuggingFace `tokenizer.json` file (extracting `model.vocab` piece->id map).
+    #[cfg(feature = "std")]
+    pub fn from_hf_tokenizer_json(json_str: &str) -> Result<Self, &'static str> {
+        let root: serde_json::Value =
+            serde_json::from_str(json_str).map_err(|_| "invalid tokenizer.json")?;
+        let vocab_obj = root
+            .get("model")
+            .and_then(|m| m.get("vocab"))
+            .and_then(serde_json::Value::as_object)
+            .ok_or("missing model.vocab object in tokenizer.json")?;
+        if vocab_obj.is_empty() {
+            return Err("empty model.vocab in tokenizer.json");
+        }
+        let mut pairs: Vec<(usize, String)> = Vec::with_capacity(vocab_obj.len());
+        for (piece, id_val) in vocab_obj {
+            let id = id_val
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("invalid token id in tokenizer.json")?;
+            pairs.push((id, piece.clone()));
+        }
+        pairs.sort_unstable_by_key(|(id, _)| *id);
+        let mut tokens = Vec::with_capacity(pairs.len());
+        for (expected_id, (id, piece)) in pairs.into_iter().enumerate() {
+            if id != expected_id {
+                return Err("non-contiguous token ids in tokenizer.json");
+            }
+            tokens.push(piece);
+        }
+        Ok(Self(tokens))
+    }
+
+    /// Build a vocabulary directly from pre-validated piece strings.
+    pub fn from_pieces(pieces: Vec<String>) -> Result<Self, &'static str> {
+        if pieces.is_empty() {
+            return Err("vocab pieces must not be empty");
+        }
+        Ok(Self(pieces))
+    }
+
+    /// Borrow the underlying token piece slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
     /// Number of token entries in the vocabulary.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -536,6 +590,15 @@ pub struct ConvertedParakeetBundle {
     pub int4_tensors: Vec<(String, PackedInt4Tensor)>,
 }
 
+fn keep_f32_in_int4_mode(apr_key: &str, shape: &[usize]) -> bool {
+    shape.len() < 2
+        || apr_key.ends_with(".bias_u")
+        || apr_key.ends_with(".bias_v")
+        || apr_key.ends_with(".embedding.weight")
+        || apr_key.contains(".depthwise_conv.")
+        || apr_key.contains(".subsampling.layers.")
+}
+
 /// Parse, remap, and convert a Parakeet-TDT `.safetensors` buffer into an APR bundle.
 ///
 /// Only [`ParakeetQuantMode::Fp32`] and [`ParakeetQuantMode::Int4Group32`] are supported;
@@ -550,16 +613,18 @@ pub fn convert_safetensors_buffer(
         return Err("unsupported Parakeet quantization mode (only Fp32 and Int4Group32 supported)");
     }
     let (entries, base) = parse_safetensors_header(bytes)?;
-    let metadata = pc::build_parakeet_apr_metadata(arch, quant, entries.len())?;
     let (mut f32_tensors, mut int4_tensors) = (Vec::new(), Vec::new());
     for entry in entries {
+        if entry.dtype == SafetensorDtype::I64 && entry.name.ends_with(".num_batches_tracked") {
+            continue;
+        }
         let apr_key = ParakeetKeyMapper::map_key(&entry.name)?;
         let values = extract_tensor_f32(bytes, base, &entry)?;
         match quant {
-            ParakeetQuantMode::Int4Group32 => {
+            ParakeetQuantMode::Int4Group32 if !keep_f32_in_int4_mode(&apr_key, &entry.shape) => {
                 int4_tensors.push((apr_key, pc::quantize_group32_int4(&values, entry.shape)?));
             }
-            ParakeetQuantMode::Fp32 => {
+            ParakeetQuantMode::Int4Group32 | ParakeetQuantMode::Fp32 => {
                 f32_tensors.push((apr_key, entry.shape, values));
             }
             ParakeetQuantMode::Fp16 | ParakeetQuantMode::Int8 => {
@@ -569,6 +634,11 @@ pub fn convert_safetensors_buffer(
             }
         }
     }
+    let total = f32_tensors
+        .len()
+        .checked_add(int4_tensors.len())
+        .ok_or("tensor count overflow")?;
+    let metadata = pc::build_parakeet_apr_metadata(arch, quant, total)?;
     Ok(ConvertedParakeetBundle {
         metadata,
         f32_tensors,

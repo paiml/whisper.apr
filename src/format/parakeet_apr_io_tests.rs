@@ -66,6 +66,7 @@ fn sample_mixed_bundle() -> ParakeetAprBundle {
             String::from("parakeet.encoder.pre_encode.w"),
             sample_int4_tensor(),
         )],
+        vocab: Vec::new(),
     }
 }
 
@@ -125,6 +126,7 @@ fn test_roundtrip_f32_only_bundle() {
             vec![1.25_f32, -4.5, 0.0, 7.75],
         )],
         int4_tensors: Vec::new(),
+        vocab: Vec::new(),
     };
     let apr_bytes = write_parakeet_apr_bytes(&bundle).expect("APR write should succeed");
     let decoded = read_parakeet_apr_bytes(&apr_bytes).expect("APR read should succeed");
@@ -305,8 +307,26 @@ fn roundtrip_minimal_34_byte_int4_entry() {
         },
         f32_tensors: Vec::new(),
         int4_tensors: vec![(String::from("w"), tiny_int4)],
+        vocab: Vec::new(),
     };
     let bytes = write_parakeet_apr_bytes(&bundle).expect("write minimal 34-byte int4 entry");
     let decoded = read_parakeet_apr_bytes(&bytes).expect("read minimal 34-byte int4 entry");
+    assert_eq!(decoded, bundle);
+}
+
+#[test]
+fn roundtrip_v2_bundle_with_embedded_vocab() {
+    let mut bundle = sample_mixed_bundle();
+    bundle.vocab = vec![
+        String::from("<unk>"),
+        String::from("\u{2581}hello"),
+        String::from("\u{2581}world."),
+    ];
+    let bytes = write_parakeet_apr_bytes(&bundle).expect("write v2 bundle");
+    assert_eq!(
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        super::PARAKEET_APR_VERSION_V2
+    );
+    let decoded = read_parakeet_apr_bytes(&bytes).expect("read v2 bundle");
     assert_eq!(decoded, bundle);
 }

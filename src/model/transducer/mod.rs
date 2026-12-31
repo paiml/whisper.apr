@@ -9,6 +9,8 @@ pub mod joint;
 #[cfg(feature = "std")]
 mod lstm;
 #[cfg(feature = "std")]
+pub mod parakeet_loader;
+#[cfg(feature = "std")]
 pub mod parakeet_runtime;
 
 /// Configuration for Token-and-Duration Transducer (TDT) decoding.
