@@ -1,27 +1,28 @@
 {
   "schema": "ont.paiml.dev/census/v1alpha1",
   "git_sha": null,
-  "n_files": 15,
-  "n_parsed": 15,
+  "n_files": 18,
+  "n_parsed": 18,
   "n_parse_errors": 0,
   "parse_errors": [],
   "quarantined_n": 0,
   "no_falsification_tests": 0,
   "unwalked": 0,
   "by_kind": {
-    "kernel": 12,
-    "pattern": 3
+    "kernel": 14,
+    "pattern": 3,
+    "training-loop": 1
   },
   "by_entity_type": {
     "readme": 1
   },
   "by_concept": {},
   "by_anchoring": {
-    "unanchored": 14,
+    "unanchored": 17,
     "class": 0,
     "instance": 1
   },
-  "id_set_sha256": "f59e496a8e4af97f4a800f694dcc315e3a383c41f8f57246dd2732b88a1b17e6",
+  "id_set_sha256": "cdea66c5d3366cfc98e0ccb95300b52801d9733205f43efbf62b7c3456c6f680",
   "declared_external": [],
   "timing": {
     "census_cpu_ms_p50": null,

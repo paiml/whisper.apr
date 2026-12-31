@@ -1,5 +1,5 @@
 metadata:
-  kind: specification
+  kind: kernel
   version: "1.0.0"
   author: "Sovereign AI Stack"
   description: "Token-and-Duration Transducer (TDT) greedy and hotword shallow-fusion decode contract: guaranteed termination, bounded frame advance, max_symbols_per_step cap, monotonic timestamps, deterministic parity, and non-blank hotword bounds"

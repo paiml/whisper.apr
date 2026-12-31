@@ -1,5 +1,5 @@
 metadata:
-  kind: specification
+  kind: training-loop
   version: "1.0.0"
   author: "Sovereign AI Stack"
   description: "Pure-Rust per-speaker Transducer LoRA and STE INT4 QAT fine-tuning contract: zero-init identity at step 0, finite log-space TDT forward-backward gradients, STE INT4 QAT quantization bounds, and strict per-speaker adapter isolation"
@@ -50,11 +50,11 @@ equations:
       - "Loading or unloading <speaker>.lora leaves base .apr weights and BLAKE3 digest unchanged"
 
 proof_obligations:
-  - type: identity
+  - type: equivalence
     property: "Zero-init LoRA preserves base model outputs exactly at step 0"
     formal: "B == 0 implies forall x: lora_forward(W, A, B, x) == base_forward(W, x)"
     applies_to: all
-  - type: finiteness
+  - type: bound
     property: "Log-space TDT forward-backward produces finite loss and gradients"
     formal: "forall finite logits: is_finite(L) and L >= 0 and forall i: is_finite(grad[i]) and |L_fwd - L_bwd| <= 1e-4 * (1 + |L_fwd|)"
     applies_to: all
@@ -62,7 +62,7 @@ proof_obligations:
     property: "STE INT4 QAT outputs stay in symmetric 4-bit signed range with bounded gradient"
     formal: "forall w, s > 0: -8 * s <= fake_quant_int4(w, s) <= 7 * s and |ste_grad(g, w, s)| <= |g|"
     applies_to: all
-  - type: isolation
+  - type: independence
     property: "Per-speaker adapters and lesson-grouped 80/10/10 splits are strictly disjoint"
     formal: "disjoint(train_s, dev_s, holdout_s) and (s1 != s2 => disjoint(data(s1), data(s2))) and base_digest_after == base_digest_before"
     applies_to: all

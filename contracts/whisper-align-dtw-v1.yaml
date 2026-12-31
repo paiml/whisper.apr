@@ -1,5 +1,5 @@
 metadata:
-  kind: algorithm
+  kind: kernel
   version: "1.0.0"
   author: "Sovereign AI Stack"
   description: "Exact integer-cost monotonic DTW path search for forced alignment and word timestamps"
@@ -27,7 +27,7 @@ equations:
       - "Non-overlapping: e_i <= s_{i + 1} for all 0 <= i < T - 1"
 
 proof_obligations:
-  - type: optimality
+  - type: soundness
     property: "Global minimum cost over all monotonic paths"
     formal: "forall p monotonic: dtw_path_cost(C, dtw_monotonic_path(C)) <= dtw_path_cost(C, p)"
     applies_to: all
@@ -35,7 +35,7 @@ proof_obligations:
     property: "Non-overlapping strictly positive frame spans"
     formal: "forall i: 0 <= spans[i].0 < spans[i].1 <= F and spans[i].1 <= spans[i + 1].0"
     applies_to: all
-  - type: refusal
+  - type: precondition
     property: "Invalid dimensions, non-finite weights, and overflow are refused"
     formal: "T = 0 or F = 0 or len(C) != T*F or T > F (spans) implies Err"
     applies_to: all
