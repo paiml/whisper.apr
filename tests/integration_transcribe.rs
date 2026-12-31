@@ -33,10 +33,10 @@ fn test_transcription_produces_meaningful_text() {
     } else {
         "models/whisper-tiny-int8.apr"
     };
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: no model found");
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
     println!("Using model: {}", model_path);
 
     // Check if vocabulary is embedded in APR file
@@ -49,10 +49,10 @@ fn test_transcription_produces_meaningful_text() {
 
     // Load test audio
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Skipping test: audio not found at {}", audio_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let audio_bytes = std::fs::read(audio_path).expect("Failed to read audio");
     let samples: Vec<f32> = audio_bytes[44..]
@@ -129,10 +129,10 @@ fn test_transcription_produces_meaningful_text() {
 fn test_cross_attention_weights_loaded() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -192,10 +192,10 @@ fn test_cross_attention_weights_loaded() {
 fn test_decoder_generates_tokens_quickly() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -252,9 +252,10 @@ fn test_decoder_generates_tokens_quickly() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_list_tensor_names() {
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
@@ -270,10 +271,10 @@ fn test_list_tensor_names() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_apr_has_vocabulary() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
     let reader =
@@ -312,13 +313,15 @@ fn test_batch_vs_incremental_logits() {
     };
     println!("Using model: {}", model_path);
     let model_path = model_path;
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load");
@@ -394,17 +397,17 @@ fn test_batch_vs_incremental_logits() {
 fn test_encoder_produces_meaningful_output() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Skip if audio not available
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        eprintln!("Skipping test: audio not found at {}", audio_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -524,10 +527,10 @@ fn test_encoder_produces_meaningful_output() {
 fn test_logits_vary_across_vocabulary() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -586,10 +589,10 @@ fn test_logits_vary_across_vocabulary() {
 fn test_cross_attention_forward_varies_with_encoder() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!("Skipping test: model not found at {}", model_path);
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Load model
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -649,9 +652,10 @@ fn test_cross_attention_forward_varies_with_encoder() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_token_embeddings_vary() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -705,9 +709,10 @@ fn test_token_embeddings_vary() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_positional_embeddings_vary() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -771,14 +776,16 @@ fn test_decoder_produces_varied_output() {
     } else {
         "models/whisper-tiny-int8.apr"
     };
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -897,9 +904,10 @@ fn test_decoder_produces_varied_output() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_token_3549_identity() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -950,9 +958,10 @@ fn test_token_3549_identity() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_token_embedding_stats() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
@@ -1003,9 +1012,10 @@ fn test_token_embedding_stats() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_cross_attention_varies_with_encoder() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -1065,14 +1075,16 @@ fn test_cross_attention_varies_with_encoder() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_encoder_output_stats() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -1159,9 +1171,10 @@ fn test_encoder_output_stats() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_cross_attention_weight_stats() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
@@ -1245,9 +1258,10 @@ fn test_cross_attention_weight_stats() {
 fn test_transcription_matches_reference() {
     // Skip if model not available
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     // Check if vocabulary is embedded in APR file
     let model_bytes = std::fs::read(model_path).expect("Failed to read model");
@@ -1258,9 +1272,10 @@ fn test_transcription_matches_reference() {
     );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let audio_bytes = std::fs::read(audio_path).expect("Failed to read audio");
     let samples: Vec<f32> = audio_bytes[44..]
@@ -1301,14 +1316,16 @@ fn test_transcription_matches_reference() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_decoder_hidden_state_trace() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
@@ -1446,9 +1463,10 @@ fn test_decoder_hidden_state_trace() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_layernorm_scale_debug() {
     let model_path = "models/whisper-tiny-int8.apr";
-    if !std::path::Path::new(model_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let reader = whisper_apr::format::AprV2ReaderRef::from_bytes(&model_bytes).expect("parse apr");
@@ -1488,15 +1506,16 @@ fn test_layernorm_scale_debug() {
 #[ignore = "Requires local APR model file (models/whisper-tiny*.apr)"]
 fn test_f32_model_generation() {
     let model_path = "models/whisper-tiny.apr";
-    if !std::path::Path::new(model_path).exists() {
-        println!("Skipping: f32 model not found");
-        return;
-    }
+    assert!(
+        std::path::Path::new(model_path).is_file(),
+        "Required model file not found: {model_path}"
+    );
 
     let audio_path = "demos/test-audio/test-speech-1.5s.wav";
-    if !std::path::Path::new(audio_path).exists() {
-        return;
-    }
+    assert!(
+        std::path::Path::new(audio_path).is_file(),
+        "Required audio file not found: {audio_path}"
+    );
 
     let model_bytes = std::fs::read(model_path).expect("read model");
     let mut model = WhisperApr::load_from_apr(&model_bytes).expect("load model");
