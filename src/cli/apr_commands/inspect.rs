@@ -357,6 +357,7 @@ pub(super) fn print_diff_text(report: &aprender::format::DiffReport) {
         println!("{}", parts.join(", "));
     }
 }
+
 /// Insert a tensor into the tree based on its dot-separated path
 pub(super) fn insert_tensor_path(
     node: &mut TreeNode,

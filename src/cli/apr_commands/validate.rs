@@ -514,6 +514,7 @@ pub(super) fn run_compare(args: &AprCompareArgs, global: &Args) -> CliResult<Com
         diff.diff_count()
     )))
 }
+
 /// Check if a dtype string represents a quantized format
 pub(super) fn is_quantized_dtype(dtype: &str) -> bool {
     dtype.contains("Q4") || dtype.contains("Q5") || dtype.contains("Q6")

@@ -36,10 +36,10 @@ use phase3::{
     run_sign, run_verify_sig,
 };
 use rosetta::run_rosetta;
+#[cfg(test)]
 #[allow(unused_imports)]
-use transform::{
-    parse_validated_export_format, run_export, run_import, run_merge, validate_sharded_source,
-};
+use transform::parse_validated_export_format;
+use transform::{run_export, run_import, run_merge, validate_sharded_source};
 #[cfg(test)]
 #[allow(unused_imports)]
 use validate::{
@@ -149,6 +149,7 @@ fn dispatch_apr(args: &AprArgs, global: &super::args::Args) -> CliResult<Command
 }
 
 // ============================================================================
+// Helpers
 // ============================================================================
 
 /// Inspect a model file via RosettaStone, returning the report or a
@@ -160,6 +161,7 @@ fn inspect_model(path: &std::path::Path) -> CliResult<aprender::format::Inspecti
         .map_err(|e| format_model_error(&e, path))
 }
 
+/// Extract and validate a non-empty password from an optional CLI argument.
 #[cfg(feature = "format-encryption")]
 fn require_password(password: Option<&str>) -> CliResult<String> {
     let pw = password.unwrap_or("").to_string();
@@ -188,6 +190,7 @@ fn rtf_tier_label(rtf: f64) -> &'static str {
         .find(|(bound, _)| rtf <= *bound)
         .map_or(RTF_SLOW_LABEL, |(_, label)| label)
 }
+
 /// Produce actionable error messages for model format failures
 fn format_model_error(e: &aprender::error::AprenderError, path: &std::path::Path) -> CliError {
     let msg = e.to_string();

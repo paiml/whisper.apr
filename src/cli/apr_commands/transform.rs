@@ -152,9 +152,7 @@ pub(super) fn run_merge(args: &AprMergeArgs, global: &Args) -> CliResult<Command
         args.output.display()
     )))
 }
-// ============================================================================
-// Tier 3 — Rosetta (delegated to rosetta.rs)
-// ============================================================================
+
 pub(super) fn run_export(args: &AprExportArgs, global: &Args) -> CliResult<CommandResult> {
     let format = parse_validated_export_format(&args.format)?;
 
@@ -205,6 +203,7 @@ pub(super) fn run_export(args: &AprExportArgs, global: &Args) -> CliResult<Comma
         args.output.display()
     )))
 }
+
 /// Validate that `source` is an existing sharded model directory with an index file.
 ///
 /// Combines the directory-exists, is-sharded, and has-index checks into a single
@@ -237,7 +236,6 @@ pub(super) fn validate_sharded_source(source: &std::path::Path) -> CliResult<std
     Ok(index_path)
 }
 
-/// Extract and validate a non-empty password from an optional CLI argument.
 /// Parse and validate an export format string, returning a supported [`ExportFormat`].
 pub(super) fn parse_validated_export_format(format_str: &str) -> CliResult<ExportFormat> {
     let format = format_str
