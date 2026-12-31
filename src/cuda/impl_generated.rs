@@ -170,18 +170,15 @@ pub struct WhisperCuda {
 /// values at 0 when the row count is not a multiple of 16 (the encoder runs 1500
 /// frames), differently from run to run. This variable, when present, is the library's
 /// only switch to the FP32 kernel.
-#[cfg(feature = "cuda")]
 const FORCE_FP32: &str = "TRUENO_FORCE_FP32_GEMM";
 
 /// Turn the FP32 switch on for this process. Call it while the process has a single
 /// thread (the first line of `main`): it writes the process environment.
-#[cfg(feature = "cuda")]
 pub fn force_deterministic_gemm() {
     std::env::set_var(FORCE_FP32, "1");
 }
 
 /// Fail unless [`force_deterministic_gemm`] ran or the caller exported the switch.
-#[cfg(feature = "cuda")]
 fn require_deterministic_gemm() -> WhisperResult<()> {
     std::env::var(FORCE_FP32).map(drop).map_err(|_| {
         WhisperError::Inference(format!(
@@ -425,7 +422,6 @@ impl WhisperCuda {
             ));
         }
 
-        #[cfg(feature = "cuda")]
         if let Err(err) = require_deterministic_gemm() {
             return Err((
                 encoder,
