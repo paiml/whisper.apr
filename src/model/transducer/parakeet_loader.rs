@@ -26,93 +26,98 @@ use super::TransducerConfig;
 const BATCH_NORM_EPS: f32 = 1e-5;
 const INT4_GROUP_SIZE: usize = 32;
 
-enum TensorRef<'a> {
-    F32(&'a [usize], &'a [f32]),
-    Int4(&'a IoInt4Tensor),
+enum OwnedTensor {
+    F32(Vec<usize>, Vec<f32>),
+    Int4(IoInt4Tensor),
 }
 
-struct TensorIndex<'a> {
-    map: HashMap<&'a str, TensorRef<'a>>,
+struct TensorIndex {
+    map: HashMap<String, OwnedTensor>,
 }
 
-impl<'a> TensorIndex<'a> {
-    fn from_bundle(bundle: &'a ParakeetAprBundle) -> Self {
+impl TensorIndex {
+    fn from_bundle(bundle: ParakeetAprBundle) -> (Self, Vec<String>) {
         let mut map = HashMap::with_capacity(bundle.f32_tensors.len() + bundle.int4_tensors.len());
-        for (name, shape, values) in &bundle.f32_tensors {
-            map.insert(name.as_str(), TensorRef::F32(shape, values));
+        for (name, shape, values) in bundle.f32_tensors {
+            map.insert(name, OwnedTensor::F32(shape, values));
         }
-        for (name, packed) in &bundle.int4_tensors {
-            map.insert(name.as_str(), TensorRef::Int4(packed));
+        for (name, packed) in bundle.int4_tensors {
+            map.insert(name, OwnedTensor::Int4(packed));
         }
-        Self { map }
+        (Self { map }, bundle.vocab)
     }
 
-    fn get_f32(&self, name: &str) -> Result<Vec<f32>, &'static str> {
-        match self.map.get(name).ok_or("missing Parakeet tensor")? {
-            TensorRef::F32(_, vals) => Ok(vals.to_vec()),
-            TensorRef::Int4(packed) => {
+    fn take_f32(&mut self, name: &str) -> Result<Vec<f32>, &'static str> {
+        match self.map.remove(name).ok_or("missing Parakeet tensor")? {
+            OwnedTensor::F32(_, vals) => Ok(vals),
+            OwnedTensor::Int4(packed) => {
                 let conv = ConvInt4 {
-                    shape: packed.shape.clone(),
+                    shape: packed.shape,
                     group_size: packed.group_size,
-                    scales: packed.scales.clone(),
-                    data: packed.data.clone(),
+                    scales: packed.scales,
+                    data: packed.data,
                 };
                 dequantize_group32_int4(&conv)
             }
         }
     }
 
-    fn get_opt_f32(&self, name: &str, default_len: usize) -> Result<Vec<f32>, &'static str> {
+    fn take_opt_f32(&mut self, name: &str, default_len: usize) -> Result<Vec<f32>, &'static str> {
         if self.map.contains_key(name) {
-            self.get_f32(name)
+            self.take_f32(name)
         } else {
             Ok(vec![0.0_f32; default_len])
         }
     }
 
-    fn get_shape(&self, name: &str) -> Result<&'a [usize], &'static str> {
+    fn get_shape(&self, name: &str) -> Result<&[usize], &'static str> {
         match self.map.get(name).ok_or("missing Parakeet tensor")? {
-            TensorRef::F32(shape, _) => Ok(shape),
-            TensorRef::Int4(packed) => Ok(&packed.shape),
+            OwnedTensor::F32(shape, _) => Ok(shape),
+            OwnedTensor::Int4(packed) => Ok(&packed.shape),
         }
     }
 
-    fn layer_norm(&self, prefix: &str) -> Result<LayerNormWeights, &'static str> {
+    fn layer_norm(&mut self, prefix: &str) -> Result<LayerNormWeights, &'static str> {
         Ok(LayerNormWeights {
-            weight: self.get_f32(&format!("{prefix}.weight"))?,
-            bias: self.get_f32(&format!("{prefix}.bias"))?,
+            weight: self.take_f32(&format!("{prefix}.weight"))?,
+            bias: self.take_f32(&format!("{prefix}.bias"))?,
         })
     }
 
     fn linear(
-        &self,
+        &mut self,
         prefix: &str,
         in_dim: usize,
         out_dim: usize,
     ) -> Result<LinearWeights, &'static str> {
         let weight_key = format!("{prefix}.weight");
         let bias_key = format!("{prefix}.bias");
-        if let Some(TensorRef::Int4(packed)) = self.map.get(weight_key.as_str()) {
-            if in_dim % packed.group_size == 0 && in_dim % 2 == 0 {
-                let opt_bias = if self.map.contains_key(bias_key.as_str()) {
-                    Some(self.get_f32(&bias_key)?)
-                } else {
-                    None
-                };
-                let block = Int4LinearBlock::from_packed_flat(
-                    &packed.data,
-                    &packed.scales,
-                    opt_bias,
-                    out_dim,
-                    in_dim,
-                    packed.group_size,
-                )?;
-                return Ok(LinearWeights::from_int4(block));
-            }
+        let is_aligned_int4 = matches!(
+            self.map.get(weight_key.as_str()),
+            Some(OwnedTensor::Int4(p)) if in_dim % p.group_size == 0 && in_dim % 2 == 0
+        );
+        if is_aligned_int4 {
+            let Some(OwnedTensor::Int4(packed)) = self.map.remove(weight_key.as_str()) else {
+                return Err("missing Parakeet tensor");
+            };
+            let opt_bias = if self.map.contains_key(bias_key.as_str()) {
+                Some(self.take_f32(&bias_key)?)
+            } else {
+                None
+            };
+            let block = Int4LinearBlock::from_packed_flat_owned(
+                packed.data,
+                packed.scales,
+                opt_bias,
+                out_dim,
+                in_dim,
+                packed.group_size,
+            )?;
+            return Ok(LinearWeights::from_int4(block));
         }
         Ok(LinearWeights {
-            weight: self.get_f32(&weight_key)?,
-            bias: self.get_opt_f32(&bias_key, out_dim)?,
+            weight: self.take_f32(&weight_key)?,
+            bias: self.take_opt_f32(&bias_key, out_dim)?,
             in_dim,
             out_dim,
             int4: None,
@@ -120,26 +125,31 @@ impl<'a> TensorIndex<'a> {
     }
 
     fn int4_linear(
-        &self,
+        &mut self,
         weight_key: &str,
         bias_key: &str,
         out_dim: usize,
         in_dim: usize,
     ) -> Result<Int4LinearBlock, &'static str> {
-        let bias = self.get_f32(bias_key)?;
-        if let Some(TensorRef::Int4(packed)) = self.map.get(weight_key) {
-            if in_dim % packed.group_size == 0 && in_dim % 2 == 0 {
-                return Int4LinearBlock::from_packed_flat(
-                    &packed.data,
-                    &packed.scales,
-                    Some(bias),
-                    out_dim,
-                    in_dim,
-                    packed.group_size,
-                );
-            }
+        let bias = self.take_f32(bias_key)?;
+        let is_aligned_int4 = matches!(
+            self.map.get(weight_key),
+            Some(OwnedTensor::Int4(p)) if in_dim % p.group_size == 0 && in_dim % 2 == 0
+        );
+        if is_aligned_int4 {
+            let Some(OwnedTensor::Int4(packed)) = self.map.remove(weight_key) else {
+                return Err("missing Parakeet tensor");
+            };
+            return Int4LinearBlock::from_packed_flat_owned(
+                packed.data,
+                packed.scales,
+                Some(bias),
+                out_dim,
+                in_dim,
+                packed.group_size,
+            );
         }
-        let weight = self.get_f32(weight_key)?;
+        let weight = self.take_f32(weight_key)?;
         Int4LinearBlock::from_f32(&weight, Some(&bias), out_dim, in_dim, INT4_GROUP_SIZE)
     }
 }
@@ -175,7 +185,7 @@ pub(crate) fn permute_cf_to_fc_columns(
 }
 
 fn load_subsampling(
-    idx: &TensorIndex<'_>,
+    idx: &mut TensorIndex,
     cfg: FastConformerConfig,
 ) -> Result<ConvSubsamplingWeights, &'static str> {
     let p = "parakeet.encoder.subsampling";
@@ -186,27 +196,27 @@ fn load_subsampling(
     let stage0 = Conv2dStageWeights {
         in_channels: 1,
         out_channels: conv_ch,
-        weight: idx.get_f32(&format!("{p}.layers.0.weight"))?,
-        bias: idx.get_f32(&format!("{p}.layers.0.bias"))?,
+        weight: idx.take_f32(&format!("{p}.layers.0.weight"))?,
+        bias: idx.take_f32(&format!("{p}.layers.0.bias"))?,
     };
     let stage1 = DwSepConv2dWeights {
         in_channels: conv_ch,
         out_channels: conv_ch,
-        dw_weight: idx.get_f32(&format!("{p}.layers.2.weight"))?,
-        dw_bias: idx.get_f32(&format!("{p}.layers.2.bias"))?,
+        dw_weight: idx.take_f32(&format!("{p}.layers.2.weight"))?,
+        dw_bias: idx.take_f32(&format!("{p}.layers.2.bias"))?,
         pw: idx.linear(&format!("{p}.layers.3"), conv_ch, conv_ch)?,
     };
     let stage2 = DwSepConv2dWeights {
         in_channels: conv_ch,
         out_channels: conv_ch,
-        dw_weight: idx.get_f32(&format!("{p}.layers.5.weight"))?,
-        dw_bias: idx.get_f32(&format!("{p}.layers.5.bias"))?,
+        dw_weight: idx.take_f32(&format!("{p}.layers.5.weight"))?,
+        dw_bias: idx.take_f32(&format!("{p}.layers.5.bias"))?,
         pw: idx.linear(&format!("{p}.layers.6"), conv_ch, conv_ch)?,
     };
-    let raw_linear = idx.get_f32(&format!("{p}.linear.weight"))?;
+    let raw_linear = idx.take_f32(&format!("{p}.linear.weight"))?;
     let out_proj = LinearWeights {
         weight: permute_cf_to_fc_columns(&raw_linear, cfg.d_model, conv_ch, freq_out)?,
-        bias: idx.get_f32(&format!("{p}.linear.bias"))?,
+        bias: idx.take_f32(&format!("{p}.linear.bias"))?,
         in_dim: proj_in,
         out_dim: cfg.d_model,
         int4: None,
@@ -220,7 +230,7 @@ fn load_subsampling(
 }
 
 fn load_block(
-    idx: &TensorIndex<'_>,
+    idx: &mut TensorIndex,
     layer: usize,
     cfg: FastConformerConfig,
 ) -> Result<FastConformerBlockWeights, &'static str> {
@@ -240,19 +250,19 @@ fn load_block(
         v_proj: idx.linear(&format!("{p}.self_attn.v_proj"), dim, dim)?,
         pos_proj: idx.linear(&format!("{p}.self_attn.relative_k_proj"), dim, dim)?,
         out_proj: idx.linear(&format!("{p}.self_attn.o_proj"), dim, dim)?,
-        pos_bias_u: idx.get_f32(&format!("{p}.self_attn.bias_u"))?,
-        pos_bias_v: idx.get_f32(&format!("{p}.self_attn.bias_v"))?,
+        pos_bias_u: idx.take_f32(&format!("{p}.self_attn.bias_u"))?,
+        pos_bias_v: idx.take_f32(&format!("{p}.self_attn.bias_v"))?,
     };
     let conv = ConvModuleWeights {
         pre_norm: idx.layer_norm(&format!("{p}.norm_conv"))?,
         pw_in: idx.linear(&format!("{p}.conv.pointwise_conv1"), dim, dim * 2)?,
-        dw_weight: idx.get_f32(&format!("{p}.conv.depthwise_conv.weight"))?,
-        dw_bias: idx.get_opt_f32(&format!("{p}.conv.depthwise_conv.bias"), dim)?,
+        dw_weight: idx.take_f32(&format!("{p}.conv.depthwise_conv.weight"))?,
+        dw_bias: idx.take_opt_f32(&format!("{p}.conv.depthwise_conv.bias"), dim)?,
         batch_norm: BatchNorm1dWeights {
-            weight: idx.get_f32(&format!("{p}.conv.norm.weight"))?,
-            bias: idx.get_f32(&format!("{p}.conv.norm.bias"))?,
-            running_mean: idx.get_f32(&format!("{p}.conv.norm.running_mean"))?,
-            running_var: idx.get_f32(&format!("{p}.conv.norm.running_var"))?,
+            weight: idx.take_f32(&format!("{p}.conv.norm.weight"))?,
+            bias: idx.take_f32(&format!("{p}.conv.norm.bias"))?,
+            running_mean: idx.take_f32(&format!("{p}.conv.norm.running_mean"))?,
+            running_var: idx.take_f32(&format!("{p}.conv.norm.running_var"))?,
             eps: BATCH_NORM_EPS,
         },
         pw_out: idx.linear(&format!("{p}.conv.pointwise_conv2"), dim, dim)?,
@@ -272,12 +282,11 @@ fn load_block(
     })
 }
 
-fn load_predictor(idx: &TensorIndex<'_>) -> Result<(LstmPredictor, usize, usize), &'static str> {
-    let emb_shape = idx.get_shape("parakeet.predictor.embedding.weight")?;
-    let [vocab_size, pred_dim] = *emb_shape else {
+fn load_predictor(idx: &mut TensorIndex) -> Result<(LstmPredictor, usize, usize), &'static str> {
+    let [vocab_size, pred_dim] = *idx.get_shape("parakeet.predictor.embedding.weight")? else {
         return Err("predictor embedding weight must be 2D");
     };
-    let embeddings = idx.get_f32("parakeet.predictor.embedding.weight")?;
+    let embeddings = idx.take_f32("parakeet.predictor.embedding.weight")?;
     let gate_dim = pred_dim
         .checked_mul(4)
         .ok_or("predictor gate dim overflow")?;
@@ -302,14 +311,13 @@ fn load_predictor(idx: &TensorIndex<'_>) -> Result<(LstmPredictor, usize, usize)
 }
 
 fn load_joint(
-    idx: &TensorIndex<'_>,
+    idx: &mut TensorIndex,
     enc_dim: usize,
     pred_dim: usize,
     vocab_size: usize,
     num_durations: usize,
 ) -> Result<TdtJointNetwork, &'static str> {
-    let enc_shape = idx.get_shape("parakeet.joint.enc_proj.weight")?;
-    let [joint_dim, shape_enc_in] = *enc_shape else {
+    let [joint_dim, shape_enc_in] = *idx.get_shape("parakeet.joint.enc_proj.weight")? else {
         return Err("joint enc_proj weight must be 2D");
     };
     if shape_enc_in != enc_dim {
@@ -340,17 +348,18 @@ fn load_joint(
 }
 
 impl ParakeetTdtModel {
-    /// Reconstruct a trained [`ParakeetTdtModel`] from a deserialized `APR2_TDT` bundle.
+    /// Reconstruct a trained [`ParakeetTdtModel`] by consuming an `APR2_TDT` bundle
+    /// with zero tensor buffer cloning.
     ///
     /// # Errors
     /// Returns an error if required tensors are missing, shapes mismatch, or any weight is invalid.
-    pub fn from_apr_bundle(bundle: &ParakeetAprBundle) -> Result<Self, &'static str> {
-        let idx = TensorIndex::from_bundle(bundle);
+    pub fn from_apr_bundle_owned(bundle: ParakeetAprBundle) -> Result<Self, &'static str> {
+        let (mut idx, vocab) = TensorIndex::from_bundle(bundle);
         let enc_cfg = FastConformerConfig::parakeet_tdt_06b_v3();
-        let subsampling = load_subsampling(&idx, enc_cfg)?;
+        let subsampling = load_subsampling(&mut idx, enc_cfg)?;
         let mut layers = Vec::with_capacity(enc_cfg.n_layers);
         for layer_i in 0..enc_cfg.n_layers {
-            layers.push(load_block(&idx, layer_i, enc_cfg)?);
+            layers.push(load_block(&mut idx, layer_i, enc_cfg)?);
         }
         let dummy_norm = LayerNormWeights {
             weight: vec![1.0; enc_cfg.d_model],
@@ -363,7 +372,7 @@ impl ParakeetTdtModel {
         };
         let encoder =
             FastConformerEncoder::from_weights_with_final_norm(enc_cfg, enc_weights, false)?;
-        let (predictor, vocab_size, pred_dim) = load_predictor(&idx)?;
+        let (predictor, vocab_size, pred_dim) = load_predictor(&mut idx)?;
         let dec_cfg = TransducerConfig {
             vocab_size,
             blank_id: u32::try_from(vocab_size.saturating_sub(1))
@@ -371,7 +380,7 @@ impl ParakeetTdtModel {
             ..TransducerConfig::parakeet_tdt_v3()
         };
         let joint = load_joint(
-            &idx,
+            &mut idx,
             enc_cfg.d_model,
             pred_dim,
             vocab_size,
@@ -385,19 +394,28 @@ impl ParakeetTdtModel {
             dec_cfg,
             DEFAULT_BUCKET_MULTIPLE,
         )?;
-        if !bundle.vocab.is_empty() {
-            model = model.with_vocab(ParakeetVocab::from_pieces(bundle.vocab.clone())?);
+        if !vocab.is_empty() {
+            model = model.with_vocab(ParakeetVocab::from_pieces(vocab)?);
         }
         Ok(model)
     }
 
-    /// Deserialize an `APR2_TDT` binary buffer and construct a trained [`ParakeetTdtModel`].
+    /// Reconstruct a trained [`ParakeetTdtModel`] from a borrowed `APR2_TDT` bundle.
+    ///
+    /// # Errors
+    /// Returns an error if required tensors are missing, shapes mismatch, or any weight is invalid.
+    pub fn from_apr_bundle(bundle: &ParakeetAprBundle) -> Result<Self, &'static str> {
+        Self::from_apr_bundle_owned(bundle.clone())
+    }
+
+    /// Deserialize an `APR2_TDT` binary buffer and construct a trained [`ParakeetTdtModel`]
+    /// with zero duplicate tensor copies.
     ///
     /// # Errors
     /// Returns an error if checksum/header validation fails or model weights are invalid.
     pub fn load_from_apr(bytes: &[u8]) -> Result<Self, &'static str> {
         let bundle = read_parakeet_apr_bytes(bytes)?;
-        Self::from_apr_bundle(&bundle)
+        Self::from_apr_bundle_owned(bundle)
     }
 }
 

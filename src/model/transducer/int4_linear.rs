@@ -120,14 +120,43 @@ impl Int4LinearBlock {
         )
     }
 
+    /// Construct directly from owned flat `APR2_TDT` INT4 buffers with zero clone.
+    ///
+    /// # Errors
+    /// Fails if `in_dim % group_size != 0` or any dimension/length/scale/bias check fails.
+    pub fn from_packed_flat_owned(
+        flat_data: Vec<u8>,
+        flat_scales: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        out_dim: usize,
+        in_dim: usize,
+        group_size: usize,
+    ) -> Result<Self, &'static str> {
+        if group_size == 0 || in_dim % group_size != 0 || in_dim % 2 != 0 {
+            return Err("from_packed_flat_owned requires even in_dim divisible by group_size");
+        }
+        Self::from_packed(flat_data, flat_scales, bias, out_dim, in_dim, group_size)
+    }
+
     /// Batch matrix-vector multiply over `[n_rows, in_dim]` -> `[n_rows, out_dim]`
-    /// with zero FP32 weight expansion and optional `rayon` parallelism.
+    /// using L1-tiled multi-frame GEMM (dequantizing each 32-weight INT4 block once
+    /// across up to 16 frames) with optional `rayon` parallelism.
     #[must_use]
     pub fn apply_batch(&self, input: &[f32]) -> Vec<f32> {
+        let n_rows = input.len() / self.in_dim;
+        if n_rows == 0 {
+            return Vec::new();
+        }
+        if self.group_size == 32 && self.in_dim % 32 == 0 && n_rows >= 2 {
+            return self.apply_batch_tiled_g32(input, n_rows);
+        }
         let row_bytes = self.in_dim.div_ceil(2);
         let groups_per_row = self.in_dim.div_ceil(self.group_size);
-        let n_rows = input.len() / self.in_dim;
-        let compute_row = |out_row: &mut [f32], row: &[f32]| {
+        let mut out = vec![0.0_f32; n_rows * self.out_dim];
+        for (out_row, row) in out
+            .chunks_exact_mut(self.out_dim)
+            .zip(input.chunks_exact(self.in_dim))
+        {
             for (row_idx, dst) in out_row.iter_mut().enumerate() {
                 let b_start = row_idx * row_bytes;
                 let s_start = row_idx * groups_per_row;
@@ -140,23 +169,38 @@ impl Int4LinearBlock {
                     .unwrap_or(0.0);
                 *dst = base + row_dot(row_packed, row_scales, row, self.group_size);
             }
-        };
-        let mut out = vec![0.0_f32; n_rows * self.out_dim];
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            if n_rows >= 4 {
-                out.par_chunks_exact_mut(self.out_dim)
-                    .zip(input.par_chunks_exact(self.in_dim))
-                    .for_each(|(out_row, row)| compute_row(out_row, row));
-                return out;
-            }
         }
-        for (out_row, row) in out
-            .chunks_exact_mut(self.out_dim)
-            .zip(input.chunks_exact(self.in_dim))
-        {
-            compute_row(out_row, row);
+        out
+    }
+
+    fn apply_batch_tiled_g32(&self, input: &[f32], n_rows: usize) -> Vec<f32> {
+        const TILE_M: usize = 16;
+        let row_bytes = self.in_dim / 2;
+        let groups_per_row = self.in_dim / 32;
+        let out_dim = self.out_dim;
+        let in_dim = self.in_dim;
+        let mut out = vec![0.0_f32; n_rows * out_dim];
+
+        for tile_start in (0..n_rows).step_by(TILE_M) {
+            let b_len = (n_rows - tile_start).min(TILE_M);
+            let tile_in = &input[tile_start * in_dim..(tile_start + b_len) * in_dim];
+            let tile_cols = compute_tile_columns_g32(
+                &self.packed_weights,
+                &self.scales,
+                self.bias.as_deref(),
+                tile_in,
+                b_len,
+                out_dim,
+                in_dim,
+                row_bytes,
+                groups_per_row,
+            );
+            // Scatter `[out_dim, b_len]` into `[b_len, out_dim]` in `out`.
+            for (o, col) in tile_cols.chunks_exact(b_len).enumerate() {
+                for (t, &val) in col.iter().enumerate() {
+                    out[(tile_start + t) * out_dim + o] = val;
+                }
+            }
         }
         out
     }
@@ -285,6 +329,71 @@ fn row_dot(row_packed: &[u8], row_scales: &[f32], input: &[f32], group_size: usi
     total
 }
 
+const NIBBLE_LUT: [f32; 16] = [
+    -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0,
+];
+
+#[inline]
+fn unpack_g32(bytes16: &[u8], deq: &mut [f32; 32]) {
+    for (j, &byte) in bytes16.iter().enumerate() {
+        deq[2 * j] = NIBBLE_LUT[(byte & 0x0F) as usize];
+        deq[2 * j + 1] = NIBBLE_LUT[(byte >> 4) as usize];
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_tile_columns_g32(
+    packed_weights: &[u8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    tile_in: &[f32],
+    b_len: usize,
+    out_dim: usize,
+    in_dim: usize,
+    row_bytes: usize,
+    groups_per_row: usize,
+) -> Vec<f32> {
+    let mut tile_cols = vec![0.0_f32; out_dim * b_len];
+    let compute_one = |out_idx: usize, dst: &mut [f32]| {
+        let base = bias.and_then(|b| b.get(out_idx).copied()).unwrap_or(0.0);
+        dst.fill(base);
+        let row_packed = &packed_weights[out_idx * row_bytes..(out_idx + 1) * row_bytes];
+        let row_scales = &scales[out_idx * groups_per_row..(out_idx + 1) * groups_per_row];
+        let mut deq = [0.0_f32; 32];
+        for (g, (&scale, bytes16)) in row_scales
+            .iter()
+            .zip(row_packed.chunks_exact(16))
+            .enumerate()
+        {
+            if scale == 0.0 {
+                continue;
+            }
+            unpack_g32(bytes16, &mut deq);
+            let col_off = g * 32;
+            for (t, acc) in dst.iter_mut().enumerate() {
+                let inp32 = &tile_in[t * in_dim + col_off..t * in_dim + col_off + 32];
+                *acc += crate::simd::dot_nalloc(&deq, inp32) * scale;
+            }
+        }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        tile_cols
+            .par_chunks_exact_mut(b_len)
+            .enumerate()
+            .for_each(|(out_idx, dst)| compute_one(out_idx, dst));
+        tile_cols
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        for (out_idx, dst) in tile_cols.chunks_exact_mut(b_len).enumerate() {
+            compute_one(out_idx, dst);
+        }
+        tile_cols
+    }
+}
+
 #[inline]
 fn row_dot_g32(row_packed: &[u8], row_scales: &[f32], input: &[f32]) -> f32 {
     let mut total = 0.0_f32;
@@ -297,12 +406,7 @@ fn row_dot_g32(row_packed: &[u8], row_scales: &[f32], input: &[f32]) -> f32 {
         if scale == 0.0 {
             continue;
         }
-        for (j, &byte) in bytes16.iter().enumerate() {
-            let lo = f32::from((byte & 0x0F) as i8 - NIBBLE_OFFSET);
-            let hi = f32::from((byte >> 4) as i8 - NIBBLE_OFFSET);
-            deq[2 * j] = lo;
-            deq[2 * j + 1] = hi;
-        }
+        unpack_g32(bytes16, &mut deq);
         total += crate::simd::dot_nalloc(&deq, inp32) * scale;
     }
     total
@@ -318,4 +422,49 @@ fn quantize_nibble(val: f32, inv_scale: f32) -> u8 {
     #[allow(clippy::cast_possible_truncation)]
     let quant = (shifted as i8).clamp(-7, 7);
     u8::try_from(quant + NIBBLE_OFFSET).unwrap_or(8)
+}
+
+#[cfg(test)]
+mod tiled_tests {
+    use super::*;
+
+    #[test]
+    fn tiled_apply_batch_matches_matvec_across_batch_sizes() {
+        let (out_dim, in_dim) = (17, 64);
+        let weights: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.07)
+            .collect();
+        let bias: Vec<f32> = (0..out_dim).map(|i| (i as f32 - 8.0) * 0.05).collect();
+        let block = Int4LinearBlock::from_f32(&weights, Some(&bias), out_dim, in_dim, 32)
+            .expect("from_f32");
+
+        // Verify zero-clone from_packed_flat_owned produces identical block.
+        let owned = Int4LinearBlock::from_packed_flat_owned(
+            block.packed_weights.clone(),
+            block.scales.clone(),
+            block.bias.clone(),
+            out_dim,
+            in_dim,
+            32,
+        )
+        .expect("from_packed_flat_owned");
+        assert_eq!(owned, block);
+
+        for n_rows in [1, 7, 16, 17, 33] {
+            let input: Vec<f32> = (0..n_rows * in_dim)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.11)
+                .collect();
+            let batch_out = block.apply_batch(&input);
+            assert_eq!(batch_out.len(), n_rows * out_dim);
+            for r in 0..n_rows {
+                let single = block
+                    .matvec(&input[r * in_dim..(r + 1) * in_dim])
+                    .expect("matvec");
+                for c in 0..out_dim {
+                    let diff = (batch_out[r * out_dim + c] - single[c]).abs();
+                    assert!(diff < 1e-4, "n_rows={n_rows} r={r} c={c} diff={diff}");
+                }
+            }
+        }
+    }
 }

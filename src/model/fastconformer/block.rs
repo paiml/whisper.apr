@@ -124,25 +124,63 @@ impl SelfAttention {
         let pos_proj = self.pos_proj.apply(&rel_pos_sinusoidal(n_frames, dim));
         let head_dim = dim / self.n_heads;
         let mut context = vec![0.0_f32; n_frames * dim];
-        let mut scores = vec![0.0_f32; n_frames];
-        for head_idx in 0..self.n_heads {
-            let offset = head_idx * head_dim;
-            let biases = (
-                &self.pos_bias_u[offset..offset + head_dim],
-                &self.pos_bias_v[offset..offset + head_dim],
-            );
-            for q_idx in 0..n_frames {
-                attend_query(
-                    &qkv,
-                    &pos_proj,
-                    biases,
-                    &mut context,
-                    &mut scores,
-                    (q_idx, n_frames, offset, dim, head_dim),
-                );
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            let head_outs: Vec<Vec<f32>> = (0..self.n_heads)
+                .into_par_iter()
+                .map(|head_idx| {
+                    let offset = head_idx * head_dim;
+                    let biases = (
+                        &self.pos_bias_u[offset..offset + head_dim],
+                        &self.pos_bias_v[offset..offset + head_dim],
+                    );
+                    let mut h_ctx = vec![0.0_f32; n_frames * head_dim];
+                    let mut scores = vec![0.0_f32; n_frames];
+                    for q_idx in 0..n_frames {
+                        attend_query_head(
+                            &qkv,
+                            &pos_proj,
+                            biases,
+                            &mut h_ctx[q_idx * head_dim..(q_idx + 1) * head_dim],
+                            &mut scores,
+                            (q_idx, n_frames, offset, dim, head_dim),
+                        );
+                    }
+                    h_ctx
+                })
+                .collect();
+            for (head_idx, h_ctx) in head_outs.into_iter().enumerate() {
+                let offset = head_idx * head_dim;
+                for q_idx in 0..n_frames {
+                    let dst = &mut context[q_idx * dim + offset..q_idx * dim + offset + head_dim];
+                    dst.copy_from_slice(&h_ctx[q_idx * head_dim..(q_idx + 1) * head_dim]);
+                }
             }
+            self.qkv_out[3].apply(&context)
         }
-        self.qkv_out[3].apply(&context)
+        #[cfg(not(feature = "parallel"))]
+        {
+            let mut scores = vec![0.0_f32; n_frames];
+            for head_idx in 0..self.n_heads {
+                let offset = head_idx * head_dim;
+                let biases = (
+                    &self.pos_bias_u[offset..offset + head_dim],
+                    &self.pos_bias_v[offset..offset + head_dim],
+                );
+                for q_idx in 0..n_frames {
+                    attend_query(
+                        &qkv,
+                        &pos_proj,
+                        biases,
+                        &mut context,
+                        &mut scores,
+                        (q_idx, n_frames, offset, dim, head_dim),
+                    );
+                }
+            }
+            self.qkv_out[3].apply(&context)
+        }
     }
 }
 
@@ -163,6 +201,48 @@ fn rel_attn_score(
     (content + positional) * scale
 }
 
+#[cfg(feature = "parallel")]
+fn attend_query_head(
+    qkv: &[Vec<f32>; 3],
+    pos_proj: &[f32],
+    (bias_u, bias_v): (&[f32], &[f32]),
+    dst: &mut [f32],
+    scores: &mut [f32],
+    (q_idx, n_frames, offset, dim, head_dim): (usize, usize, usize, usize, usize),
+) {
+    let (scale, q_base) = (1.0 / (head_dim as f32).sqrt(), q_idx * dim + offset);
+    let q_seg = &qkv[0][q_base..q_base + head_dim];
+    let mut max_score = f32::NEG_INFINITY;
+    for (k_idx, slot) in scores.iter_mut().enumerate() {
+        let k_base = k_idx * dim + offset;
+        let rel_idx = (n_frames - 1) + q_idx - k_idx;
+        let p_base = rel_idx * dim + offset;
+        *slot = rel_attn_score(
+            q_seg,
+            &qkv[1][k_base..k_base + head_dim],
+            &pos_proj[p_base..p_base + head_dim],
+            bias_u,
+            bias_v,
+            scale,
+        );
+        max_score = max_score.max(*slot);
+    }
+    let mut sum_exp = 0.0_f32;
+    for slot in scores.iter_mut() {
+        *slot = (*slot - max_score).exp();
+        sum_exp += *slot;
+    }
+    let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+    for (k_idx, &w_raw) in scores.iter().enumerate() {
+        let (prob, v_base) = (w_raw * inv_sum, k_idx * dim + offset);
+        let src = &qkv[2][v_base..v_base + head_dim];
+        for (acc, &val) in dst.iter_mut().zip(src) {
+            *acc += prob * val;
+        }
+    }
+}
+
+#[cfg(not(feature = "parallel"))]
 fn attend_query(
     qkv: &[Vec<f32>; 3],
     pos_proj: &[f32],
