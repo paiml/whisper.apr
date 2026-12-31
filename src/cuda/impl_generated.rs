@@ -2869,6 +2869,22 @@ impl WhisperCuda {
         Ok(tokens)
     }
 
+    /// Transcribe audio samples using GPU acceleration.
+    ///
+    /// Delegates to [`WhisperCuda::transcribe_gpu`], which runs the shared
+    /// [`crate::WhisperApr::transcribe_windows`] loop without 30-second truncation.
+    ///
+    /// # Errors
+    /// Returns an error if GPU encoding or decoding fails.
+    #[deprecated(note = "use `WhisperCuda::transcribe_gpu`")]
+    pub fn transcribe(
+        &mut self,
+        audio: &[f32],
+        options: TranscribeOptions,
+    ) -> WhisperResult<TranscriptionResult> {
+        self.transcribe_gpu(audio, options)
+    }
+
     /// Get a reference to the underlying CudaExecutor.
     pub fn executor(&self) -> &CudaExecutor {
         &self.executor
