@@ -148,19 +148,54 @@ fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
 /// # Errors
 /// `InvalidArgument` naming every such option.
 pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) -> CliResult<()> {
-    if model.config().model_family != ModelFamily::Moonshine {
-        return Ok(());
+    if model.config().model_family == ModelFamily::Moonshine {
+        let refused = moonshine_unread_options(args);
+        if refused.is_empty() {
+            return Ok(());
+        }
+        return Err(CliError::InvalidArgument(format!(
+            "{} not supported on a Moonshine model: it decodes from a single start token and \
+             has no Whisper special tokens. Remove the option(s); the transcript is the same \
+             without them.",
+            refused.join(", ")
+        )));
     }
-    let refused = moonshine_unread_options(args);
-    if refused.is_empty() {
-        return Ok(());
+
+    let has_prompt = !args.prompt.is_empty();
+    let has_hotwords = args.hotwords.iter().any(|h| !h.trim().is_empty());
+
+    if !model.tokenizer().has_bpe_merges() && (has_prompt || has_hotwords) {
+        let mut refused = Vec::new();
+        if has_prompt {
+            refused.push("--prompt");
+        }
+        if has_hotwords {
+            refused.push("--hotwords");
+        }
+        return Err(CliError::InvalidArgument(format!(
+            "{} not supported on a model without BPE merge rules: terms would split into single \
+             bytes (whisper-apr#213). Use a model whose vocabulary includes BPE merges, or remove \
+             the option(s).",
+            refused.join(", ")
+        )));
     }
-    Err(CliError::InvalidArgument(format!(
-        "{} not supported on a Moonshine model: it decodes from a single start token and \
-         has no Whisper special tokens. Remove the option(s); the transcript is the same \
-         without them.",
-        refused.join(", ")
-    )))
+
+    if has_prompt {
+        let max_prompt = (model.config().n_text_ctx as usize / 2).min(224);
+        let tokens = model.tokenizer().encode(&args.prompt).map_err(|e| {
+            CliError::InvalidArgument(format!("--prompt could not be tokenized: {e}"))
+        })?;
+        if tokens.len() > max_prompt {
+            return Err(CliError::InvalidArgument(format!(
+                "--prompt encodes to {} tokens, exceeding the {} token limit (whisper-apr#213); \
+                 shorten the prompt so terms are not silently dropped from the front.",
+                tokens.len(),
+                max_prompt
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one

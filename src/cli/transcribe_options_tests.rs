@@ -194,21 +194,41 @@ fn no_prints_asks_for_quiet_messages() {
     assert_eq!(flags(&["--quiet"], false), (true, false));
 }
 
-/// A model with no layers, and what `reject_model_options` says to `extra` on it.
-fn model_refusal(config: ModelConfig, extra: &[&str]) -> Option<String> {
+/// A zero-layer model built from `config`, optionally with a BPE merge rule so
+/// prompt/hotword checks treat it as a real Whisper vocabulary.
+fn model_with_options(config: ModelConfig, with_bpe_merge: bool) -> crate::WhisperApr {
     let model = crate::WhisperApr::from_config(ModelConfig {
         n_audio_layer: 0,
         n_text_layer: 0,
         ..config
     });
+    if with_bpe_merge {
+        let mut vocab = crate::tokenizer::Vocabulary::with_base_tokens();
+        vocab.add_merge(b"a".to_vec(), b"b".to_vec());
+        model.with_tokenizer(crate::tokenizer::Tokenizer::Bpe(
+            crate::tokenizer::BpeTokenizer::new(vocab),
+        ))
+    } else {
+        model
+    }
+}
+
+/// What `reject_model_options` says to `extra` on `model`.
+fn refusal_on(model: &crate::WhisperApr, extra: &[&str]) -> Option<String> {
     let argv = [&["whisper-apr", "transcribe", "-f", WAV][..], extra].concat();
     let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
     let crate::cli::args::Command::Transcribe(args) = given.command else {
         panic!("not transcribe")
     };
-    reject_model_options(&args, &model)
+    reject_model_options(&args, model)
         .err()
         .map(|e| e.to_string())
+}
+
+/// A model with no layers, and what `reject_model_options` says to `extra` on it.
+fn model_refusal(config: ModelConfig, extra: &[&str]) -> Option<String> {
+    let model = model_with_options(config, false);
+    refusal_on(&model, extra)
 }
 
 /// Options a Moonshine model cannot act on: it decodes from one start token and
@@ -222,6 +242,7 @@ const NOT_FOR_MOONSHINE: &[&[&str]] = &[
 
 #[test]
 fn a_moonshine_model_refuses_what_it_cannot_act_on() {
+    let whisper = model_with_options(ModelConfig::tiny(), true);
     for case in NOT_FOR_MOONSHINE {
         let message = model_refusal(ModelConfig::moonshine_tiny(), case)
             .unwrap_or_else(|| panic!("accepted and ignored: {case:?}"));
@@ -229,11 +250,62 @@ fn a_moonshine_model_refuses_what_it_cannot_act_on() {
             assert!(message.contains(part), "{case:?}: {message}");
         }
         assert_eq!(
-            model_refusal(ModelConfig::tiny(), case),
+            refusal_on(&whisper, case),
             None,
             "a Whisper model acts on {case:?}"
         );
     }
+}
+
+#[test]
+fn whisper_without_bpe_merges_refuses_prompt_and_hotwords() {
+    let no_merges = model_with_options(ModelConfig::tiny(), false);
+    assert!(!no_merges.tokenizer().has_bpe_merges());
+
+    // Without --prompt or --hotwords (or with empty values), model is accepted.
+    for ok_case in [&[][..], &["--prompt", ""], &["--hotwords", ""]] {
+        assert_eq!(refusal_on(&no_merges, ok_case), None, "{ok_case:?}");
+    }
+
+    let prompt_msg = refusal_on(&no_merges, &["--prompt", "trueno"]).expect("must refuse --prompt");
+    assert!(
+        prompt_msg.contains("--prompt") && prompt_msg.contains("BPE merge"),
+        "{prompt_msg}"
+    );
+
+    let hw_msg = refusal_on(&no_merges, &["--hotwords", "trueno"]).expect("must refuse --hotwords");
+    assert!(
+        hw_msg.contains("--hotwords") && hw_msg.contains("BPE merge"),
+        "{hw_msg}"
+    );
+
+    let both_msg =
+        refusal_on(&no_merges, &["--prompt", "a", "--hotwords", "b"]).expect("must refuse both");
+    assert!(
+        both_msg.contains("--prompt") && both_msg.contains("--hotwords"),
+        "{both_msg}"
+    );
+}
+
+#[test]
+fn whisper_with_bpe_merges_checks_prompt_token_limit() {
+    let whisper = model_with_options(ModelConfig::tiny(), true);
+    assert!(whisper.tokenizer().has_bpe_merges());
+
+    assert_eq!(refusal_on(&whisper, &["--prompt", "ab"]), None);
+    assert_eq!(refusal_on(&whisper, &["--hotwords", "ab"]), None);
+
+    // Exact 224-token boundary passes ('c' has no merge so 1 byte = 1 token).
+    let at_limit = "c".repeat(224);
+    assert_eq!(refusal_on(&whisper, &["--prompt", &at_limit]), None);
+
+    // 225 tokens exceeds the 224-token limit and is refused with counts.
+    let over_limit = "c".repeat(225);
+    let msg = refusal_on(&whisper, &["--prompt", &over_limit]).expect("must refuse 225 tokens");
+    assert!(
+        msg.contains("--prompt") && msg.contains("225") && msg.contains("224"),
+        "{msg}"
+    );
 }
 
 #[test]

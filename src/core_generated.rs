@@ -362,6 +362,14 @@ impl WhisperApr {
         }
     }
 
+    /// Replace the tokenizer in tests (e.g. to supply a BPE vocabulary with merge rules).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_tokenizer(mut self, tokenizer: tokenizer::Tokenizer) -> Self {
+        self.tokenizer = tokenizer;
+        self
+    }
+
     /// Create a tiny model configuration
     #[must_use]
     pub fn tiny() -> Self {
@@ -3064,17 +3072,23 @@ impl WhisperApr {
             // Encode audio features
             let audio_features = self.encode(mel)?;
 
-            // Get initial tokens
-            let initial_tokens = self.get_initial_tokens(&language, options.task);
+            // Get initial tokens (with optional prompt conditioning, #213)
+            let initial_tokens =
+                self.build_initial_tokens(&language, options.task, options.prompt.as_deref());
 
             // Decode
             let (tokens, _) = self.decode(&audio_features, &initial_tokens, &options)?;
 
+            // Strip initial prompt/control prefix before segment & text extraction (#213)
+            let generated = Self::strip_initial_prefix(&tokens, initial_tokens.len());
+
             // Extract segments
-            let segments = self.segments_from_decode(&tokens);
+            let segments = self.segments_from_decode(generated);
 
             // Convert to text
-            let text = self.tokenizer.decode_with_eot(&tokens, self.eot_token())?;
+            let text = self
+                .tokenizer
+                .decode_with_eot(generated, self.eot_token())?;
 
             results.push(TranscriptionResult {
                 text,
@@ -3142,12 +3156,17 @@ impl WhisperApr {
 
         // Decode each encoder output
         for features in &encoder_outputs {
-            let initial_tokens = self.get_initial_tokens(&language, options.task);
+            let initial_tokens =
+                self.build_initial_tokens(&language, options.task, options.prompt.as_deref());
             let (tokens, _) = self.decode(features, &initial_tokens, &options)?;
 
-            let segments = self.segments_from_decode(&tokens);
+            let generated = Self::strip_initial_prefix(&tokens, initial_tokens.len());
 
-            let text = self.tokenizer.decode_with_eot(&tokens, self.eot_token())?;
+            let segments = self.segments_from_decode(generated);
+
+            let text = self
+                .tokenizer
+                .decode_with_eot(generated, self.eot_token())?;
 
             results.push(TranscriptionResult {
                 text,
@@ -5429,6 +5448,37 @@ mod tests {
         let whisper = WhisperApr::tiny();
         let result = whisper.transcribe_batch_optimized(&[], TranscribeOptions::default());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn batch_pipelines_wire_build_initial_tokens_and_strip_initial_prefix() {
+        let source = include_str!("core_generated.rs");
+        for header in [
+            "pub fn transcribe_audio_batch(",
+            "pub fn transcribe_batch_optimized(",
+        ] {
+            let (_, rest) = source.split_once(header).expect(header);
+            let (body, _) = rest.split_once("\n    }\n").expect(header);
+            let code: String = body
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                code.contains(
+                    "self.build_initial_tokens(&language, options.task, options.prompt.as_deref())"
+                ),
+                "{header} must pass options.prompt to build_initial_tokens"
+            );
+            assert!(
+                code.contains("Self::strip_initial_prefix(&tokens, initial_tokens.len())"),
+                "{header} must strip initial prompt prefix before segments/decoding"
+            );
+            assert!(
+                !code.contains("self.get_initial_tokens("),
+                "{header} must not bypass build_initial_tokens"
+            );
+        }
     }
 
     #[test]
