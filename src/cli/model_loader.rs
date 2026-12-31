@@ -792,20 +792,30 @@ pub(crate) fn load_model_from_cache_dir(
     }
 
     #[cfg(feature = "converter")]
-    if allow_download {
-        if verbose {
-            eprintln!("[INFO] Model not cached, downloading...");
+    {
+        if allow_download {
+            if verbose {
+                eprintln!("[INFO] Model not cached, downloading...");
+            }
+            let downloaded_path = download_model(size, verbose)?;
+            return load_model_from_path(&downloaded_path);
         }
-        let downloaded_path = download_model(size, verbose)?;
-        return load_model_from_path(&downloaded_path);
+        Err(ModelLoaderError::Download(format!(
+            "Model {:?} not cached in {} and auto-download is disabled; pass --model-path <FILE.apr>.",
+            size,
+            cache_dir.display()
+        )))
     }
 
-    let _ = allow_download;
-    Err(ModelLoaderError::Download(format!(
-        "Model {:?} not cached; auto-download needs the 'converter' feature (off by default to keep deps small). \
-         Reinstall with `cargo install whisper-apr --features converter`, or pass --model-path <FILE.apr>.",
-        size
-    )))
+    #[cfg(not(feature = "converter"))]
+    {
+        let _ = allow_download;
+        Err(ModelLoaderError::Download(format!(
+            "Model {:?} not cached; auto-download needs the 'converter' feature (off by default to keep deps small). \
+             Reinstall with `cargo install whisper-apr --features converter`, or pass --model-path <FILE.apr>.",
+            size
+        )))
+    }
 }
 
 /// Load a model, downloading from HuggingFace if not cached

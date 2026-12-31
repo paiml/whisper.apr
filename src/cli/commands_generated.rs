@@ -5320,7 +5320,6 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    #[ignore = "Slow: runs full inference benchmark"]
     fn test_run_benchmark() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let fixture_apr = dir.path().join("tiny.apr");
@@ -5344,11 +5343,15 @@ mod tests {
             no_color: false,
         };
 
-        let result = run_benchmark(args, &global);
+        let result = run_benchmark_in_cache(args, &global, dir.path(), false);
         assert!(result.is_ok(), "benchmark should succeed: {result:?}");
         let result = result.expect("benchmark should succeed");
         assert!(result.success);
-        assert!(result.rtf.is_some());
+        let rtf = result.rtf.expect("benchmark must report finite RTF");
+        assert!(
+            rtf.is_finite() && rtf >= 0.0,
+            "RTF must be finite and non-negative, got {rtf}"
+        );
     }
 
     #[test]
