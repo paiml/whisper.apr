@@ -461,7 +461,7 @@ scenarios:
 #   probar stress --trace         # Tracing overhead measurement
 #   probar stress --full          # All stress tests combined
 #
-# See: /home/noah/src/probar/book/src/probar/stress-testing.md
+# See: probar stress-testing documentation
 #
 # =============================================================================
 

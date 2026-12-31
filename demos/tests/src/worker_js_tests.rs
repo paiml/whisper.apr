@@ -5,16 +5,26 @@
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    fn demo_src_path(file: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../www-demo/src")
+            .join(file)
+    }
+
     /// Get the worker_js.rs source
     fn get_worker_js_source() -> String {
-        std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/worker_js.rs")
-            .expect("Failed to read worker_js.rs")
+        let path = demo_src_path("worker_js.rs");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()))
     }
 
     /// Get the worker_manager.rs source
     fn get_worker_manager_source() -> String {
-        std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/worker_manager.rs")
-            .unwrap_or_default()
+        let path = demo_src_path("worker_manager.rs");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()))
     }
 
     /// WAPR-QA-REGRESSION-001: SharedRingBuffer uses wasmModule, not wasm
@@ -154,9 +164,7 @@ mod tests {
     #[test]
     fn manager_marks_done_on_stop() {
         let source = get_worker_manager_source();
-        if source.is_empty() {
-            return; // File doesn't exist yet
-        }
+        assert!(!source.is_empty(), "worker_manager.rs must not be empty");
 
         assert!(
             source.contains("mark_done"),
@@ -168,9 +176,7 @@ mod tests {
     #[test]
     fn manager_handles_all_worker_results() {
         let source = get_worker_manager_source();
-        if source.is_empty() {
-            return; // File doesn't exist yet
-        }
+        assert!(!source.is_empty(), "worker_manager.rs must not be empty");
 
         // Must NOT have catch-all that silently drops results
         assert!(
@@ -183,9 +189,7 @@ mod tests {
     #[test]
     fn manager_dispatches_transcription_events() {
         let source = get_worker_manager_source();
-        if source.is_empty() {
-            return;
-        }
+        assert!(!source.is_empty(), "worker_manager.rs must not be empty");
 
         assert!(
             source.contains("dispatch_transcription") || source.contains("whisper-transcription"),
@@ -196,6 +200,16 @@ mod tests {
     // ========================================================================
     // PROBAR-SPEC-009: Cross-Language Contract Tests
     // ========================================================================
+
+    fn extract_post_message_type(line: &str) -> Option<String> {
+        if !line.contains("postMessage") {
+            return None;
+        }
+        let after_type = line.split_once("type:")?.1;
+        let after_quote = after_type.split_once('\'')?.1;
+        let type_value = after_quote.split_once('\'')?.0;
+        Some(type_value.to_string())
+    }
 
     /// PROBAR-SPEC-009 Improvement #3: Cross-Language Contract Tests
     ///
@@ -210,26 +224,10 @@ mod tests {
         let js = whisper_apr_demo::worker_js::generate_worker_js();
 
         // Extract all postMessage({ type: '...' }) patterns from JS
-        // Uses regex-like manual parsing to find all type strings
         let mut js_types: Vec<String> = Vec::new();
-
-        // Pattern 1: self.postMessage({ type: 'XXX' })
-        for line in js.lines() {
-            if line.contains("postMessage") && line.contains("type:") {
-                // Extract the type value after type:
-                if let Some(type_start) = line.find("type:") {
-                    let after_type = &line[type_start + 5..];
-                    // Find quoted string
-                    if let Some(quote_start) = after_type.find('\'') {
-                        let after_quote = &after_type[quote_start + 1..];
-                        if let Some(quote_end) = after_quote.find('\'') {
-                            let type_value = &after_quote[..quote_end];
-                            if !js_types.contains(&type_value.to_string()) {
-                                js_types.push(type_value.to_string());
-                            }
-                        }
-                    }
-                }
+        for ty in js.lines().filter_map(extract_post_message_type) {
+            if !js_types.contains(&ty) {
+                js_types.push(ty);
             }
         }
 

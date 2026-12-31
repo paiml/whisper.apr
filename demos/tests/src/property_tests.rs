@@ -21,19 +21,25 @@ use proptest::prelude::*;
 // ============================================================================
 
 mod worker_js_invariants {
+    use std::path::Path;
+
     /// Read the worker_js.rs source for pattern checks
     fn get_worker_js_source() -> String {
-        std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/worker_js.rs")
-            .expect("Failed to read worker_js.rs")
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../www-demo/src/worker_js.rs");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()))
     }
 
     /// Invariant: Generated JS compiles and has required function
     #[test]
     fn invariant_deterministic_generation() {
+        let demos_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("CARGO_MANIFEST_DIR must have a parent demos directory");
         // Build WASM once to ensure worker_js.rs is valid
         let output = std::process::Command::new("cargo")
             .args(["check", "-p", "whisper-apr-demo", "--target", "wasm32-unknown-unknown"])
-            .current_dir("/home/noah/src/whisper.apr/demos")
+            .current_dir(demos_dir)
             .output()
             .expect("Failed to run cargo check");
 

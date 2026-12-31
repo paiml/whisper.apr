@@ -1,7 +1,7 @@
 # QA Falsification Checklist: WAPR-DEMO-REBUILD-TDD
 
 **Objective:** rigorously attempt to falsify the claims made in the "TDD Demo Rebuild Summary" (WAPR-DEMO-REBUILD-TDD).
-**Project Root:** `/home/noah/src/whisper.apr`
+**Project Root:** `<repo-root>` (run commands from the repository root)
 **Demo Directory:** `demos/`
 
 ## 1. Build Artifact Verification

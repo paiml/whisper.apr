@@ -15,30 +15,43 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 
+use std::path::PathBuf;
+
 /// Model format metadata
 #[derive(Debug, Clone)]
 struct FormatInfo {
     name: &'static str,
-    path: &'static str,
+    path: PathBuf,
     file_size: u64,
 }
 
+fn cache_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("WHISPER_CACHE_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg).join("whisper-apr");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".cache/whisper-apr");
+    }
+    PathBuf::from(".cache/whisper-apr")
+}
+
 fn get_format_infos() -> Vec<FormatInfo> {
+    let cache = cache_dir();
     let formats = [
-        (
-            "SafeTensors",
-            "/home/noah/.cache/whisper-apr/whisper-tiny.safetensors",
-        ),
-        ("GGML", "/home/noah/.cache/whisper-apr/ggml-tiny.bin"),
-        ("APR-f32", "models/whisper-tiny.apr"),
-        ("APR-int8", "models/whisper-tiny-int8.apr"),
+        ("SafeTensors", cache.join("whisper-tiny.safetensors")),
+        ("GGML", cache.join("ggml-tiny.bin")),
+        ("APR-f32", PathBuf::from("models/whisper-tiny.apr")),
+        ("APR-int8", PathBuf::from("models/whisper-tiny-int8.apr")),
     ];
 
     formats
-        .iter()
+        .into_iter()
         .filter_map(|(name, path)| {
-            if Path::new(path).exists() {
-                let file_size = fs::metadata(path).ok()?.len();
+            if path.exists() {
+                let file_size = fs::metadata(&path).ok()?.len();
                 Some(FormatInfo {
                     name,
                     path,
@@ -92,7 +105,7 @@ fn bench_apr_parse(c: &mut Criterion) {
     let mut group = c.benchmark_group("apr_parse");
 
     for format in &apr_formats {
-        let data = fs::read(format.path).expect("read APR");
+        let data = fs::read(&format.path).expect("read APR");
         let data_len = data.len();
 
         group.throughput(Throughput::Bytes(data_len as u64));
@@ -122,7 +135,7 @@ fn bench_model_load(c: &mut Criterion) {
     group.sample_size(10); // Model loading is slow
 
     for format in &apr_formats {
-        let data = fs::read(format.path).expect("read APR");
+        let data = fs::read(&format.path).expect("read APR");
 
         group.throughput(Throughput::Bytes(format.file_size));
         group.bench_with_input(BenchmarkId::new("load", format.name), &data, |b, data| {
@@ -153,7 +166,7 @@ fn bench_tensor_load(c: &mut Criterion) {
     let tensor_name = "decoder.layers.0.self_attn.q_proj.weight";
 
     for format in &apr_formats {
-        let data = fs::read(format.path).expect("read APR");
+        let data = fs::read(&format.path).expect("read APR");
         let reader = whisper_apr::format::AprReader::new(data).expect("parse APR");
 
         group.bench_with_input(

@@ -12,8 +12,8 @@ name: "Ground Truth ASR Validation"
 description: "WAPR-QA-GT: Validates whisper.apr against reference implementations"
 
 config:
-  whisper_cpp_bin: "/home/noah/.local/bin/main"
-  whisper_cpp_model: "/home/noah/src/whisper.cpp/models/ggml-tiny.bin"
+  whisper_cpp_bin: "whisper-cli"
+  whisper_cpp_model: "models/ggml-tiny.bin"
   whisper_apr_model: "models/whisper-tiny.apr"
   test_audio_dir: "demos/test-audio"
 

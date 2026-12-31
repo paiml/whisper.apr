@@ -28,7 +28,7 @@ whisper.cpp scales 2.55x from 4→16 threads while whisper.apr scales only 1.37x
 ```bash
 # whisper.apr (16 threads)
 whisper-apr apr profile models/whisper-tiny.apr \
-    /home/noah/src/whisper.cpp/samples/jfk.wav \
+    samples/jfk.wav \
     --warmup 3 --runs 10 --threads 16 --format json
 
 # whisper.cpp (16 threads)
