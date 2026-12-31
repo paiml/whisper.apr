@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::cli::args::{Args, ScoreArgs};
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 
+use super::baseline::{check_baseline, BaselineKind};
 use super::{
     count_word_errors, read_words, reference_file_words, report, summary_line, summary_with_range,
     wer_percent, WordErrors,
@@ -56,7 +57,7 @@ pub(super) fn run_set_to(
         let report = report::set_report(kind, &rows)?;
         writeln!(out, "{report}")?;
         if let Some(base) = args.baseline.as_deref() {
-            super::baseline::check_baseline(base, kind, current_wer)?;
+            check_baseline(base, BaselineKind::Set, kind, current_wer)?;
         }
         return Ok(CommandResult::success(report));
     }
@@ -74,7 +75,7 @@ pub(super) fn run_set_to(
     let line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
     writeln!(out, "{line}")?;
     if let Some(base) = args.baseline.as_deref() {
-        super::baseline::check_baseline(base, kind, current_wer)?;
+        check_baseline(base, BaselineKind::Set, kind, current_wer)?;
     }
     Ok(CommandResult::success(line))
 }
