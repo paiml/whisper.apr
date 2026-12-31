@@ -523,6 +523,10 @@ pub struct TranslateArgs {
     #[arg(short, long, default_value = "base")]
     pub model: ModelSize,
 
+    /// Path to .apr model file (overrides --model)
+    #[arg(long)]
+    pub model_path: Option<PathBuf>,
+
     /// Output file path (default: stdout)
     #[arg(long = "output-file")]
     pub output: Option<PathBuf>,
@@ -1141,6 +1145,10 @@ pub struct BenchmarkArgs {
     #[arg(default_value = "tiny")]
     pub model: ModelSize,
 
+    /// Path to .apr model file (overrides model)
+    #[arg(long)]
+    pub model_path: Option<PathBuf>,
+
     /// Backend to use
     #[arg(short, long, default_value = "simd")]
     pub backend: BackendArg,
@@ -1723,6 +1731,28 @@ mod tests {
             Command::Translate(t) => {
                 assert_eq!(t.input, PathBuf::from("german.wav"));
                 assert_eq!(t.model, ModelSize::Base);
+                assert!(t.model_path.is_none());
+            }
+            _ => panic!("Expected Translate command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_translate_with_model_path() {
+        let args = Args::try_parse_from([
+            "whisper-apr",
+            "translate",
+            "-f",
+            "german.wav",
+            "--model-path",
+            "models/base.apr",
+        ]);
+        assert!(args.is_ok());
+        let args = args.expect("test parse should succeed");
+        match args.command {
+            Command::Translate(t) => {
+                assert_eq!(t.input, PathBuf::from("german.wav"));
+                assert_eq!(t.model_path, Some(PathBuf::from("models/base.apr")));
             }
             _ => panic!("Expected Translate command"),
         }
@@ -1920,8 +1950,30 @@ mod tests {
         match args.command {
             Command::Benchmark(b) => {
                 assert_eq!(b.model, ModelSize::Base);
+                assert!(b.model_path.is_none());
                 assert_eq!(b.backend, BackendArg::Simd);
                 assert_eq!(b.iterations, 5);
+            }
+            _ => panic!("Expected Benchmark command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_benchmark_with_model_path() {
+        let args = Args::try_parse_from([
+            "whisper-apr",
+            "benchmark",
+            "--model-path",
+            "models/tiny.apr",
+            "--iterations",
+            "2",
+        ]);
+        assert!(args.is_ok());
+        let args = args.expect("test parse should succeed");
+        match args.command {
+            Command::Benchmark(b) => {
+                assert_eq!(b.model_path, Some(PathBuf::from("models/tiny.apr")));
+                assert_eq!(b.iterations, 2);
             }
             _ => panic!("Expected Benchmark command"),
         }

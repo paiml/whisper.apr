@@ -35,6 +35,8 @@ pub mod scoreboard;
 #[cfg(feature = "std")]
 pub mod tdt_cmd;
 pub(crate) mod transcribe_options;
+#[cfg(test)]
+mod translate_bench_tests;
 
 pub use align_cmd::AlignArgs;
 pub use args::{Args, Command};
