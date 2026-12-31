@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::cli::{run, Args};
+use crate::model::ModelConfig;
 use crate::Segment;
 
 const SECOND: usize = 16_000;
@@ -191,4 +192,83 @@ fn no_prints_asks_for_quiet_messages() {
     assert_eq!(flags(&["--verbose"], true), (true, false));
     assert_eq!(flags(&["--verbose"], false), (false, true));
     assert_eq!(flags(&["--quiet"], false), (true, false));
+}
+
+/// A model with no layers, and what `reject_model_options` says to `extra` on it.
+fn model_refusal(config: ModelConfig, extra: &[&str]) -> Option<String> {
+    let model = crate::WhisperApr::from_config(ModelConfig {
+        n_audio_layer: 0,
+        n_text_layer: 0,
+        ..config
+    });
+    let argv = [&["whisper-apr", "transcribe", "-f", WAV][..], extra].concat();
+    let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+    let crate::cli::args::Command::Transcribe(args) = given.command else {
+        panic!("not transcribe")
+    };
+    reject_model_options(&args, &model)
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// Options a Moonshine model cannot act on: it decodes from one start token and
+/// has no `<|nospeech|>` (#187).
+const NOT_FOR_MOONSHINE: &[&[&str]] = &[
+    &["--no-speech-thold", "0.6"],
+    &["--prompt", "x"],
+    &["--translate"],
+    &["--language", "de"],
+];
+
+#[test]
+fn a_moonshine_model_refuses_what_it_cannot_act_on() {
+    for case in NOT_FOR_MOONSHINE {
+        let message = model_refusal(ModelConfig::moonshine_tiny(), case)
+            .unwrap_or_else(|| panic!("accepted and ignored: {case:?}"));
+        for part in [case[0], "not supported", "Moonshine"] {
+            assert!(message.contains(part), "{case:?}: {message}");
+        }
+        assert_eq!(
+            model_refusal(ModelConfig::tiny(), case),
+            None,
+            "a Whisper model acts on {case:?}"
+        );
+    }
+}
+
+#[test]
+fn a_moonshine_model_takes_the_defaults_and_english() {
+    let cases: &[&[&str]] = &[
+        &[],
+        &["--language", "en"],
+        &["--language", "auto"],
+        &["--prompt", ""],
+        &["--hotwords", "x", "--beam-size", "5"],
+    ];
+    for case in cases {
+        let message = model_refusal(ModelConfig::moonshine_tiny(), case);
+        assert_eq!(message, None, "{case:?}");
+    }
+}
+
+#[test]
+fn invalid_no_speech_thold_is_refused() {
+    let given = <Args as clap::Parser>::try_parse_from(["whisper-apr", "transcribe", "-f", WAV])
+        .expect("parse");
+    let crate::cli::args::Command::Transcribe(base) = given.command else {
+        panic!("not transcribe")
+    };
+    for bad in [f32::NAN, -0.1, 1.1, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut args = base.clone();
+        args.no_speech_thold = Some(bad);
+        assert!(
+            reject_unread_options(&args).is_err(),
+            "expected err for {bad}"
+        );
+    }
+    for ok in [0.0, 0.6, 1.0] {
+        let mut args = base.clone();
+        args.no_speech_thold = Some(ok);
+        assert!(reject_unread_options(&args).is_ok(), "expected ok for {ok}");
+    }
 }

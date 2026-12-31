@@ -7,7 +7,8 @@
 
 use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
 use super::commands::{CliError, CliResult};
-use crate::TranscriptionResult;
+use crate::format::ModelFamily;
+use crate::{TranscriptionResult, WhisperApr};
 
 /// Samples in one millisecond of 16 kHz audio.
 const SAMPLES_PER_MS: usize = 16;
@@ -107,6 +108,13 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
     equation = "no_silent_option"
 )]
 pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
+    if let Some(thold) = args.no_speech_thold {
+        if !thold.is_finite() || !(0.0..=1.0).contains(&thold) {
+            return Err(CliError::InvalidArgument(format!(
+                "--no-speech-thold must be finite and in [0.0, 1.0], got {thold}"
+            )));
+        }
+    }
     let refused = unread_options(args);
     if refused.is_empty() {
         return Ok(());
@@ -114,6 +122,43 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
     Err(CliError::InvalidArgument(format!(
         "{} not supported: transcribe has no effect for it yet (whisper-apr#154). \
          Remove the option(s); the transcript is the same without them.",
+        refused.join(", ")
+    )))
+}
+
+/// Options set on the command line that a Moonshine model cannot act on.
+///
+/// Moonshine decodes from a single start token and has no `<|nospeech|>` token. `--language en`
+/// and the default `auto` ask for what the English model already does.
+fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
+    let other_language = !matches!(args.language.as_str(), "auto" | "en");
+    [
+        ("--no-speech-thold", args.no_speech_thold.is_some()),
+        ("--prompt", !args.prompt.is_empty()),
+        ("--translate", args.translate),
+        ("--language", other_language),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+/// Refuse options that the loaded model cannot act on.
+///
+/// # Errors
+/// `InvalidArgument` naming every such option.
+pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) -> CliResult<()> {
+    if model.config().model_family != ModelFamily::Moonshine {
+        return Ok(());
+    }
+    let refused = moonshine_unread_options(args);
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported on a Moonshine model: it decodes from a single start token and \
+         has no Whisper special tokens. Remove the option(s); the transcript is the same \
+         without them.",
         refused.join(", ")
     )))
 }

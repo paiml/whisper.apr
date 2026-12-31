@@ -941,6 +941,7 @@ impl WhisperApr {
         options: &TranscribeOptions,
         mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
     ) -> WhisperResult<TranscriptionResult> {
+        let _ = crate::decode_stats::validate_no_speech_thold(options.no_speech_thold)?;
         // Audio that fits one window is decoded as it is. The decoder can still
         // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
         // The text stays as the model wrote it unless bounding drops a cue.
@@ -1502,6 +1503,7 @@ impl WhisperApr {
         let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
 
         // No-speech probability and average log probability (#187).
+        let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
         let recorder = RefCell::new(StatsRecorder::new(n_vocab));
 
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
@@ -1577,7 +1579,9 @@ impl WhisperApr {
                 n_vocab,
                 options.repetition_penalty,
             );
-            recorder.borrow_mut().offered(&logits);
+            if !beam {
+                recorder.borrow_mut().offered(&logits, tokens.len());
+            }
 
             Ok(logits)
         };
@@ -1608,7 +1612,6 @@ impl WhisperApr {
 
         let mut recorder = recorder.into_inner();
         recorder.chose_last(&tokens, initial_tokens.len());
-        let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
         let stats = recorder.stats(beam);
         Ok((tokens, stats))
     }

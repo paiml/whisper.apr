@@ -406,6 +406,59 @@ fn the_no_speech_rule_needs_both_numbers_and_takes_the_threshold() {
     assert_eq!(words(Some(0.4), 0.5, -1.5), "");
 }
 
+/// #187 — silent window with timed segments clears segments, silent middle
+/// window between spoken windows advances cleanly, all-silent yields empty,
+/// and invalid no_speech_thold fails closed.
+#[test]
+fn silent_middle_window_clears_timed_segments_and_invalid_thold_errors() {
+    // 85s: spoken 0-29s (advances to 29s), silent 29-59s (with hallucinated timed segment,
+    // clears segments and advances 30s to 59s), spoken 59-85s
+    let mut starts = Vec::new();
+    let out = WhisperApr::transcribe_windows(&audio(85), &TranscribeOptions::default(), |w, _| {
+        let from = (w[0] / RATE) as usize;
+        starts.push(from);
+        let seg = Segment {
+            start: 0.0,
+            end: (w.len() as f32 / RATE).min(29.0),
+            text: format!("w{from}"),
+            tokens: vec![],
+        };
+        let prob = if from == 29 { 0.95 } else { 0.1 };
+        Ok(DecodedWindow {
+            result: result(vec![seg]),
+            stats: WindowStats {
+                no_speech_prob: Some(prob),
+                avg_logprob: Some(-1.5),
+            },
+        })
+    })
+    .expect("valid threshold");
+    assert_eq!(out.text, "w0 w59");
+    assert_eq!(out.segments.len(), 2);
+    assert_eq!(starts, [0, 29, 59]);
+
+    // All-silent multi-window audio yields empty text and segments
+    let all_silent =
+        WhisperApr::transcribe_windows(&audio(65), &TranscribeOptions::default(), |w, _| {
+            Ok(measured(w, 0.95, -1.5))
+        })
+        .expect("all silent");
+    assert!(all_silent.text.is_empty() && all_silent.segments.is_empty());
+
+    // Invalid thresholds fail closed before decoding
+    for bad in [f32::NAN, -0.1, 1.1, f32::INFINITY, f32::NEG_INFINITY] {
+        let opts = TranscribeOptions {
+            no_speech_thold: Some(bad),
+            ..TranscribeOptions::default()
+        };
+        assert!(
+            WhisperApr::transcribe_windows(&audio(2), &opts, |w, _| Ok(measured(w, 0.9, -1.5)))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+}
+
 #[test]
 fn a_tail_under_half_a_second_is_skipped() {
     let (buf, opts, mut base) = (audio(31), TranscribeOptions::default(), result(vec![]));
