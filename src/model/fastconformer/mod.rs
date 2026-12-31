@@ -220,8 +220,9 @@ impl FastConformerEncoder {
             return Err("mel input contains non-finite values");
         }
         let (mut hidden, out_frames) = self.subsampling.forward(mel, n_frames)?;
+        let rel_pos = block::rel_pos_sinusoidal(out_frames, self.config.d_model);
         for layer in &self.layers {
-            hidden = layer.forward(&hidden, out_frames)?;
+            hidden = layer.forward_with_rel_pos(&hidden, out_frames, &rel_pos)?;
         }
         let out = match &self.final_norm {
             Some(norm) => norm.apply(&hidden),
@@ -251,16 +252,32 @@ impl NormParams {
     }
 
     pub(crate) fn apply(&self, input: &[f32]) -> Vec<f32> {
-        let (dim, mut out) = (self.0.len(), Vec::with_capacity(input.len()));
+        let dim = self.0.len();
         let inv_dim = 1.0 / (dim as f32);
-        for frame in input.chunks_exact(dim) {
-            let mean = frame.iter().copied().sum::<f32>() * inv_dim;
-            let var = frame.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() * inv_dim;
-            let inv_std = 1.0 / (var + 1e-5).sqrt();
-            let iter = frame.iter().zip(&self.0).zip(&self.1);
-            out.extend(iter.map(|((&val, &wgt), &bia)| (val - mean) * inv_std * wgt + bia));
+        let mut out = vec![0.0_f32; input.len()];
+        #[cfg(feature = "parallel")]
+        if input.len() >= dim.saturating_mul(16) {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(dim)
+                .zip(input.par_chunks_exact(dim))
+                .for_each(|(dst, frame)| self.apply_frame(frame, dst, inv_dim));
+            return out;
+        }
+        for (dst, frame) in out.chunks_exact_mut(dim).zip(input.chunks_exact(dim)) {
+            self.apply_frame(frame, dst, inv_dim);
         }
         out
+    }
+
+    fn apply_frame(&self, frame: &[f32], dst: &mut [f32], inv_dim: f32) {
+        let mean = frame.iter().copied().sum::<f32>() * inv_dim;
+        let var = frame.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() * inv_dim;
+        let inv_std = 1.0 / (var + 1e-5).sqrt();
+        for ((out_val, &val), (&wgt, &bia)) in
+            dst.iter_mut().zip(frame).zip(self.0.iter().zip(&self.1))
+        {
+            *out_val = (val - mean) * inv_std * wgt + bia;
+        }
     }
 }
 

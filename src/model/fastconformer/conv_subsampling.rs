@@ -153,7 +153,7 @@ pub(crate) fn init_weights(len: usize, scale: f32, seed: u64) -> Vec<f32> {
     out
 }
 
-fn relu_finite_inplace(buf: &mut [f32]) -> Result<(), &'static str> {
+fn relu_finite_chunk(buf: &mut [f32]) -> Result<(), &'static str> {
     for val in buf.iter_mut() {
         if !val.is_finite() {
             return Err("non-finite activation in conv subsampling");
@@ -163,6 +163,15 @@ fn relu_finite_inplace(buf: &mut [f32]) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+fn relu_finite_inplace(buf: &mut [f32]) -> Result<(), &'static str> {
+    #[cfg(feature = "parallel")]
+    if buf.len() >= 16_384 {
+        use rayon::prelude::*;
+        return buf.par_chunks_mut(4096).try_for_each(relu_finite_chunk);
+    }
+    relu_finite_chunk(buf)
 }
 
 /// Standard 2D convolution (`k=3, s=2, p=1`) + ReLU for Stage 0 (`1 -> conv_ch`).
@@ -213,60 +222,171 @@ impl Conv2dStage {
         n_freq: usize,
     ) -> Result<(Vec<f32>, usize, usize), &'static str> {
         let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
-        let cap = out_frames
-            .checked_mul(out_freq)
-            .and_then(|val| val.checked_mul(self.out_channels))
+        let row_stride = out_freq
+            .checked_mul(self.out_channels)
             .ok_or("conv2d output size overflow")?;
-        let mut out = Vec::with_capacity(cap);
-        for out_t in 0..out_frames {
-            for out_f in 0..out_freq {
-                self.convolve_pixel(input, n_frames, n_freq, out_t, out_f, &mut out);
-            }
+        let cap = out_frames
+            .checked_mul(row_stride)
+            .ok_or("conv2d output size overflow")?;
+        let mut out = vec![0.0_f32; cap];
+        #[cfg(feature = "parallel")]
+        if out_frames >= 8 {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(row_stride)
+                .enumerate()
+                .for_each(|(out_t, row_out)| {
+                    self.convolve_row(input, n_frames, n_freq, out_t, out_freq, row_out);
+                });
+            relu_finite_inplace(&mut out)?;
+            return Ok((out, out_frames, out_freq));
+        }
+        for (out_t, row_out) in out.chunks_exact_mut(row_stride).enumerate() {
+            self.convolve_row(input, n_frames, n_freq, out_t, out_freq, row_out);
         }
         relu_finite_inplace(&mut out)?;
         Ok((out, out_frames, out_freq))
     }
 
-    fn convolve_pixel(
+    fn convolve_row(
         &self,
         input: &[f32],
         n_frames: usize,
         n_freq: usize,
         out_t: usize,
-        out_f: usize,
-        out: &mut Vec<f32>,
+        out_freq: usize,
+        row_out: &mut [f32],
     ) {
-        let (in_ch, base_t, base_f) = (self.in_channels, out_t * 2, out_f * 2);
-        let oc_stride = in_ch * KERNEL_AREA;
-        for oc in 0..self.out_channels {
-            let mut acc = self.bias[oc];
-            let oc_base = oc * oc_stride;
-            for kt in 0..KERNEL_SIZE {
-                let Some(in_t) = (base_t + kt).checked_sub(1).filter(|&idx| idx < n_frames) else {
-                    continue;
-                };
-                for kf in 0..KERNEL_SIZE {
-                    let Some(in_f) = (base_f + kf).checked_sub(1).filter(|&idx| idx < n_freq)
-                    else {
-                        continue;
-                    };
-                    let in_base = (in_t * n_freq + in_f) * in_ch;
-                    let k_off = kt * KERNEL_SIZE + kf;
-                    for ic in 0..in_ch {
-                        acc +=
-                            input[in_base + ic] * self.weight[oc_base + ic * KERNEL_AREA + k_off];
-                    }
-                }
-            }
-            out.push(acc);
+        if self.in_channels == 1 {
+            self.convolve_row_mono(input, n_frames, n_freq, out_t, row_out);
+        } else {
+            self.convolve_row_multi(input, n_frames, n_freq, out_t, out_freq, row_out);
         }
     }
+
+    fn convolve_row_mono(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+        out_t: usize,
+        row_out: &mut [f32],
+    ) {
+        let base_t = out_t * 2;
+        for (out_f, pixel_out) in row_out.chunks_exact_mut(self.out_channels).enumerate() {
+            let patch = gather_mono_patch(input, n_frames, n_freq, base_t, out_f * 2);
+            for ((dst, w_oc), &bia) in pixel_out
+                .iter_mut()
+                .zip(self.weight.chunks_exact(KERNEL_AREA))
+                .zip(&self.bias)
+            {
+                let mut acc = bia;
+                for (&p_val, &w_val) in patch.iter().zip(w_oc) {
+                    acc += p_val * w_val;
+                }
+                *dst = acc;
+            }
+        }
+    }
+
+    fn convolve_row_multi(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+        out_t: usize,
+        out_freq: usize,
+        row_out: &mut [f32],
+    ) {
+        let (base_t, in_ch) = (out_t * 2, self.in_channels);
+        let oc_stride = in_ch * KERNEL_AREA;
+        let mut patch = vec![0.0_f32; oc_stride];
+        for out_f in 0..out_freq {
+            gather_multi_patch(
+                input,
+                n_frames,
+                n_freq,
+                in_ch,
+                base_t,
+                out_f * 2,
+                &mut patch,
+            );
+            let pixel_out =
+                &mut row_out[out_f * self.out_channels..(out_f + 1) * self.out_channels];
+            for ((dst, w_oc), &bia) in pixel_out
+                .iter_mut()
+                .zip(self.weight.chunks_exact(oc_stride))
+                .zip(&self.bias)
+            {
+                *dst = crate::simd::dot_nalloc(&patch, w_oc) + bia;
+            }
+        }
+    }
+}
+
+fn gather_mono_patch(
+    input: &[f32],
+    n_frames: usize,
+    n_freq: usize,
+    base_t: usize,
+    base_f: usize,
+) -> [f32; KERNEL_AREA] {
+    let mut patch = [0.0_f32; KERNEL_AREA];
+    for kt in 0..KERNEL_SIZE {
+        let Some(in_t) = (base_t + kt).checked_sub(1).filter(|&idx| idx < n_frames) else {
+            continue;
+        };
+        let in_row = in_t * n_freq;
+        for kf in 0..KERNEL_SIZE {
+            if let Some(in_f) = (base_f + kf).checked_sub(1).filter(|&idx| idx < n_freq) {
+                patch[kt * KERNEL_SIZE + kf] = input[in_row + in_f];
+            }
+        }
+    }
+    patch
+}
+
+fn gather_multi_patch(
+    input: &[f32],
+    n_frames: usize,
+    n_freq: usize,
+    in_ch: usize,
+    base_t: usize,
+    base_f: usize,
+    patch: &mut [f32],
+) {
+    patch.fill(0.0);
+    for kt in 0..KERNEL_SIZE {
+        let Some(in_t) = (base_t + kt).checked_sub(1).filter(|&idx| idx < n_frames) else {
+            continue;
+        };
+        for kf in 0..KERNEL_SIZE {
+            let Some(in_f) = (base_f + kf).checked_sub(1).filter(|&idx| idx < n_freq) else {
+                continue;
+            };
+            let in_base = (in_t * n_freq + in_f) * in_ch;
+            let k_off = kt * KERNEL_SIZE + kf;
+            for ic in 0..in_ch {
+                patch[ic * KERNEL_AREA + k_off] = input[in_base + ic];
+            }
+        }
+    }
+}
+
+fn transpose_dw_weight(dw_weight: &[f32], in_channels: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; KERNEL_AREA * in_channels];
+    for ch in 0..in_channels {
+        let src_base = ch * KERNEL_AREA;
+        for k in 0..KERNEL_AREA {
+            out[k * in_channels + ch] = dw_weight[src_base + k];
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
 struct DwSepConv2dStage {
     in_channels: usize,
-    dw_weight: Vec<f32>,
+    dw_weight_k_ch: Vec<f32>,
     dw_bias: Vec<f32>,
     pw_proj: LinearLayer,
 }
@@ -277,9 +397,10 @@ impl DwSepConv2dStage {
             .checked_mul(KERNEL_AREA)
             .ok_or("dwsep weight size overflow")?;
         let scale = 1.0 / (KERNEL_AREA as f32).sqrt();
+        let dw_weight = init_weights(dw_len, scale, seed);
         Ok(Self {
             in_channels,
-            dw_weight: init_weights(dw_len, scale, seed),
+            dw_weight_k_ch: transpose_dw_weight(&dw_weight, in_channels),
             dw_bias: vec![0.0; in_channels],
             pw_proj: LinearLayer::new(in_channels, out_channels, seed.wrapping_add(17))?,
         })
@@ -292,12 +413,44 @@ impl DwSepConv2dStage {
     ) -> Result<Self, &'static str> {
         weights.validate(exp_in, exp_out)?;
         let pw_proj = LinearLayer::from_weights(weights.pw, exp_in, exp_out)?;
+        let dw_weight_k_ch = transpose_dw_weight(&weights.dw_weight, weights.in_channels);
         Ok(Self {
             in_channels: weights.in_channels,
-            dw_weight: weights.dw_weight,
+            dw_weight_k_ch,
             dw_bias: weights.dw_bias,
             pw_proj,
         })
+    }
+
+    fn run_depthwise(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+    ) -> Result<(Vec<f32>, usize, usize), &'static str> {
+        let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
+        let row_stride = out_freq
+            .checked_mul(self.in_channels)
+            .ok_or("dwsep output size overflow")?;
+        let cap = out_frames
+            .checked_mul(row_stride)
+            .ok_or("dwsep output size overflow")?;
+        let mut dw_out = vec![0.0_f32; cap];
+        #[cfg(feature = "parallel")]
+        if out_frames >= 8 {
+            use rayon::prelude::*;
+            dw_out
+                .par_chunks_exact_mut(row_stride)
+                .enumerate()
+                .for_each(|(out_t, row_out)| {
+                    self.convolve_row(input, n_frames, n_freq, out_t, row_out);
+                });
+            return Ok((dw_out, out_frames, out_freq));
+        }
+        for (out_t, row_out) in dw_out.chunks_exact_mut(row_stride).enumerate() {
+            self.convolve_row(input, n_frames, n_freq, out_t, row_out);
+        }
+        Ok((dw_out, out_frames, out_freq))
     }
 
     fn forward(
@@ -306,17 +459,7 @@ impl DwSepConv2dStage {
         n_frames: usize,
         n_freq: usize,
     ) -> Result<(Vec<f32>, usize, usize), &'static str> {
-        let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
-        let cap = out_frames
-            .checked_mul(out_freq)
-            .and_then(|val| val.checked_mul(self.in_channels))
-            .ok_or("dwsep output size overflow")?;
-        let mut dw_out = Vec::with_capacity(cap);
-        for out_t in 0..out_frames {
-            for out_f in 0..out_freq {
-                self.convolve_pixel(input, n_frames, n_freq, out_t, out_f, &mut dw_out);
-            }
-        }
+        let (dw_out, out_frames, out_freq) = self.run_depthwise(input, n_frames, n_freq)?;
         let mut pw_out = self.pw_proj.apply(&dw_out);
         relu_finite_inplace(&mut pw_out)?;
         Ok((pw_out, out_frames, out_freq))
@@ -329,32 +472,21 @@ impl DwSepConv2dStage {
         n_frames: usize,
         n_freq: usize,
     ) -> Result<(Vec<f32>, usize, usize), &'static str> {
-        let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
-        let cap = out_frames
-            .checked_mul(out_freq)
-            .and_then(|val| val.checked_mul(self.in_channels))
-            .ok_or("dwsep output size overflow")?;
-        let mut dw_out = Vec::with_capacity(cap);
-        for out_t in 0..out_frames {
-            for out_f in 0..out_freq {
-                self.convolve_pixel(input, n_frames, n_freq, out_t, out_f, &mut dw_out);
-            }
-        }
-        Ok((dw_out, out_frames, out_freq))
+        self.run_depthwise(input, n_frames, n_freq)
     }
 
-    fn convolve_pixel(
+    fn convolve_row(
         &self,
         input: &[f32],
         n_frames: usize,
         n_freq: usize,
         out_t: usize,
-        out_f: usize,
-        out: &mut Vec<f32>,
+        row_out: &mut [f32],
     ) {
-        let (ch_count, base_t, base_f) = (self.in_channels, out_t * 2, out_f * 2);
-        for ch_idx in 0..ch_count {
-            let mut acc = self.dw_bias[ch_idx];
+        let (ch_count, base_t) = (self.in_channels, out_t * 2);
+        for (out_f, pixel_out) in row_out.chunks_exact_mut(ch_count).enumerate() {
+            pixel_out.copy_from_slice(&self.dw_bias);
+            let base_f = out_f * 2;
             for kt in 0..KERNEL_SIZE {
                 let Some(in_t) = (base_t + kt).checked_sub(1).filter(|&idx| idx < n_frames) else {
                     continue;
@@ -364,12 +496,15 @@ impl DwSepConv2dStage {
                     else {
                         continue;
                     };
-                    let in_pos = (in_t * n_freq + in_f) * ch_count + ch_idx;
-                    let w_pos = ch_idx * KERNEL_AREA + kt * KERNEL_SIZE + kf;
-                    acc += input[in_pos] * self.dw_weight[w_pos];
+                    let in_base = (in_t * n_freq + in_f) * ch_count;
+                    let k_base = (kt * KERNEL_SIZE + kf) * ch_count;
+                    let in_slice = &input[in_base..in_base + ch_count];
+                    let w_slice = &self.dw_weight_k_ch[k_base..k_base + ch_count];
+                    for ((acc, &x), &w) in pixel_out.iter_mut().zip(in_slice).zip(w_slice) {
+                        *acc += x * w;
+                    }
                 }
             }
-            out.push(acc);
         }
     }
 }

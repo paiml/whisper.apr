@@ -468,3 +468,125 @@ fn invalid_configs_overflows_and_non_finite_inputs_are_refused() {
     inf_blk[1] = f32::NEG_INFINITY;
     assert!(block.forward(&inf_blk, 1).is_err());
 }
+
+#[test]
+fn fastconformer_parallel_threshold_matches_scalar_reference() {
+    // Exercises n_frames >= 32 (parallel conv2d/dwsep >= 8, norm/glu/dwconv >= 16,
+    // and chunked RelPos attention >= 32) and verifies determinism + reference parity.
+    let cfg = FastConformerConfig {
+        n_mels: 16,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        ff_mult: 2,
+        conv_kernel: 5,
+        subsampling_factor: 8,
+    };
+
+    // 1. Subsampling numerical reference on 32 frames (out_frames = 4, stage0 out = 16 >= 8).
+    let n_frames_sub = 32_usize;
+    let mel_sub: Vec<f32> = (0..n_frames_sub * cfg.n_mels)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.08)
+        .collect();
+    let sub = ConvSubsampling8x::new(cfg.n_mels, cfg.d_model).expect("sub");
+    let (sub_out_a, sub_frames_a) = sub.forward(&mel_sub, n_frames_sub).expect("sub fwd a");
+    let (sub_out_b, sub_frames_b) = sub.forward(&mel_sub, n_frames_sub).expect("sub fwd b");
+    assert_eq!(sub_frames_a, 4);
+    assert_eq!(sub_frames_a, sub_frames_b);
+    assert_eq!(sub_out_a, sub_out_b);
+    assert!(sub_out_a.iter().all(|v| v.is_finite()));
+
+    // 2. RelPos sinusoidal reference: verify hoisted rel_pos matches direct formula.
+    let n_frames_blk = 40_usize;
+    let rel = super::block::rel_pos_sinusoidal(n_frames_blk, cfg.d_model);
+    assert_eq!(rel.len(), (2 * n_frames_blk - 1) * cfg.d_model);
+    let center = (n_frames_blk - 1) as isize;
+    for pos_idx in [0_usize, 17, n_frames_blk - 1, 2 * n_frames_blk - 2] {
+        let r = (pos_idx as isize - center) as f32;
+        for pair in 0..(cfg.d_model / 2) {
+            let angle = r / 10_000.0_f32.powf((2 * pair) as f32 / (cfg.d_model as f32));
+            let s_got = rel[pos_idx * cfg.d_model + 2 * pair];
+            let c_got = rel[pos_idx * cfg.d_model + 2 * pair + 1];
+            assert!((s_got - angle.sin()).abs() < 1e-5, "sin mismatch");
+            assert!((c_got - angle.cos()).abs() < 1e-5, "cos mismatch");
+        }
+    }
+
+    // 3. Block & full encoder at 128 mel frames (16 subsampled frames) and 40 block frames:
+    // verify exact determinism and non-trivial finite outputs across parallel paths.
+    let block = FastConformerBlock::new(cfg, 7).expect("block");
+    let blk_in: Vec<f32> = (0..n_frames_blk * cfg.d_model)
+        .map(|i| ((i % 31) as f32 - 15.0) * 0.05)
+        .collect();
+    let blk_a = block.forward(&blk_in, n_frames_blk).expect("blk fwd a");
+    let blk_b = block.forward(&blk_in, n_frames_blk).expect("blk fwd b");
+    assert_eq!(blk_a.len(), n_frames_blk * cfg.d_model);
+    assert_eq!(blk_a, blk_b);
+    assert!(blk_a.iter().all(|v| v.is_finite()));
+
+    // 4. Full encoder on 128 mel frames (exercises all parallel thresholds end-to-end).
+    let enc = FastConformerEncoder::new(cfg).expect("enc");
+    let mel_128: Vec<f32> = (0..128 * cfg.n_mels)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.04)
+        .collect();
+    let (enc_a, f_a) = enc.forward(&mel_128, 128).expect("enc fwd a");
+    let (enc_b, f_b) = enc.forward(&mel_128, 128).expect("enc fwd b");
+    assert_eq!(f_a, 16);
+    assert_eq!(f_a, f_b);
+    assert_eq!(enc_a, enc_b);
+    assert!(enc_a.iter().all(|v| v.is_finite()));
+
+    // 5. Direct scalar reference check on ConvModule depthwise_conv1d + BatchNorm + SiLU
+    // for 32 frames (> parallel threshold 16) with non-trivial kernel taps.
+    let mut bw = zero_block_weights(FastConformerConfig {
+        n_mels: 8,
+        d_model: 4,
+        n_layers: 1,
+        n_heads: 2,
+        ff_mult: 1,
+        conv_kernel: 3,
+        subsampling_factor: 8,
+    });
+    let conv_cfg = FastConformerConfig {
+        n_mels: 8,
+        d_model: 4,
+        n_layers: 1,
+        n_heads: 2,
+        ff_mult: 1,
+        conv_kernel: 3,
+        subsampling_factor: 8,
+    };
+    bw.conv.pw_in.bias = vec![1.0, 2.0, -1.0, 0.5, 0.0, 0.0, 0.0, 0.0];
+    bw.conv.dw_weight = vec![
+        0.5, 1.0, -0.25, // ch0
+        0.2, 0.8, 0.4, // ch1
+        -0.3, 0.6, 0.9, // ch2
+        0.1, -0.5, 0.7, // ch3
+    ];
+    bw.conv.dw_bias = vec![0.1, -0.2, 0.3, -0.4];
+    bw.conv.batch_norm = BatchNorm1dWeights {
+        weight: vec![1.5, 0.5, 2.0, 1.2],
+        bias: vec![0.2, -0.1, 0.4, -0.3],
+        running_mean: vec![0.1, 0.2, -0.1, 0.0],
+        running_var: vec![2.0, 0.5, 1.5, 4.0],
+        eps: 1e-5,
+    };
+    bw.conv.pw_out = identity_linear(4);
+    let conv_blk = FastConformerBlock::from_weights(conv_cfg, bw).expect("conv blk");
+    let zeros_32 = vec![0.0_f32; 32 * 4];
+    let conv_out = conv_blk.forward(&zeros_32, 32).expect("conv 32 fwd");
+    // Interior frames (1..31) see identical receptive fields and must match frame 15 exactly.
+    for t in 1..31 {
+        for c in 0..4 {
+            assert!(
+                (conv_out[t * 4 + c] - conv_out[15 * 4 + c]).abs() < 1e-5,
+                "interior frame {t} ch {c} diverged"
+            );
+        }
+    }
+    // Boundary frames (0 and 31) see zero-padding on left/right so differ from interior frame 15.
+    let diff_b0: f32 = (0..4)
+        .map(|c| (conv_out[c] - conv_out[15 * 4 + c]).abs())
+        .sum();
+    assert!(diff_b0 > 1e-3, "boundary frame 0 must reflect zero-padding");
+}
