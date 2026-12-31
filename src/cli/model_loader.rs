@@ -765,23 +765,15 @@ fn load_model_from_path(path: &std::path::Path) -> ModelLoaderResult<WhisperApr>
     WhisperApr::load_from_apr(bytes).map_err(ModelLoaderError::from)
 }
 
-/// Load a model, downloading from HuggingFace if not cached
+/// Load a model from an explicit path or from `cache_dir`.
 ///
-/// # Arguments
-///
-/// * `size` - Model size to load
-/// * `model_path` - Optional explicit path to .apr file
-/// * `verbose` - Whether to print progress messages
-///
-/// # Returns
-///
-/// Loaded WhisperApr model with weights
-/// Load a model from an explicit path or from `cache_dir` (downloading when
-/// `converter` is enabled and the model is absent from `cache_dir`).
+/// When `allow_download` is `false`, missing models fail closed without
+/// touching the host cache or network (even if `converter` is enabled).
 pub(crate) fn load_model_from_cache_dir(
     size: ModelSize,
     model_path: Option<&std::path::Path>,
     cache_dir: &std::path::Path,
+    allow_download: bool,
     verbose: bool,
 ) -> ModelLoaderResult<WhisperApr> {
     if let Some(path) = model_path {
@@ -800,15 +792,15 @@ pub(crate) fn load_model_from_cache_dir(
     }
 
     #[cfg(feature = "converter")]
-    {
+    if allow_download {
         if verbose {
             eprintln!("[INFO] Model not cached, downloading...");
         }
         let downloaded_path = download_model(size, verbose)?;
-        load_model_from_path(&downloaded_path)
+        return load_model_from_path(&downloaded_path);
     }
 
-    #[cfg(not(feature = "converter"))]
+    let _ = allow_download;
     Err(ModelLoaderError::Download(format!(
         "Model {:?} not cached; auto-download needs the 'converter' feature (off by default to keep deps small). \
          Reinstall with `cargo install whisper-apr --features converter`, or pass --model-path <FILE.apr>.",
@@ -816,13 +808,23 @@ pub(crate) fn load_model_from_cache_dir(
     )))
 }
 
-/// Load a model from an explicit path, local cache, or download if `converter` is enabled.
+/// Load a model, downloading from HuggingFace if not cached
+///
+/// # Arguments
+///
+/// * `size` - Model size to load
+/// * `model_path` - Optional explicit path to .apr file
+/// * `verbose` - Whether to print progress messages
+///
+/// # Returns
+///
+/// Loaded WhisperApr model with weights
 pub fn load_or_download_model(
     size: ModelSize,
     model_path: Option<&std::path::Path>,
     verbose: bool,
 ) -> ModelLoaderResult<WhisperApr> {
-    load_model_from_cache_dir(size, model_path, &get_cache_dir(), verbose)
+    load_model_from_cache_dir(size, model_path, &get_cache_dir(), true, verbose)
 }
 
 #[cfg(test)]

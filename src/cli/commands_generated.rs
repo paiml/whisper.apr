@@ -443,6 +443,7 @@ fn load_whisper_model_in_cache(
     model: crate::cli::args::ModelSize,
     model_path: Option<&Path>,
     cache_dir: &Path,
+    allow_download: bool,
     global: &Args,
 ) -> CliResult<(WhisperApr, f64)> {
     if global.verbose {
@@ -458,6 +459,7 @@ fn load_whisper_model_in_cache(
         model,
         model_path,
         cache_dir,
+        allow_download,
         global.verbose,
     )
     .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
@@ -476,6 +478,7 @@ fn load_whisper_model(
         model,
         model_path,
         &crate::cli::model_loader::get_cache_dir(),
+        true,
         global,
     )
 }
@@ -491,7 +494,7 @@ fn load_model_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<(Wh
 ///
 /// Fails closed if `use_gpu` is requested without the `realizar-gpu` feature
 /// (e.g., under `--features webgpu` alone) instead of silently falling back to CPU.
-fn execute_whisper_decode(
+pub(crate) fn execute_whisper_decode(
     whisper: WhisperApr,
     samples: &[f32],
     options: TranscribeOptions,
@@ -502,9 +505,10 @@ fn execute_whisper_decode(
     if use_gpu {
         return run_gpu_transcription(whisper, samples, options, global);
     }
+    #[cfg(not(feature = "realizar-gpu"))]
     if use_gpu {
         return Err(CliError::InvalidArgument(
-            "GPU decoding for `translate` requires the `realizar-gpu` feature".to_string(),
+            "GPU decoding requires the `realizar-gpu` feature".to_string(),
         ));
     }
     let _ = global;
@@ -794,13 +798,19 @@ fn run_post_transcription_summary(
 
 /// Run translate command
 pub fn run_translate(args: TranslateArgs, global: &Args) -> CliResult<CommandResult> {
-    run_translate_in_cache(args, global, &crate::cli::model_loader::get_cache_dir())
+    run_translate_in_cache(
+        args,
+        global,
+        &crate::cli::model_loader::get_cache_dir(),
+        true,
+    )
 }
 
 pub(crate) fn run_translate_in_cache(
     args: TranslateArgs,
     global: &Args,
     cache_dir: &Path,
+    allow_download: bool,
 ) -> CliResult<CommandResult> {
     let start = Instant::now();
     let mut timings = Timings::default();
@@ -822,8 +832,13 @@ pub(crate) fn run_translate_in_cache(
     let audio_duration_secs = samples.len() as f64 / 16000.0;
 
     // Load weighted model using the same resolution path as transcribe
-    let (whisper, model_load_ms) =
-        load_whisper_model_in_cache(args.model, args.model_path.as_deref(), cache_dir, global)?;
+    let (whisper, model_load_ms) = load_whisper_model_in_cache(
+        args.model,
+        args.model_path.as_deref(),
+        cache_dir,
+        allow_download,
+        global,
+    )?;
     timings.model_load_ms = model_load_ms;
 
     // Run translation on the loaded model
@@ -3153,7 +3168,7 @@ fn validate_cuda_benchmark_backend() -> CliResult<()> {
 }
 
 /// Execute Whisper benchmark iterations on the validated backend.
-fn run_whisper_benchmark_iterations(
+pub(crate) fn run_whisper_benchmark_iterations(
     whisper: WhisperApr,
     backend: BackendArg,
     samples: &[f32],
@@ -3201,13 +3216,19 @@ fn run_whisper_benchmark_iterations(
 
 /// Run benchmark command
 pub fn run_benchmark(args: BenchmarkArgs, global: &Args) -> CliResult<CommandResult> {
-    run_benchmark_in_cache(args, global, &crate::cli::model_loader::get_cache_dir())
+    run_benchmark_in_cache(
+        args,
+        global,
+        &crate::cli::model_loader::get_cache_dir(),
+        true,
+    )
 }
 
 pub(crate) fn run_benchmark_in_cache(
     args: BenchmarkArgs,
     global: &Args,
     cache_dir: &Path,
+    allow_download: bool,
 ) -> CliResult<CommandResult> {
     validate_benchmark_args(&args)?;
 
@@ -3217,8 +3238,13 @@ pub(crate) fn run_benchmark_in_cache(
     }
 
     // Load weighted model using the same resolution path as transcribe
-    let (whisper, model_load_ms) =
-        load_whisper_model_in_cache(args.model, args.model_path.as_deref(), cache_dir, global)?;
+    let (whisper, model_load_ms) = load_whisper_model_in_cache(
+        args.model,
+        args.model_path.as_deref(),
+        cache_dir,
+        allow_download,
+        global,
+    )?;
 
     if !global.quiet {
         let model_label = args
@@ -5294,12 +5320,14 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    #[ignore = "Slow: runs full inference benchmark"]
     fn test_run_benchmark() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let missing_model = dir.path().join("missing-tiny.apr");
+        let fixture_apr = dir.path().join("tiny.apr");
+        fs::write(&fixture_apr, crate::format::create_test_apr()).expect("write fixture apr");
         let args = BenchmarkArgs {
             model: ModelSize::Tiny,
-            model_path: Some(missing_model),
+            model_path: Some(fixture_apr),
             backend: BackendArg::Simd,
             iterations: 1,
             lfm2: false,
@@ -5316,20 +5344,22 @@ mod tests {
             no_color: false,
         };
 
-        let result = run_benchmark_in_cache(args, &global, dir.path());
-        assert!(
-            matches!(result, Err(CliError::InvalidArgument(_))),
-            "benchmark without a valid model file must fail closed, got: {result:?}"
-        );
+        let result = run_benchmark(args, &global);
+        assert!(result.is_ok(), "benchmark should succeed: {result:?}");
+        let result = result.expect("benchmark should succeed");
+        assert!(result.success);
+        assert!(result.rtf.is_some());
     }
 
     #[test]
+    #[ignore = "Slow: runs full inference benchmark"]
     fn test_run_benchmark_verbose() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let missing_model = dir.path().join("missing-tiny.apr");
+        let fixture_apr = dir.path().join("tiny.apr");
+        fs::write(&fixture_apr, crate::format::create_test_apr()).expect("write fixture apr");
         let args = BenchmarkArgs {
             model: ModelSize::Tiny,
-            model_path: Some(missing_model),
+            model_path: Some(fixture_apr),
             backend: BackendArg::Simd,
             iterations: 2,
             lfm2: false,
@@ -5346,11 +5376,14 @@ mod tests {
             no_color: false,
         };
 
-        let result = run_benchmark_in_cache(args, &global, dir.path());
+        let result = run_benchmark(args, &global);
         assert!(
-            matches!(result, Err(CliError::InvalidArgument(_))),
-            "verbose benchmark without a valid model file must fail closed, got: {result:?}"
+            result.is_ok(),
+            "verbose benchmark should succeed: {result:?}"
         );
+        let result = result.expect("verbose benchmark should succeed");
+        assert!(result.success);
+        assert!(result.rtf.is_some());
     }
 
     // -------------------------------------------------------------------------

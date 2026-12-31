@@ -13,9 +13,10 @@ use crate::cli::args::{
     Args, BackendArg, BenchmarkArgs, Command, ModelSize, OutputFormatArg, TestArgs, TranslateArgs,
 };
 use crate::cli::commands::{
-    run_benchmark, run_benchmark_in_cache, run_test, run_translate, run_translate_in_cache,
-    CliError,
+    execute_whisper_decode, run_benchmark, run_benchmark_in_cache, run_test, run_translate,
+    run_translate_in_cache, run_whisper_benchmark_iterations, CliError,
 };
+use crate::{TranscribeOptions, WhisperApr};
 
 fn quiet_global_args() -> Args {
     Args {
@@ -137,7 +138,7 @@ fn test_translate_uncached_model_returns_error() {
         threads: None,
     };
 
-    let result = run_translate_in_cache(args, &quiet_global_args(), empty_cache.path());
+    let result = run_translate_in_cache(args, &quiet_global_args(), empty_cache.path(), false);
     match result {
         Err(CliError::InvalidArgument(msg)) => {
             assert!(
@@ -215,7 +216,7 @@ fn test_benchmark_uncached_model_returns_error() {
     let mut args = default_benchmark_args();
     args.model = ModelSize::LargeV3Turbo;
 
-    let result = run_benchmark_in_cache(args, &quiet_global_args(), empty_cache.path());
+    let result = run_benchmark_in_cache(args, &quiet_global_args(), empty_cache.path(), false);
     match result {
         Err(CliError::InvalidArgument(msg)) => {
             assert!(
@@ -348,5 +349,37 @@ fn test_run_test_reports_unweighted_synthetic_smoke_test() {
         result.message.contains("unweighted") && result.message.contains("synthetic"),
         "expected run_test message to explicitly disclose unweighted synthetic model, got: {}",
         result.message
+    );
+}
+
+#[test]
+#[cfg(not(feature = "realizar-gpu"))]
+fn test_execute_whisper_decode_fails_closed_when_gpu_requested_without_realizar_gpu() {
+    let res = execute_whisper_decode(
+        WhisperApr::tiny(),
+        &[],
+        TranscribeOptions::default(),
+        true,
+        &quiet_global_args(),
+    );
+    assert!(
+        matches!(res, Err(CliError::InvalidArgument(ref msg)) if msg.contains("realizar-gpu")),
+        "execute_whisper_decode must fail closed when use_gpu=true without realizar-gpu, got: {res:?}"
+    );
+}
+
+#[test]
+fn test_run_whisper_benchmark_iterations_fails_closed_on_non_simd_cpu_backend() {
+    let res = run_whisper_benchmark_iterations(
+        WhisperApr::tiny(),
+        BackendArg::Wasm,
+        &[],
+        &TranscribeOptions::default(),
+        1,
+        &quiet_global_args(),
+    );
+    assert!(
+        matches!(res, Err(CliError::InvalidArgument(ref msg)) if msg.contains("not supported")),
+        "run_whisper_benchmark_iterations must fail closed on non-SIMD backend, got: {res:?}"
     );
 }
