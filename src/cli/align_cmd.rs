@@ -5,7 +5,6 @@
 //! [`AlignReport`] to deterministic JSON, and maps results to the documented
 //! exit codes (`0` = all aligned, `1` = unclear/missing, `2` = invalid/error).
 
-use std::fs;
 use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
@@ -222,7 +221,7 @@ pub fn resolve_reference_text(args: &AlignArgs) -> CliResult<String> {
             if !path.exists() {
                 return Err(CliError::FileNotFound(path.display().to_string()));
             }
-            fs::read_to_string(path)?
+            crate::cli::fs_io::read_to_string(path)?
         }
     };
     if raw.split_whitespace().next().is_none() {
@@ -282,7 +281,7 @@ fn write_align_output_to<W: IoWrite>(
         format!("{json}\n")
     };
     if let Some(path) = output_path {
-        fs::write(path, &payload)?;
+        crate::cli::fs_io::write_bytes(path, &payload)?;
         if global.verbose && !global.quiet {
             eprintln!("[INFO] Alignment report written to: {}", path.display());
         }
@@ -303,7 +302,7 @@ struct PreparedAlignInput {
 
 fn prepare_align_input(args: &AlignArgs) -> CliResult<PreparedAlignInput> {
     let (window, _thresholds, known_text) = validate_align_args(args)?;
-    let audio_bytes = fs::read(&args.audio)?;
+    let audio_bytes = crate::cli::fs_io::read_bytes(&args.audio)?;
     let samples = load_audio_samples(&args.audio, &audio_bytes)?;
     if samples.is_empty() {
         return Err(CliError::InvalidArgument(
@@ -388,7 +387,7 @@ pub fn run_align(args: &AlignArgs, global: &Args) -> CliResult<CommandResult> {
     })?;
     let prepared = prepare_align_input(args)?;
     let long_cfg = build_align_long_config(args, prepared.window)?;
-    let model_bytes = fs::read(model_path)?;
+    let model_bytes = crate::cli::fs_io::read_bytes(model_path)?;
     let model = WhisperApr::load_from_apr(&model_bytes)?;
     run_align_prepared(
         args,

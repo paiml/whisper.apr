@@ -30,7 +30,7 @@ pub(in super::super) fn run_sign(
         use ed25519_dalek::Signer;
 
         // Read the signing key file (raw 32-byte seed)
-        let key_bytes = fs::read(&args.key)
+        let key_bytes = crate::cli::fs_io::read_bytes(&args.key)
             .map_err(|e| CliError::InvalidArgument(format!("Failed to read key file: {e}")))?;
 
         if key_bytes.len() < 32 {
@@ -47,7 +47,7 @@ pub(in super::super) fn run_sign(
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
 
         // Read source model, sign, and write output
-        let model_data = fs::read(&args.file)
+        let model_data = crate::cli::fs_io::read_bytes(&args.file)
             .map_err(|e| CliError::InvalidArgument(format!("Failed to read model: {e}")))?;
 
         // Compute Ed25519 signature over model content
@@ -59,7 +59,7 @@ pub(in super::super) fn run_sign(
         output.extend_from_slice(&signature.to_bytes());
         output.extend_from_slice(verifying_key.as_bytes());
 
-        fs::write(&args.output, &output)
+        crate::cli::fs_io::write_bytes(&args.output, &output)
             .map_err(|e| CliError::InvalidArgument(format!("Failed to write signed model: {e}")))?;
 
         let out_display = args.output.display().to_string();
@@ -84,7 +84,7 @@ pub(in super::super) fn run_sign(
 fn load_verifying_key_from_file(
     pk_path: &std::path::Path,
 ) -> CliResult<ed25519_dalek::VerifyingKey> {
-    let pk_bytes = fs::read(pk_path)
+    let pk_bytes = crate::cli::fs_io::read_bytes(pk_path)
         .map_err(|e| CliError::InvalidArgument(format!("Failed to read pubkey: {e}")))?;
     if pk_bytes.len() < 32 {
         return Err(CliError::InvalidArgument(
@@ -130,7 +130,7 @@ pub(in super::super) fn run_verify_sig(
     {
         use ed25519_dalek::Verifier;
 
-        let content = fs::read(&args.file)
+        let content = crate::cli::fs_io::read_bytes(&args.file)
             .map_err(|e| CliError::InvalidArgument(format!("Failed to read file: {e}")))?;
 
         // File layout: [model_data | signature(64) | pubkey(32)]

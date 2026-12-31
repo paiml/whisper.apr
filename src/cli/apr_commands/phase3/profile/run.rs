@@ -8,7 +8,6 @@
 
 //! `run_profile` entry point + BrickDetail extraction + roofline classification.
 
-use std::fs;
 use std::time::Instant;
 
 use super::super::super::super::apr_args::AprProfileArgs;
@@ -38,8 +37,8 @@ pub(in super::super::super) fn run_profile(
 
     // Load model
     let load_start = Instant::now();
-    let model_bytes =
-        fs::read(&args.model).map_err(|e| CliError::InvalidArgument(format!("Model: {e}")))?;
+    let model_bytes = crate::cli::fs_io::read_bytes(&args.model)
+        .map_err(|e| CliError::InvalidArgument(format!("Model: {e}")))?;
     let whisper = WhisperApr::load_from_apr(&model_bytes)
         .map_err(|e| CliError::InvalidArgument(format!("Model load: {e}")))?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
@@ -58,8 +57,8 @@ pub(in super::super::super) fn run_profile(
     }
 
     // Load audio
-    let audio_bytes =
-        fs::read(&args.audio).map_err(|e| CliError::InvalidArgument(format!("Audio: {e}")))?;
+    let audio_bytes = crate::cli::fs_io::read_bytes(&args.audio)
+        .map_err(|e| CliError::InvalidArgument(format!("Audio: {e}")))?;
     let samples = super::super::super::super::commands::load_audio_samples(
         args.audio.as_path(),
         &audio_bytes,
@@ -247,7 +246,7 @@ fn emit_summary(
     };
 
     if let Some(ref out) = args.output {
-        fs::write(out, &output_str)
+        crate::cli::fs_io::write_bytes(out, &output_str)
             .map_err(|e| CliError::InvalidArgument(format!("Write: {e}")))?;
     } else {
         println!("{output_str}");

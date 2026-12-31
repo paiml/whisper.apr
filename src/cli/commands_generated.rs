@@ -408,7 +408,7 @@ fn write_transcription_output(
 ) -> CliResult<()> {
     let output_text = format_output(result, format);
     if let Some(path) = output_path {
-        fs::write(path, &output_text)?;
+        crate::cli::fs_io::write_bytes(path, &output_text)?;
         if global.verbose {
             eprintln!("[INFO] Written to: {}", path.display());
         }
@@ -521,7 +521,7 @@ fn load_audio_with_timing(args: &TranscribeArgs, global: &Args) -> CliResult<Loa
         eprintln!("[INFO] Loading audio: {}", args.input.display());
     }
     let audio_start = Instant::now();
-    let audio_data = fs::read(&args.input)?;
+    let audio_data = crate::cli::fs_io::read_bytes(&args.input)?;
 
     let samples = load_audio_samples(&args.input, &audio_data)?;
     let load_ms = audio_start.elapsed().as_secs_f64() * 1000.0;
@@ -727,7 +727,7 @@ fn run_post_transcription_summary(
         eprintln!("[INFO] Loading LFM2 model for summarization...");
     }
 
-    let model_data = fs::read(model_path)?;
+    let model_data = crate::cli::fs_io::read_bytes(model_path)?;
     let model = crate::model::lfm2::Lfm2::from_apr2_bytes(model_data)
         .map_err(|e| CliError::InvalidArgument(format!("Failed to load LFM2 model: {e}")))?;
 
@@ -788,7 +788,7 @@ fn run_post_transcription_summary(
         path
     });
 
-    fs::write(&summary_path, &formatted)?;
+    crate::cli::fs_io::write_bytes(&summary_path, &formatted)?;
     if !global.quiet {
         eprintln!("[INFO] Summary written to: {}", summary_path.display());
     }
@@ -826,7 +826,7 @@ pub(crate) fn run_translate_in_cache(
 
     // Load audio
     let audio_start = Instant::now();
-    let audio_data = fs::read(&args.input)?;
+    let audio_data = crate::cli::fs_io::read_bytes(&args.input)?;
     let samples = load_audio_samples(&args.input, &audio_data)?;
     timings.audio_load_ms = audio_start.elapsed().as_secs_f64() * 1000.0;
     let audio_duration_secs = samples.len() as f64 / 16000.0;
@@ -972,7 +972,7 @@ fn read_summarize_input(args: &SummarizeArgs) -> CliResult<String> {
         if !path.exists() {
             return Err(CliError::FileNotFound(path.display().to_string()));
         }
-        fs::read_to_string(path)?
+        crate::cli::fs_io::read_to_string(path)?
     } else {
         let mut buffer = String::new();
         io::stdin().read_line(&mut buffer)?;
@@ -1023,7 +1023,7 @@ fn load_summarize_model(
         eprintln!("Loading LFM2 model from {}...", model_path.display());
     }
 
-    let model_data = fs::read(model_path)?;
+    let model_data = crate::cli::fs_io::read_bytes(model_path)?;
     let model = crate::model::lfm2::Lfm2::from_apr2_bytes(model_data)
         .map_err(|e| CliError::InvalidArgument(format!("Failed to load model: {e}")))?;
 
@@ -1162,7 +1162,7 @@ fn write_summary_result(
     total_time: std::time::Duration,
 ) -> CliResult<()> {
     if let Some(output_path) = &args.output {
-        fs::write(output_path, output)?;
+        crate::cli::fs_io::write_bytes(output_path, output)?;
         // GH-42: File path confirmation to stderr
         if !global.quiet {
             eprintln!("Summary written to: {}", output_path.display());
@@ -1439,15 +1439,15 @@ fn compute_mirrored_output_path(
 fn atomic_write_transcription(output_path: &Path, content: &str) -> Result<(), CliError> {
     // Ensure parent directory exists (spec §H point 106)
     if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::cli::fs_io::create_dir_all(parent)?;
     }
 
     // Create temporary file for atomic write
     let temp_path = output_path.with_extension("tmp");
-    fs::write(&temp_path, content)?;
+    crate::cli::fs_io::write_bytes(&temp_path, content)?;
 
     // Atomic rename
-    fs::rename(&temp_path, output_path)?;
+    crate::cli::fs_io::rename(&temp_path, output_path)?;
 
     Ok(())
 }
@@ -1828,8 +1828,8 @@ fn finalize_folder_reports(
 ) {
     if let Some(report_path) = &args.report {
         let report = generate_folder_profile_report(profile_entries, elapsed.as_secs_f64());
-        if let Err(e) = fs::write(report_path, report) {
-            eprintln!("[WARN] Failed to write report: {}", e);
+        if let Err(e) = crate::cli::fs_io::write_bytes(report_path, report) {
+            eprintln!("[WARN] Failed to write report: {e}");
         } else if global.verbose {
             eprintln!(
                 "[INFO] Profile report written to: {}",
@@ -1952,7 +1952,7 @@ fn transcribe_single_file(
     global: &Args,
 ) -> CliResult<FolderTranscribeResult> {
     // Read audio file
-    let audio_data = fs::read(input_path)?;
+    let audio_data = crate::cli::fs_io::read_bytes(input_path)?;
     let samples = load_audio_samples(input_path, &audio_data)?;
     let audio_duration_secs = samples.len() as f64 / 16000.0;
 
@@ -2257,7 +2257,7 @@ fn run_transcribe_internal(
     global: &Args,
 ) -> CliResult<BatchTranscribeResult> {
     // Read audio file
-    let audio_data = fs::read(&args.input)?;
+    let audio_data = crate::cli::fs_io::read_bytes(&args.input)?;
 
     // Load and process audio using the shared loader
     let samples = load_audio_samples(&args.input, &audio_data)?;
@@ -2667,7 +2667,7 @@ fn run_selftest_transcription(
     }
 
     // Load audio
-    let audio_data = fs::read(audio_path).map_err(CliError::Io)?;
+    let audio_data = crate::cli::fs_io::read_bytes(audio_path).map_err(CliError::Io)?;
     let wav = parse_wav_file(&audio_data)?;
     let samples = if wav.sample_rate != 16000 {
         resample(&wav.samples, wav.sample_rate, 16000)
@@ -2676,7 +2676,7 @@ fn run_selftest_transcription(
     };
 
     // Load model and transcribe
-    let model_bytes = fs::read(model_path).map_err(CliError::Io)?;
+    let model_bytes = crate::cli::fs_io::read_bytes(model_path).map_err(CliError::Io)?;
     let whisper = WhisperApr::load_from_apr(&model_bytes)?;
     let options = TranscribeOptions::default();
     let result = whisper.transcribe(&samples, options)?;
@@ -2884,7 +2884,7 @@ fn run_model_convert(input: &Path, output: &Path, global: &Args) -> CliResult<Co
         .to_bytes()
         .map_err(|e| CliError::InvalidArgument(format!("Serialization failed: {e}")))?;
 
-    std::fs::write(output, &bytes)
+    crate::cli::fs_io::write_bytes(output, &bytes)
         .map_err(|e| CliError::WriteError(format!("Failed to write: {e}")))?;
 
     if !global.quiet {
@@ -2914,7 +2914,7 @@ fn run_model_info(file: &Path, global: &Args) -> CliResult<CommandResult> {
         "safetensors" => print_safetensors_info(file, global)?,
         "apr" => {
             println!("APR v1 file: {}", file.display());
-            let metadata = std::fs::metadata(file)
+            let metadata = crate::cli::fs_io::metadata(file)
                 .map_err(|e| CliError::InvalidArgument(format!("Failed to read: {e}")))?;
             println!("Size: {} bytes", metadata.len());
         }
@@ -2930,7 +2930,7 @@ fn run_model_info(file: &Path, global: &Args) -> CliResult<CommandResult> {
 
 /// Print APR2 file details
 fn print_apr2_info(file: &Path, global: &Args) -> CliResult<()> {
-    let data = std::fs::read(file)
+    let data = crate::cli::fs_io::read_bytes(file)
         .map_err(|e| CliError::InvalidArgument(format!("Failed to read: {e}")))?;
     let reader = crate::format::Apr2Reader::new(data)
         .map_err(|e| CliError::InvalidArgument(format!("Invalid APR2: {e}")))?;
@@ -3443,7 +3443,7 @@ pub fn run_validate(args: ValidateArgs, global: &Args) -> CliResult<CommandResul
         eprintln!("[INFO] Loading APR file: {}", args.file.display());
     }
 
-    let data = fs::read(&args.file)?;
+    let data = crate::cli::fs_io::read_bytes(&args.file)?;
     crate::format::precheck_apr_bytes(&data)
         .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
     let reader =
@@ -3499,7 +3499,7 @@ pub fn run_score(args: ScoreArgs, global: &Args) -> CliResult<CommandResult> {
         return Err(CliError::FileNotFound(input.display().to_string()));
     }
 
-    let content = fs::read_to_string(input)?;
+    let content = crate::cli::fs_io::read_to_string(input)?;
     let entries = parse_srt_entries(&content);
 
     if entries.is_empty() {
@@ -3827,7 +3827,7 @@ pub fn run_parity(args: ParityArgs, global: &Args) -> CliResult<CommandResult> {
         println!("Running whisper-apr...");
     }
 
-    let audio_data = fs::read(&args.input)?;
+    let audio_data = crate::cli::fs_io::read_bytes(&args.input)?;
     let samples = load_audio_samples(&args.input, &audio_data)?;
 
     let whisper = crate::cli::model_loader::load_or_download_model(
@@ -4062,7 +4062,7 @@ fn diagnose_model_file(
         return Ok(());
     }
 
-    match fs::read(model_path) {
+    match crate::cli::fs_io::read_bytes(model_path) {
         Ok(data) => {
             let has_magic = data.len() >= 4 && data.get(0..4) == Some(&crate::format::MAGIC_V2[..]);
             let actual = if let Some(magic) = data.get(0..4) {
