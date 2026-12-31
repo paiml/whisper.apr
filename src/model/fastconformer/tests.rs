@@ -11,6 +11,8 @@ fn zero_linear(in_dim: usize, out_dim: usize) -> LinearWeights {
         bias: vec![0.0; out_dim],
         in_dim,
         out_dim,
+        #[cfg(feature = "std")]
+        int4: None,
     }
 }
 
@@ -24,6 +26,8 @@ fn identity_linear(dim: usize) -> LinearWeights {
         bias: vec![0.0; dim],
         in_dim: dim,
         out_dim: dim,
+        #[cfg(feature = "std")]
+        int4: None,
     }
 }
 
@@ -182,6 +186,8 @@ fn conv_subsampling_stage0_is_full_conv2d_and_matches_numerical_reference() {
             bias: vec![0.5, -0.25],
             in_dim: 2,
             out_dim: 2,
+            #[cfg(feature = "std")]
+            int4: None,
         },
     };
     let sub = ConvSubsampling8x::from_weights(4, 2, weights).expect("valid subsampling weights");

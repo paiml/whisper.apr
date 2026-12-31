@@ -3,6 +3,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 #[cfg(feature = "std")]
+pub mod hotwords;
+#[cfg(feature = "std")]
 pub mod int4_linear;
 #[cfg(feature = "std")]
 pub mod joint;
@@ -12,6 +14,8 @@ mod lstm;
 pub mod parakeet_loader;
 #[cfg(feature = "std")]
 pub mod parakeet_runtime;
+#[cfg(feature = "std")]
+pub mod windowing;
 
 /// Configuration for Token-and-Duration Transducer (TDT) decoding.
 #[derive(Debug, Clone, PartialEq)]

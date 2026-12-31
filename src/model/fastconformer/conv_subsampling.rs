@@ -11,9 +11,18 @@ const KERNEL_SIZE: usize = 3;
 const KERNEL_AREA: usize = KERNEL_SIZE * KERNEL_SIZE;
 
 #[derive(Debug, Clone)]
+enum LinearStorage {
+    Fp32 {
+        weight: Vec<f32>,
+        bias: Vec<f32>,
+    },
+    #[cfg(feature = "std")]
+    Int4(crate::model::transducer::int4_linear::Int4LinearBlock),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct LinearLayer {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+    storage: LinearStorage,
     in_dim: usize,
     out_dim: usize,
 }
@@ -25,8 +34,10 @@ impl LinearLayer {
             .ok_or("linear weight size overflow")?;
         let scale = 1.0 / (in_dim.max(1) as f32).sqrt();
         Ok(Self {
-            weight: init_weights(len, scale, seed),
-            bias: vec![0.0; out_dim],
+            storage: LinearStorage::Fp32 {
+                weight: init_weights(len, scale, seed),
+                bias: vec![0.0; out_dim],
+            },
             in_dim,
             out_dim,
         })
@@ -38,42 +49,58 @@ impl LinearLayer {
         exp_out: usize,
     ) -> Result<Self, &'static str> {
         weights.validate(exp_in, exp_out)?;
+        #[cfg(feature = "std")]
+        if let Some(block) = weights.int4 {
+            return Ok(Self {
+                storage: LinearStorage::Int4(block),
+                in_dim: weights.in_dim,
+                out_dim: weights.out_dim,
+            });
+        }
         Ok(Self {
-            weight: weights.weight,
-            bias: weights.bias,
+            storage: LinearStorage::Fp32 {
+                weight: weights.weight,
+                bias: weights.bias,
+            },
             in_dim: weights.in_dim,
             out_dim: weights.out_dim,
         })
     }
 
     pub(crate) fn apply(&self, input: &[f32]) -> Vec<f32> {
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            let n_rows = input.len() / self.in_dim;
-            if n_rows >= 8 {
-                let mut out = vec![0.0_f32; n_rows * self.out_dim];
-                out.par_chunks_exact_mut(self.out_dim)
-                    .zip(input.par_chunks_exact(self.in_dim))
-                    .for_each(|(out_row, row)| {
-                        for ((dst, w_row), &bia) in out_row
-                            .iter_mut()
-                            .zip(self.weight.chunks_exact(self.in_dim))
-                            .zip(&self.bias)
-                        {
-                            *dst = crate::simd::dot_nalloc(row, w_row) + bia;
-                        }
-                    });
-                return out;
+        match &self.storage {
+            #[cfg(feature = "std")]
+            LinearStorage::Int4(block) => block.apply_batch(input),
+            LinearStorage::Fp32 { weight, bias } => {
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    let n_rows = input.len() / self.in_dim;
+                    if n_rows >= 8 {
+                        let mut out = vec![0.0_f32; n_rows * self.out_dim];
+                        out.par_chunks_exact_mut(self.out_dim)
+                            .zip(input.par_chunks_exact(self.in_dim))
+                            .for_each(|(out_row, row)| {
+                                for ((dst, w_row), &bia) in out_row
+                                    .iter_mut()
+                                    .zip(weight.chunks_exact(self.in_dim))
+                                    .zip(bias)
+                                {
+                                    *dst = crate::simd::dot_nalloc(row, w_row) + bia;
+                                }
+                            });
+                        return out;
+                    }
+                }
+                let mut out = Vec::with_capacity((input.len() / self.in_dim) * self.out_dim);
+                for row in input.chunks_exact(self.in_dim) {
+                    for (w_row, &bia) in weight.chunks_exact(self.in_dim).zip(bias) {
+                        out.push(crate::simd::dot_nalloc(row, w_row) + bia);
+                    }
+                }
+                out
             }
         }
-        let mut out = Vec::with_capacity((input.len() / self.in_dim) * self.out_dim);
-        for row in input.chunks_exact(self.in_dim) {
-            for (w_row, &bia) in self.weight.chunks_exact(self.in_dim).zip(&self.bias) {
-                out.push(crate::simd::dot_nalloc(row, w_row) + bia);
-            }
-        }
-        out
     }
 }
 

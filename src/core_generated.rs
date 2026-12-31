@@ -490,10 +490,36 @@ impl WhisperApr {
     ) -> WhisperResult<TranscriptionResult> {
         #[cfg(feature = "std")]
         if let Some(ref parakeet) = self.parakeet {
+            let (written_terms, pronunciations) =
+                model::transducer::hotwords::parse_hotword_entries(&options.hotwords);
+            let booster = (!written_terms.is_empty())
+                .then(|| {
+                    parakeet.vocab().map(|vocab| {
+                        model::transducer::hotwords::TdtHotwordBooster::from_terms(
+                            vocab,
+                            &written_terms,
+                            model::transducer::hotwords::DEFAULT_TDT_HOTWORD_BIAS,
+                            parakeet.decoder_config().blank_id,
+                        )
+                    })
+                })
+                .flatten();
+            let mut hook = |logits: &mut [f32], emitted: &[u32]| {
+                if let Some(ref b) = booster {
+                    b.apply_bias(logits, emitted);
+                }
+            };
+            let bias_opt: Option<model::transducer::HotwordBiasFn<'_>> =
+                if booster.as_ref().is_some_and(|b| !b.is_empty()) {
+                    Some(&mut hook)
+                } else {
+                    None
+                };
             let out = parakeet
-                .transcribe_pcm(audio, None)
+                .transcribe_pcm(audio, bias_opt)
                 .map_err(|e| error::WhisperError::Inference(e.to_string()))?;
-            let (text, segments) = parakeet.decode_to_segments(&out);
+            let (mut text, mut segments) = parakeet.decode_to_segments(&out);
+            Self::apply_parakeet_pronunciations(&mut text, &mut segments, &pronunciations);
             let language = options.language.unwrap_or_else(|| "en".to_string());
             return Ok(TranscriptionResult {
                 text,
@@ -505,6 +531,24 @@ impl WhisperApr {
         Self::transcribe_windows(audio, &options, |window, window_options| {
             self.transcribe_single_chunk(window, window_options.clone())
         })
+    }
+
+    #[cfg(feature = "std")]
+    fn apply_parakeet_pronunciations(
+        text: &mut String,
+        segments: &mut [Segment],
+        pronunciations: &[(String, String)],
+    ) {
+        if pronunciations.is_empty() {
+            return;
+        }
+        *text = model::transducer::hotwords::apply_pronunciation_replacements(text, pronunciations);
+        for seg in segments {
+            seg.text = model::transducer::hotwords::apply_pronunciation_replacements(
+                &seg.text,
+                pronunciations,
+            );
+        }
     }
 
     /// Transcribe a single chunk of audio (≤30 seconds)
@@ -7748,5 +7792,58 @@ mod repetition_default_107 {
         assert_eq!(logits[11], -4.0);
         assert_eq!(logits[12], -4.0);
         assert_eq!(logits[13], -12.0, "-2 penalty plus -10 trigram block");
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod parakeet_hotwords_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn parakeet_pronunciations_rewrite_text_and_segments() {
+        let (_terms, pronunciations) = model::transducer::hotwords::parse_hotword_entries(&[
+            "rm -r = \"r m dash r\"".to_string(),
+            "trueno".to_string(),
+        ]);
+        let mut text = "Run R M dash R on café.".to_string();
+        let mut segments = vec![Segment {
+            start: 0.0,
+            end: 2.0,
+            text: "Run R M dash R on café.".to_string(),
+            tokens: vec![1, 2],
+        }];
+        WhisperApr::apply_parakeet_pronunciations(&mut text, &mut segments, &pronunciations);
+        assert_eq!(text, "Run rm -r on café.");
+        assert_eq!(segments[0].text, "Run rm -r on café.");
+    }
+
+    #[test]
+    fn parakeet_transcribe_accepts_term_pronunciation_hotwords() {
+        let tiny = model::transducer::parakeet_runtime::ParakeetTdtModel::tiny_test()
+            .expect("tiny parakeet")
+            .with_vocab(
+                format::parakeet_safetensors::ParakeetVocab::from_pieces(vec![
+                    "<unk>".into(),
+                    "\u{2581}r".into(),
+                    "\u{2581}m".into(),
+                    "\u{2581}dash".into(),
+                    "\u{2581}rm".into(),
+                    "\u{2581}café".into(),
+                    "\u{2581}ok".into(),
+                    "<blank>".into(),
+                ])
+                .expect("vocab"),
+            );
+        let mut model = WhisperApr::from_config(model::ModelConfig::tiny());
+        model.parakeet = Some(Box::new(tiny));
+        let pcm = vec![0.0_f32; 1600];
+        let opts = TranscribeOptions {
+            hotwords: vec!["rm -r = \"r m dash r\"".to_string(), "E = é".to_string()],
+            ..TranscribeOptions::default()
+        };
+        let res = model
+            .transcribe(&pcm, opts)
+            .expect("parakeet transcribe with pronunciation hotwords");
+        assert_eq!(res.language, "en");
     }
 }
