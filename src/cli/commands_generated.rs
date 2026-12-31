@@ -278,7 +278,11 @@ fn reject_unbuilt_word_flags(args: &TranscribeArgs) -> CliResult<()> {
 }
 
 /// Build transcription options from CLI arguments
-fn build_transcribe_options(args: &TranscribeArgs, _verbose: bool) -> TranscribeOptions {
+fn build_transcribe_options(
+    args: &TranscribeArgs,
+    terms: &[crate::cli::terms_file::TermEntry],
+    _verbose: bool,
+) -> TranscribeOptions {
     let task = if args.translate {
         Task::Translate
     } else {
@@ -298,23 +302,20 @@ fn build_transcribe_options(args: &TranscribeArgs, _verbose: bool) -> Transcribe
     } else {
         DecodingStrategy::Greedy
     };
+    let merged_prompt = crate::cli::terms_file::merge_terms_into_prompt(&args.prompt, terms);
+    let merged_hotwords = crate::cli::terms_file::merge_terms_into_hotwords(&args.hotwords, terms);
     TranscribeOptions {
         language,
         task,
         strategy,
         word_timestamps: args.word_timestamps,
         profile: args.profile,
-        prompt: if args.prompt.is_empty() {
+        prompt: if merged_prompt.is_empty() {
             None
         } else {
-            Some(args.prompt.clone())
+            Some(merged_prompt)
         },
-        hotwords: args
-            .hotwords
-            .iter()
-            .filter(|h| !h.is_empty())
-            .cloned()
-            .collect(),
+        hotwords: merged_hotwords,
         repetition_penalty: args.repetition_penalty,
         no_speech_thold: args.no_speech_thold,
         ..Default::default()
@@ -698,6 +699,12 @@ pub(crate) fn dispatch_transcribe_backend(
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
     reject_unread_options(&args)?;
+    let terms_entries = args
+        .terms
+        .as_deref()
+        .map(crate::cli::terms_file::load_terms_file)
+        .transpose()?
+        .unwrap_or_default();
     // Messages follow `message_flags`; the transcript follows the --quiet the user gave.
     let print_transcript = !global.quiet;
     let global = &message_flags(global, args.no_prints);
@@ -725,7 +732,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
 
     // Transcribe
     let transcribe_start = Instant::now();
-    let options = build_transcribe_options(&args, global.verbose);
+    let options = build_transcribe_options(&args, &terms_entries, global.verbose);
 
     #[cfg(feature = "realizar-gpu")]
     let cuda_available = !use_gpu && !args.no_gpu && realizar::cuda::CudaExecutor::is_available();
@@ -740,10 +747,13 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
             shared_memory_device: crate::cli::gpu_fit::is_shared_memory_device(),
             model_type: whisper.model_type(),
             language: &args.language,
-            hotwords_empty: args.hotwords.iter().all(|w| w.trim().is_empty()),
+            hotwords_empty: options.hotwords.is_empty(),
             is_txt_format: args.format == OutputFormatArg::Txt,
             beam_size: args.beam_size,
-            prompt_empty: args.prompt.trim().is_empty(),
+            prompt_empty: options
+                .prompt
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty()),
             translate: args.translate,
         });
 
@@ -1572,6 +1582,7 @@ fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> Transcrib
         no_speech_thold: None,
         prompt: String::new(),
         hotwords: Vec::new(),
+        terms: None,
         suppress_regex: String::new(),
         grammar: String::new(),
         grammar_rule: String::new(),
@@ -4824,6 +4835,7 @@ mod tests {
             no_speech_thold: None,
             prompt: String::new(),
             hotwords: Vec::new(),
+            terms: None,
             suppress_regex: String::new(),
             grammar: String::new(),
             grammar_rule: String::new(),
@@ -6196,8 +6208,28 @@ mod tests {
     fn no_speech_thold_reaches_the_options() {
         let mut args = default_transcribe_args("test.wav".into());
         args.no_speech_thold = Some(0.3);
-        let options = build_transcribe_options(&args, false);
+        let options = build_transcribe_options(&args, &[], false);
         assert_eq!(options.no_speech_thold, Some(0.3));
+    }
+
+    #[test]
+    fn terms_entries_merge_into_transcribe_options() {
+        let mut args = default_transcribe_args("test.wav".into());
+        args.prompt = "Context".to_string();
+        args.hotwords = vec!["CUDA".to_string()];
+        let terms = vec![
+            crate::cli::terms_file::TermEntry {
+                term: "trueno".to_string(),
+                pronunciation: Some("true-eh-no".to_string()),
+            },
+            crate::cli::terms_file::TermEntry {
+                term: "CUDA".to_string(),
+                pronunciation: None,
+            },
+        ];
+        let options = build_transcribe_options(&args, &terms, false);
+        assert_eq!(options.prompt.as_deref(), Some("Context, trueno, CUDA"));
+        assert_eq!(options.hotwords, vec!["CUDA", "trueno"]);
     }
 
     // -------------------------------------------------------------------------

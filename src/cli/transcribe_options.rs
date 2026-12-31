@@ -135,12 +135,60 @@ fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
     [
         ("--no-speech-thold", args.no_speech_thold.is_some()),
         ("--prompt", !args.prompt.is_empty()),
+        ("--terms", args.terms.is_some()),
         ("--translate", args.translate),
         ("--language", other_language),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
     .collect()
+}
+
+fn reject_missing_bpe_merges(
+    has_prompt: bool,
+    has_hotwords: bool,
+    has_terms: bool,
+) -> CliResult<()> {
+    let refused: Vec<&'static str> = [
+        ("--prompt", has_prompt),
+        ("--hotwords", has_hotwords),
+        ("--terms", has_terms),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported on a model without BPE merge rules: terms would split into single \
+         bytes (whisper-apr#213). Use a model whose vocabulary includes BPE merges, or remove \
+         the option(s).",
+        refused.join(", ")
+    )))
+}
+
+fn reject_overlong_prompt(
+    effective_prompt: &str,
+    flag_label: &str,
+    model: &WhisperApr,
+) -> CliResult<()> {
+    if effective_prompt.is_empty() {
+        return Ok(());
+    }
+    let max_prompt = (model.config().n_text_ctx as usize / 2).min(224);
+    let tokens = model.tokenizer().encode(effective_prompt).map_err(|e| {
+        CliError::InvalidArgument(format!("{flag_label} could not be tokenized: {e}"))
+    })?;
+    if tokens.len() > max_prompt {
+        return Err(CliError::InvalidArgument(format!(
+            "{flag_label} encodes to {} tokens, exceeding the {} token limit (whisper-apr#213); \
+             shorten the prompt or terms list so terms are not silently dropped from the front.",
+            tokens.len(),
+            max_prompt
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse options that the loaded model cannot act on.
@@ -161,41 +209,29 @@ pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) ->
         )));
     }
 
+    let terms_entries = args
+        .terms
+        .as_deref()
+        .map(super::terms_file::load_terms_file)
+        .transpose()?;
     let has_prompt = !args.prompt.is_empty();
     let has_hotwords = args.hotwords.iter().any(|h| !h.trim().is_empty());
+    let has_terms = terms_entries.as_ref().is_some_and(|t| !t.is_empty());
 
-    if !model.tokenizer().has_bpe_merges() && (has_prompt || has_hotwords) {
-        let mut refused = Vec::new();
-        if has_prompt {
-            refused.push("--prompt");
-        }
-        if has_hotwords {
-            refused.push("--hotwords");
-        }
-        return Err(CliError::InvalidArgument(format!(
-            "{} not supported on a model without BPE merge rules: terms would split into single \
-             bytes (whisper-apr#213). Use a model whose vocabulary includes BPE merges, or remove \
-             the option(s).",
-            refused.join(", ")
-        )));
+    if !model.tokenizer().has_bpe_merges() {
+        reject_missing_bpe_merges(has_prompt, has_hotwords, has_terms)?;
     }
 
-    if has_prompt {
-        let max_prompt = (model.config().n_text_ctx as usize / 2).min(224);
-        let tokens = model.tokenizer().encode(&args.prompt).map_err(|e| {
-            CliError::InvalidArgument(format!("--prompt could not be tokenized: {e}"))
-        })?;
-        if tokens.len() > max_prompt {
-            return Err(CliError::InvalidArgument(format!(
-                "--prompt encodes to {} tokens, exceeding the {} token limit (whisper-apr#213); \
-                 shorten the prompt so terms are not silently dropped from the front.",
-                tokens.len(),
-                max_prompt
-            )));
-        }
-    }
-
-    Ok(())
+    let effective_prompt = match &terms_entries {
+        Some(entries) => super::terms_file::merge_terms_into_prompt(&args.prompt, entries),
+        None => args.prompt.clone(),
+    };
+    let flag_label = match (has_prompt, has_terms) {
+        (true, true) => "--prompt/--terms",
+        (false, true) => "--terms",
+        _ => "--prompt",
+    };
+    reject_overlong_prompt(&effective_prompt, flag_label, model)
 }
 
 /// The part of the audio that `--offset-t` and `--duration` select. A duration of 0, or one

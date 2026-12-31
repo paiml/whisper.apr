@@ -339,6 +339,10 @@ pub struct TranscribeArgs {
     #[arg(long, default_value = "", value_delimiter = ',')]
     pub hotwords: Vec<String>,
 
+    /// File of domain terms, one per line, optionally `term = pronunciation` (#213)
+    #[arg(long)]
+    pub terms: Option<PathBuf>,
+
     /// Regex pattern to suppress tokens (whisper.cpp: --suppress-regex)
     #[arg(long = "suppress-regex", default_value = "")]
     pub suppress_regex: String,

@@ -344,3 +344,53 @@ fn invalid_no_speech_thold_is_refused() {
         assert!(reject_unread_options(&args).is_ok(), "expected ok for {ok}");
     }
 }
+
+#[test]
+fn terms_file_guards_moonshine_bpe_merges_and_token_limit() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let small_path = dir.join(format!("wapr_terms_small_{pid}.txt"));
+    let over_path = dir.join(format!("wapr_terms_over_{pid}.txt"));
+    std::fs::write(&small_path, "# terms\nab\nrm -r = \"r m dash r\"\n").expect("write small");
+    std::fs::write(&over_path, format!("{}\n", "c".repeat(225))).expect("write over");
+
+    let small_str = small_path.to_string_lossy().into_owned();
+    let over_str = over_path.to_string_lossy().into_owned();
+
+    // Moonshine refuses --terms
+    let moonshine_msg = model_refusal(ModelConfig::moonshine_tiny(), &["--terms", &small_str])
+        .expect("moonshine must refuse --terms");
+    assert!(moonshine_msg.contains("--terms"), "{moonshine_msg}");
+
+    // Whisper without BPE merges refuses --terms
+    let no_merges = model_with_options(ModelConfig::tiny(), false);
+    let no_merge_msg =
+        refusal_on(&no_merges, &["--terms", &small_str]).expect("must refuse --terms");
+    assert!(
+        no_merge_msg.contains("--terms") && no_merge_msg.contains("BPE merge"),
+        "{no_merge_msg}"
+    );
+
+    // Whisper with BPE merges accepts valid --terms within limit
+    let whisper = model_with_options(ModelConfig::tiny(), true);
+    assert_eq!(refusal_on(&whisper, &["--terms", &small_str]), None);
+
+    // Over-limit --terms alone is refused with counts
+    let over_msg = refusal_on(&whisper, &["--terms", &over_str]).expect("must refuse >224 tokens");
+    assert!(
+        over_msg.contains("--terms") && over_msg.contains("225") && over_msg.contains("224"),
+        "{over_msg}"
+    );
+
+    // Combined --prompt + --terms exceeding 224 tokens is refused
+    let near_limit = "c".repeat(222);
+    let combo_msg = refusal_on(&whisper, &["--prompt", &near_limit, "--terms", &small_str])
+        .expect("must refuse combined >224 tokens");
+    assert!(
+        combo_msg.contains("--prompt/--terms") && combo_msg.contains("224"),
+        "{combo_msg}"
+    );
+
+    let _ = std::fs::remove_file(&small_path);
+    let _ = std::fs::remove_file(&over_path);
+}
