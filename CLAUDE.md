@@ -345,7 +345,7 @@ For ASR accuracy validation, compare against reference implementations:
 ./scripts/ground_truth_compare.sh demos/test-audio/test-speech-1.5s.wav
 
 # whisper.cpp (C++ reference - GPU accelerated)
-/home/noah/.local/bin/main -m /home/noah/src/whisper.cpp/models/ggml-tiny.bin -f audio.wav
+whisper-cli -m models/ggml-tiny.bin -f audio.wav
 
 # HuggingFace (Python reference - via uv)
 uv run scripts/hf_transcribe.py audio.wav

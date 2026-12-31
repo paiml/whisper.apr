@@ -3,36 +3,44 @@
 //! WAPR-DEMO-REBUILD-TDD: Extreme TDD for demo rebuild
 //! Tests the worker JS generation and transcription flow.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn demo_src_path(file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../www-demo/src")
+        .join(file)
+}
+
+fn read_demo_source(file: &str) -> String {
+    let path = demo_src_path(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()))
+}
 
 /// Get the generated worker JS source (from worker_js.rs)
 fn get_worker_js_source() -> String {
-    std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/worker_js.rs")
-        .unwrap_or_default()
+    read_demo_source("worker_js.rs")
 }
 
 /// Get the worker manager source
 fn get_worker_manager_source() -> String {
-    std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/worker_manager.rs")
-        .unwrap_or_default()
+    read_demo_source("worker_manager.rs")
 }
 
 /// Get the ring buffer source
 fn get_ring_buffer_source() -> String {
-    std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/ring_buffer.rs")
-        .unwrap_or_default()
+    read_demo_source("ring_buffer.rs")
 }
 
 /// Get the worker source
 fn get_worker_source() -> String {
-    std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/worker.rs")
-        .unwrap_or_default()
+    read_demo_source("worker.rs")
 }
 
 /// Get the lib.rs source
 fn get_lib_source() -> String {
-    std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/lib.rs")
-        .unwrap_or_default()
+    read_demo_source("lib.rs")
 }
 
 // =============================================================================
@@ -334,8 +342,7 @@ fn step_79_worker_no_document_access() {
 /// Step 80: AudioWorklet source exists
 #[test]
 fn step_80_audioworklet_exists() {
-    let source = std::fs::read_to_string("/home/noah/src/whisper.apr/demos/www-demo/src/audioworklet_js.rs")
-        .unwrap_or_default();
+    let source = read_demo_source("audioworklet_js.rs");
     assert!(
         !source.is_empty() || get_lib_source().contains("AudioWorklet"),
         "AudioWorklet integration must exist"
@@ -350,9 +357,7 @@ fn step_80_audioworklet_exists() {
 #[test]
 fn manager_uses_shared_state_ptr() {
     let source = get_worker_manager_source();
-    if source.is_empty() {
-        return; // File doesn't exist yet
-    }
+    assert!(!source.is_empty(), "worker_manager.rs must not be empty");
 
     assert!(
         source.contains("state_ptr") || source.contains("Rc<RefCell"),
@@ -364,9 +369,7 @@ fn manager_uses_shared_state_ptr() {
 #[test]
 fn manager_handles_all_worker_results() {
     let source = get_worker_manager_source();
-    if source.is_empty() {
-        return; // File doesn't exist yet
-    }
+    assert!(!source.is_empty(), "worker_manager.rs must not be empty");
 
     // Must NOT have catch-all that silently drops results
     assert!(
@@ -379,9 +382,7 @@ fn manager_handles_all_worker_results() {
 #[test]
 fn manager_marks_done_on_stop() {
     let source = get_worker_manager_source();
-    if source.is_empty() {
-        return; // File doesn't exist yet
-    }
+    assert!(!source.is_empty(), "worker_manager.rs must not be empty");
 
     assert!(
         source.contains("mark_done"),

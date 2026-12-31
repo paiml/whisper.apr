@@ -417,7 +417,7 @@ cargo mutants --no-times && pmat tdg . --include-components
 ./scripts/ground_truth_compare.sh demos/test-audio/test-speech-1.5s.wav
 
 # 2. whisper.cpp reference
-/home/noah/.local/bin/main -m /home/noah/src/whisper.cpp/models/ggml-tiny.bin \
+whisper-cli -m models/ggml-tiny.bin \
     -f demos/test-audio/test-speech-1.5s.wav
 
 # 3. Run all ground truth tests

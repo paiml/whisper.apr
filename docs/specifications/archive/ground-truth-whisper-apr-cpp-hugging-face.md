@@ -576,7 +576,7 @@ test_matrix:
     - name: "whisper.apr"
       command: "cargo run --release --bin whisper-apr-cli"
     - name: "whisper.cpp"
-      command: "/home/noah/.local/bin/main"
+      command: "whisper-cli"
     - name: "huggingface"
       command: "uv run scripts/hf_transcribe.py"
 
@@ -842,7 +842,7 @@ whisper.apr Step 20 output:
 ./scripts/ground_truth_compare.sh
 
 # Individual implementations
-/home/noah/.local/bin/main -m /home/noah/src/whisper.cpp/models/ggml-tiny.bin \
+whisper-cli -m models/ggml-tiny.bin \
   -f demos/test-audio/test-speech-1.5s.wav
 
 uv run scripts/hf_transcribe.py demos/test-audio/test-speech-1.5s.wav

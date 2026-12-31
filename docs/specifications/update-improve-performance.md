@@ -1074,7 +1074,7 @@ trueno-gpu = { path = "../trueno/trueno-gpu" }
 #### Step 2: Verify Locally
 ```bash
 # Run whisper.cpp baseline
-/home/noah/.local/bin/main -m /home/noah/src/whisper.cpp/models/ggml-tiny.bin \
+whisper-cli -m models/ggml-tiny.bin \
   -f demos/test-audio/test-speech-1.5s.wav
 
 # Run whisper.apr with GPU-resident tensors

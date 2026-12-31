@@ -4,6 +4,11 @@ set -e
 echo "Starting Benchmark: whisper.apr vs whisper.cpp vs whisper (python)"
 echo "--------------------------------------------------------------"
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WHISPER_CPP_DIR="${WHISPER_CPP_DIR:-$REPO_ROOT/../whisper.cpp}"
+
+cd "$REPO_ROOT"
+
 # Use existing test audio
 if [ ! -f "test_jfk.wav" ]; then
     echo "Using local sample audio..."
@@ -12,15 +17,19 @@ fi
 
 # 1. Benchmark whisper.cpp
 echo "1. Benchmarking whisper.cpp (tiny.en)"
-cd /home/noah/src/whisper.cpp
+if [ ! -d "$WHISPER_CPP_DIR" ]; then
+    echo "Error: whisper.cpp directory not found at $WHISPER_CPP_DIR (set WHISPER_CPP_DIR)" >&2
+    exit 1
+fi
+cd "$WHISPER_CPP_DIR"
 if [ ! -f "main" ]; then
     make
 fi
 if [ ! -f "models/ggml-tiny.en.bin" ]; then
     bash models/download-ggml-model.sh tiny.en
 fi
-time ./main -m models/ggml-tiny.en.bin -f /home/noah/src/whisper.apr/test_jfk.wav -t 8 > /dev/null 2>&1
-cd /home/noah/src/whisper.apr
+time ./main -m models/ggml-tiny.en.bin -f "$REPO_ROOT/test_jfk.wav" -t 8 > /dev/null 2>&1
+cd "$REPO_ROOT"
 
 # 2. Benchmark whisper (python CLI)
 echo "2. Benchmarking OpenAI whisper (tiny.en)"

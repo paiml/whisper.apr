@@ -4,33 +4,38 @@
 //! End-to-end tests that verify the complete flow.
 
 use probar::{Browser, BrowserConfig, BrowserConsoleLevel};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const BASE_URL: &str = "http://localhost:8080";
-const TEST_AUDIO_PATH: &str = "/home/noah/src/whisper.apr/demos/test-audio/test-speech-1.5s.wav";
+
+fn test_audio_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../test-audio/test-speech-1.5s.wav")
+}
 
 /// Helper to check if server is running via TCP probe
 async fn is_server_running() -> bool {
     std::net::TcpStream::connect("127.0.0.1:8080").is_ok()
 }
 
-/// Skip test if server not running
+/// Fail loudly if server is not running (E2E tests are marked `#[ignore]`)
 macro_rules! require_server {
     () => {
-        if !is_server_running().await {
-            eprintln!("SKIP: Server not running on localhost:8080");
-            return;
-        }
+        assert!(
+            is_server_running().await,
+            "Demo server not running on {BASE_URL}; start it before running --ignored E2E tests"
+        );
     };
 }
 
-/// Skip test if browser not available
+/// Fail loudly if headless browser is not available (E2E tests are marked `#[ignore]`)
 macro_rules! require_browser {
     ($browser:expr) => {
-        if $browser.is_err() {
-            eprintln!("SKIP: Browser not available");
-            return;
-        }
+        assert!(
+            $browser.is_ok(),
+            "Headless browser unavailable for --ignored E2E test: {:?}",
+            $browser.as_ref().err()
+        );
     };
 }
 
@@ -46,6 +51,7 @@ fn test_config() -> BrowserConfig {
 
 /// Step 81: Full flow from load to ready
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_81_e2e_load_to_ready() {
     require_server!();
 
@@ -83,6 +89,7 @@ async fn step_81_e2e_load_to_ready() {
 
 /// Step 82: Record short audio and get transcript
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_82_e2e_record_short_audio() {
     require_server!();
 
@@ -134,12 +141,14 @@ async fn step_82_e2e_record_short_audio() {
 
 /// Step 85: Transcribe test audio file accurately
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_85_e2e_with_test_audio_file() {
-    // This test requires the test audio file
-    if !std::path::Path::new(TEST_AUDIO_PATH).exists() {
-        eprintln!("SKIP: Test audio file not found at {}", TEST_AUDIO_PATH);
-        return;
-    }
+    let audio_path = test_audio_path();
+    assert!(
+        audio_path.is_file(),
+        "Test audio file not found at {}",
+        audio_path.display()
+    );
 
     require_server!();
 
@@ -161,6 +170,7 @@ async fn step_85_e2e_with_test_audio_file() {
 
 /// Step 86: Accuracy test on known speech
 #[tokio::test]
+#[ignore = "Unimplemented placeholder: requires ground truth comparison"]
 async fn step_86_e2e_accuracy_test() {
     // Expected transcription for test-speech-1.5s.wav
     // This should match the ground truth
@@ -173,6 +183,7 @@ async fn step_86_e2e_accuracy_test() {
 
 /// Step 89: No console errors during operation
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_89_e2e_no_console_errors() {
     require_server!();
 
@@ -212,6 +223,7 @@ async fn step_89_e2e_no_console_errors() {
 
 /// Step 90: No WASM traps
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_90_e2e_no_wasm_traps() {
     require_server!();
 
@@ -257,6 +269,7 @@ async fn step_90_e2e_no_wasm_traps() {
 
 /// Step 91: Rapid start/stop cycles
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_91_stress_rapid_start_stop() {
     require_server!();
 
@@ -297,6 +310,7 @@ async fn step_91_stress_rapid_start_stop() {
 /// Step 97: COOP/COEP headers present (required for SharedArrayBuffer)
 /// Note: This test requires reqwest - skipped when not available
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080"]
 async fn step_97_coop_coep_headers() {
     require_server!();
 
@@ -307,6 +321,7 @@ async fn step_97_coop_coep_headers() {
 
 /// Step 98: SharedArrayBuffer available
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_98_shared_array_buffer_available() {
     require_server!();
 
@@ -326,6 +341,7 @@ async fn step_98_shared_array_buffer_available() {
 
 /// Step 99: WASM SIMD available
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_99_wasm_simd_available() {
     require_server!();
 
@@ -356,6 +372,7 @@ async fn step_99_wasm_simd_available() {
 
 /// Step 100: Complete happy path golden test
 #[tokio::test]
+#[ignore = "Requires running demo server on localhost:8080 and headless browser"]
 async fn step_100_full_demo_golden_path() {
     require_server!();
 

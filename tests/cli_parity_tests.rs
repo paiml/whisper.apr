@@ -1043,33 +1043,43 @@ mod e2e_parity {
     use super::*;
     use std::path::Path;
 
+    fn whisper_cpp_bin() -> String {
+        std::env::var("WHISPER_CPP_BIN").unwrap_or_else(|_| "whisper-cli".to_string())
+    }
+
+    fn whisper_cpp_model() -> String {
+        std::env::var("WHISPER_CPP_MODEL").unwrap_or_else(|_| "models/ggml-tiny.bin".to_string())
+    }
+
     /// Check if whisper.cpp is available
     fn whisper_cpp_available() -> bool {
-        Command::new("which")
-            .arg("whisper-cli")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-            || Path::new("/home/noah/.local/bin/main").exists()
+        let bin = whisper_cpp_bin();
+        Path::new(&bin).is_file()
+            || Command::new("which")
+                .arg(&bin)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
     }
 
     //#[test]
     #[ignore = "Requires whisper.cpp and model files"]
     fn test_e2e_parity_tiny_model() {
-        if !whisper_cpp_available() {
-            eprintln!("Skipping: whisper.cpp not found");
-            return;
-        }
+        assert!(
+            whisper_cpp_available(),
+            "whisper.cpp binary '{}' not found (set WHISPER_CPP_BIN)",
+            whisper_cpp_bin()
+        );
+        let model_path = whisper_cpp_model();
+        assert!(
+            Path::new(&model_path).is_file(),
+            "whisper.cpp model '{}' not found (set WHISPER_CPP_MODEL)",
+            model_path
+        );
 
         // Run whisper.cpp
-        let cpp_output = Command::new("/home/noah/.local/bin/main")
-            .args([
-                "-m",
-                "/home/noah/src/whisper.cpp/models/ggml-tiny.bin",
-                "-f",
-                TEST_AUDIO_SHORT,
-                "--no-prints",
-            ])
+        let cpp_output = Command::new(whisper_cpp_bin())
+            .args(["-m", &model_path, "-f", TEST_AUDIO_SHORT, "--no-prints"])
             .output()
             .expect("whisper.cpp should run");
 
@@ -1084,22 +1094,24 @@ mod e2e_parity {
     //#[test]
     #[ignore = "Requires whisper.cpp and model files"]
     fn test_e2e_parity_output_formats() {
-        if !whisper_cpp_available() {
-            eprintln!("Skipping: whisper.cpp not found");
-            return;
-        }
+        assert!(
+            whisper_cpp_available(),
+            "whisper.cpp binary '{}' not found (set WHISPER_CPP_BIN)",
+            whisper_cpp_bin()
+        );
 
-        let model_path = "/home/noah/src/whisper.cpp/models/ggml-tiny.bin";
-        if !Path::new(model_path).exists() {
-            eprintln!("Skipping: model file not found at {}", model_path);
-            return;
-        }
+        let model_path = whisper_cpp_model();
+        assert!(
+            Path::new(&model_path).is_file(),
+            "whisper.cpp model '{}' not found (set WHISPER_CPP_MODEL)",
+            model_path
+        );
 
         // Test SRT output parity
-        let cpp_srt = Command::new("/home/noah/.local/bin/main")
+        let cpp_srt = Command::new(whisper_cpp_bin())
             .args([
                 "-m",
-                model_path,
+                &model_path,
                 "-f",
                 TEST_AUDIO_SHORT,
                 "-osrt",
@@ -1119,10 +1131,10 @@ mod e2e_parity {
         }
 
         // Test VTT output parity
-        let cpp_vtt = Command::new("/home/noah/.local/bin/main")
+        let cpp_vtt = Command::new(whisper_cpp_bin())
             .args([
                 "-m",
-                model_path,
+                &model_path,
                 "-f",
                 TEST_AUDIO_SHORT,
                 "-ovtt",

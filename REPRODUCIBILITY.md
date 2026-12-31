@@ -65,7 +65,7 @@ Results are validated against three independent implementations:
 
 1. **whisper.cpp** (C++ reference)
    ```bash
-   /home/noah/.local/bin/main -m models/ggml-tiny.bin -f audio.wav
+   whisper-cli -m models/ggml-tiny.bin -f audio.wav
    ```
 
 2. **HuggingFace Transformers** (Python reference)

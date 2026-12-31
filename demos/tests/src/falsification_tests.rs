@@ -429,80 +429,75 @@ mod category_b {
         // Hypothesis holds (3 points)
     }
 
+    /// Calculate relative luminance per WCAG 2.1
+    /// Formula: L = 0.2126 * R + 0.7152 * G + 0.0722 * B
+    fn relative_luminance(hex: &str) -> f64 {
+        let hex = hex.trim_start_matches('#');
+        let (r, g, b) = match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).unwrap_or(0);
+                let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).unwrap_or(0);
+                let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).unwrap_or(0);
+                (r, g, b)
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
+                let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
+                let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
+                (r, g, b)
+            }
+            _ => (0, 0, 0),
+        };
+
+        let linearize = |c: u8| {
+            let s = c as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+
+        0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
+
+    /// Calculate WCAG contrast ratio
+    fn contrast_ratio(fg: &str, bg: &str) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (lighter, darker) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fn parse_hex_color(line: &str) -> Option<String> {
+        let color = line.split('#').nth(1)?.trim_end_matches(';').trim();
+        (color.len() >= 3).then(|| format!("#{}", &color[..color.len().min(6)]))
+    }
+
+    /// Extract color pairs from CSS
+    fn extract_colors(css: &str) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        let mut current_bg = "#1a1a2e".to_string(); // Default dark background
+
+        for line in css.lines().map(str::trim) {
+            if line.starts_with("background:") || line.starts_with("background-color:") {
+                if let Some(bg) = parse_hex_color(line) {
+                    current_bg = bg;
+                }
+            }
+            if line.starts_with("color:") {
+                if let Some(fg) = parse_hex_color(line) {
+                    pairs.push((fg, current_bg.clone()));
+                }
+            }
+        }
+        pairs
+    }
+
     /// B11: Visual assertions check WCAG AA contrast
     /// Falsified if: Low contrast colors pass assertion
     #[test]
     fn b11_visual_assertions_check_contrast() {
-        /// Calculate relative luminance per WCAG 2.1
-        /// Formula: L = 0.2126 * R + 0.7152 * G + 0.0722 * B
-        fn relative_luminance(hex: &str) -> f64 {
-            let hex = hex.trim_start_matches('#');
-            let (r, g, b) = match hex.len() {
-                3 => {
-                    let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).unwrap_or(0);
-                    let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).unwrap_or(0);
-                    let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).unwrap_or(0);
-                    (r, g, b)
-                }
-                6 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-                    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-                    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-                    (r, g, b)
-                }
-                _ => (0, 0, 0),
-            };
-
-            // Convert to sRGB
-            let r = r as f64 / 255.0;
-            let g = g as f64 / 255.0;
-            let b = b as f64 / 255.0;
-
-            // Apply gamma correction
-            let r = if r <= 0.03928 { r / 12.92 } else { ((r + 0.055) / 1.055).powf(2.4) };
-            let g = if g <= 0.03928 { g / 12.92 } else { ((g + 0.055) / 1.055).powf(2.4) };
-            let b = if b <= 0.03928 { b / 12.92 } else { ((b + 0.055) / 1.055).powf(2.4) };
-
-            // WCAG luminance formula
-            0.2126 * r + 0.7152 * g + 0.0722 * b
-        }
-
-        /// Calculate WCAG contrast ratio
-        fn contrast_ratio(fg: &str, bg: &str) -> f64 {
-            let l1 = relative_luminance(fg);
-            let l2 = relative_luminance(bg);
-            let (lighter, darker) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
-            (lighter + 0.05) / (darker + 0.05)
-        }
-
-        // Extract color pairs from CSS
-        fn extract_colors(css: &str) -> Vec<(String, String)> {
-            let mut pairs = Vec::new();
-            let mut current_bg = "#1a1a2e".to_string(); // Default dark background
-
-            for line in css.lines() {
-                let line = line.trim();
-                if line.starts_with("background:") || line.starts_with("background-color:") {
-                    if let Some(color) = line.split('#').nth(1) {
-                        let color = color.trim_end_matches(';').trim();
-                        if color.len() >= 3 {
-                            current_bg = format!("#{}", &color[..color.len().min(6)]);
-                        }
-                    }
-                }
-                if line.starts_with("color:") && line.contains('#') {
-                    if let Some(color) = line.split('#').nth(1) {
-                        let color = color.trim_end_matches(';').trim();
-                        if color.len() >= 3 {
-                            let fg = format!("#{}", &color[..color.len().min(6)]);
-                            pairs.push((fg, current_bg.clone()));
-                        }
-                    }
-                }
-            }
-            pairs
-        }
-
         // WCAG AA requires 4.5:1 for normal text, 3:1 for large text
         const WCAG_AA_NORMAL: f64 = 4.5;
 
@@ -993,23 +988,35 @@ mod category_g {
     /// Falsified if: Hand-written web files exist
     #[test]
     fn g1_g3_no_hand_written_web_files() {
-        let bricks_dir = std::path::Path::new(
-            "/home/noah/src/whisper.apr/demos/www-demo/src/bricks"
+        let bricks_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../www-demo/src/bricks");
+
+        assert!(
+            bricks_dir.is_dir(),
+            "Expected bricks directory at {}",
+            bricks_dir.display()
         );
 
-        if bricks_dir.exists() {
-            for entry in std::fs::read_dir(bricks_dir).unwrap() {
-                let path = entry.unwrap().path();
-                let ext = path.extension().and_then(|e| e.to_str());
+        let mut inspected = 0usize;
+        for entry in std::fs::read_dir(&bricks_dir).unwrap_or_else(|e| {
+            panic!("Failed to read {}: {e}", bricks_dir.display())
+        }) {
+            let path = entry.unwrap().path();
+            inspected += 1;
+            let ext = path.extension().and_then(|e| e.to_str());
 
-                // No .html, .css, or .js files in bricks directory
-                assert!(
-                    ext != Some("html") && ext != Some("css") && ext != Some("js"),
-                    "Found hand-written web file: {:?}",
-                    path
-                );
-            }
+            // No .html, .css, or .js files in bricks directory
+            assert!(
+                ext != Some("html") && ext != Some("css") && ext != Some("js"),
+                "Found hand-written web file: {:?}",
+                path
+            );
         }
+        assert!(
+            inspected > 0,
+            "Bricks directory {} must not be empty",
+            bricks_dir.display()
+        );
         // Hypothesis holds (6 points)
     }
 
