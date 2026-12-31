@@ -576,6 +576,10 @@ fn run_gpu_transcription(
                 .map_err(|(m, e)| (m, CliError::InvalidArgument(e.to_string())))
         },
         |cuda_model| {
+            let warmup_start = std::time::Instant::now();
+            cuda_model
+                .warmup()
+                .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
             if global.verbose {
                 eprintln!("[INFO] Running on GPU: {}", cuda_model.device_name());
                 let (free, total) = cuda_model.memory_info();
@@ -584,12 +588,6 @@ fn run_gpu_transcription(
                     free as f64 / 1e9,
                     total as f64 / 1e9
                 );
-            }
-            let warmup_start = std::time::Instant::now();
-            cuda_model
-                .warmup()
-                .map_err(|e| CliError::InvalidArgument(format!("GPU warmup failed: {e}")))?;
-            if global.verbose {
                 eprintln!(
                     "[INFO] GPU warmup: {:.1}ms",
                     warmup_start.elapsed().as_millis()
@@ -652,6 +650,49 @@ fn finalize_transcription(
     Ok(rtf)
 }
 
+/// Dispatch a single transcription window according to `gpu_selection` (#228).
+///
+/// Fails closed when `GpuSelection::ExplicitGpu` is requested without the
+/// `realizar-gpu` feature instead of silently falling back to CPU.
+pub(crate) fn dispatch_transcribe_backend(
+    whisper: WhisperApr,
+    samples: &[f32],
+    options: TranscribeOptions,
+    gpu_selection: crate::cli::gpu_fit::GpuSelection,
+    global: &Args,
+) -> CliResult<crate::TranscriptionResult> {
+    match gpu_selection {
+        #[cfg(feature = "realizar-gpu")]
+        crate::cli::gpu_fit::GpuSelection::ExplicitGpu => {
+            run_gpu_transcription(whisper, samples, options, global, true)
+        }
+        #[cfg(feature = "realizar-gpu")]
+        crate::cli::gpu_fit::GpuSelection::AutoGpu => {
+            run_gpu_transcription(whisper, samples, options, global, false)
+        }
+        #[cfg(not(feature = "realizar-gpu"))]
+        crate::cli::gpu_fit::GpuSelection::ExplicitGpu => {
+            let _ = (whisper, samples, options, global);
+            Err(CliError::InvalidArgument(
+                "GPU decoding requires the `realizar-gpu` feature".to_string(),
+            ))
+        }
+        #[cfg(not(feature = "realizar-gpu"))]
+        crate::cli::gpu_fit::GpuSelection::AutoGpu => {
+            let _ = global;
+            Ok(whisper.transcribe(samples, options)?)
+        }
+        crate::cli::gpu_fit::GpuSelection::Cpu { notice } => {
+            if let Some(line) = notice {
+                if !global.quiet {
+                    eprintln!("{line}");
+                }
+            }
+            Ok(whisper.transcribe(samples, options)?)
+        }
+    }
+}
+
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
     reject_unbuilt_word_flags(&args)?;
@@ -685,7 +726,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     let options = build_transcribe_options(&args, global.verbose);
 
     #[cfg(feature = "realizar-gpu")]
-    let cuda_available = realizar::cuda::CudaExecutor::is_available();
+    let cuda_available = !use_gpu && !args.no_gpu && realizar::cuda::CudaExecutor::is_available();
     #[cfg(not(feature = "realizar-gpu"))]
     let cuda_available = false;
 
@@ -705,29 +746,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         });
 
     let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
-        match gpu_selection {
-            #[cfg(feature = "realizar-gpu")]
-            crate::cli::gpu_fit::GpuSelection::ExplicitGpu => {
-                run_gpu_transcription(whisper, samples, options, global, true)
-            }
-            #[cfg(feature = "realizar-gpu")]
-            crate::cli::gpu_fit::GpuSelection::AutoGpu => {
-                run_gpu_transcription(whisper, samples, options, global, false)
-            }
-            #[cfg(not(feature = "realizar-gpu"))]
-            crate::cli::gpu_fit::GpuSelection::ExplicitGpu
-            | crate::cli::gpu_fit::GpuSelection::AutoGpu => {
-                Ok(whisper.transcribe(samples, options)?)
-            }
-            crate::cli::gpu_fit::GpuSelection::Cpu { notice } => {
-                if let Some(line) = notice {
-                    if !global.quiet {
-                        eprintln!("{line}");
-                    }
-                }
-                Ok(whisper.transcribe(samples, options)?)
-            }
-        }
+        dispatch_transcribe_backend(whisper, samples, options, gpu_selection, global)
     };
     let result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
 
@@ -6880,6 +6899,36 @@ mod folder_output_tests {
         assert!(
             inf_srt.contains("1\n00:00:00,000 --> 00:00:00,000"),
             "{inf_srt}"
+        );
+    }
+
+    /// #228 — `ExplicitGpu` must fail closed when compiled without `realizar-gpu`.
+    #[cfg(not(feature = "realizar-gpu"))]
+    #[test]
+    fn dispatch_explicit_gpu_fails_closed_without_realizar_gpu_feature() {
+        use clap::Parser;
+        let mut cfg = crate::model::ModelConfig::tiny();
+        cfg.n_audio_layer = 1;
+        cfg.n_text_layer = 1;
+        cfg.n_audio_state = 8;
+        cfg.n_text_state = 8;
+        cfg.n_audio_head = 1;
+        cfg.n_text_head = 1;
+        let whisper = WhisperApr::from_config(cfg);
+        let global = Args::try_parse_from(["whisper-apr", "-q", "transcribe", "-f", "x.wav"])
+            .expect("parse args");
+        let err = dispatch_transcribe_backend(
+            whisper,
+            &[],
+            TranscribeOptions::default(),
+            crate::cli::gpu_fit::GpuSelection::ExplicitGpu,
+            &global,
+        )
+        .expect_err("ExplicitGpu must fail closed without realizar-gpu");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("realizar-gpu"),
+            "error must name realizar-gpu feature, got: {msg}"
         );
     }
 }
