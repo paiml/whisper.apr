@@ -62,12 +62,6 @@ impl<C> PrefixKvCache<C> {
             return Ok(Vec::new());
         }
 
-        if tokens.len() > self.max_seen_len {
-            self.max_seen_len = tokens.len();
-            self.entries
-                .retain(|(prefix, _)| prefix.len() + 1 >= tokens.len());
-        }
-
         let (mut cache, start_idx) = match self
             .entries
             .iter()
@@ -79,8 +73,14 @@ impl<C> PrefixKvCache<C> {
         };
 
         let mut logits = Vec::new();
-        for &token in &tokens[start_idx..] {
+        for &token in tokens.iter().skip(start_idx) {
             logits = step(&mut cache, token)?;
+        }
+
+        if tokens.len() > self.max_seen_len {
+            self.max_seen_len = tokens.len();
+            self.entries
+                .retain(|(prefix, _)| prefix.len() + 1 >= tokens.len());
         }
 
         if let Some(slot) = self
@@ -102,6 +102,8 @@ mod tests {
     use super::*;
     use crate::error::WhisperResult;
     use crate::inference::{BeamSearchDecoder, GreedyDecoder};
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
 
     fn stateful_step(history: &mut Vec<u32>, token: u32) -> WhisperResult<Vec<f32>> {
         history.push(token);
