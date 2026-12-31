@@ -127,6 +127,9 @@ pub fn merge_window_tokens(
     sample_rate: usize,
     frame_shift_secs: f32,
 ) -> Vec<TransducerToken> {
+    if !frame_shift_secs.is_finite() || frame_shift_secs <= 0.0 {
+        return Vec::new();
+    }
     let start_secs = window.start_sample as f32 / sample_rate.max(1) as f32;
     let frame_offset = (start_secs / frame_shift_secs).round().max(0.0) as usize;
     let mut out = Vec::with_capacity(local_tokens.len());
@@ -139,8 +142,8 @@ pub fn merge_window_tokens(
         if after_min && before_max {
             out.push(TransducerToken {
                 token_id: tok.token_id,
-                start_frame: tok.start_frame + frame_offset,
-                end_frame: tok.end_frame + frame_offset,
+                start_frame: tok.start_frame.saturating_add(frame_offset),
+                end_frame: tok.end_frame.saturating_add(frame_offset),
                 log_prob: tok.log_prob,
             });
         }
@@ -225,5 +228,24 @@ mod tests {
         assert_eq!(kept1.len(), 1);
         assert_eq!(kept1[0].token_id, 2);
         assert!(kept1[0].start_frame > kept0[0].start_frame);
+    }
+
+    #[test]
+    fn merge_window_tokens_handles_non_positive_frame_shift() {
+        let win = AudioWindowPlan {
+            start_sample: 16_000,
+            end_sample: 32_000,
+            keep_from_secs: 0.0,
+            keep_until_secs: None,
+        };
+        let toks = vec![TransducerToken {
+            token_id: 1,
+            start_frame: 0,
+            end_frame: 1,
+            log_prob: -0.1,
+        }];
+        assert!(merge_window_tokens(&toks, &win, 16_000, 0.0).is_empty());
+        assert!(merge_window_tokens(&toks, &win, 16_000, -0.08).is_empty());
+        assert!(merge_window_tokens(&toks, &win, 16_000, f32::NAN).is_empty());
     }
 }

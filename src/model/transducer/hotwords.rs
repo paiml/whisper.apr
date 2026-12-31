@@ -72,11 +72,8 @@ impl TdtHotwordBooster {
         let mut nodes = vec![TrieNode::default()];
         let mut root_boost_ids = Vec::new();
 
-        for term in terms {
-            let trimmed = term.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+        let (written_terms, _) = parse_hotword_entries(terms);
+        for trimmed in &written_terms {
             let ids = encode_term_greedy(trimmed, &piece_map);
             Self::insert_term(&mut nodes, &mut root_boost_ids, vocab, &ids, blank_id);
         }
@@ -173,8 +170,40 @@ fn encode_term_greedy(term: &str, pieces: &HashMap<&str, u32>) -> Vec<u32> {
     ids
 }
 
-fn is_word_boundary(bytes: &[u8], idx: usize) -> bool {
-    idx == 0 || idx >= bytes.len() || !bytes[idx].is_ascii_alphanumeric()
+/// Split raw hotword entries into written terms (for prefix-trie shallow fusion)
+/// and `(written, spoken)` pairs for exact-phrase pronunciation replacement.
+///
+/// Entries of the form `term = pronunciation` or `term = "pronunciation"` yield
+/// `term` in the hotword list and `(term, pronunciation)` in the replacement list.
+/// Plain entries without `=` yield only the trimmed term.
+#[must_use]
+pub fn parse_hotword_entries(entries: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut terms = Vec::new();
+    let mut replacements = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let written = lhs.trim();
+            let raw_spoken = rhs.trim();
+            let spoken = raw_spoken
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw_spoken)
+                .trim();
+            if !written.is_empty() {
+                terms.push(written.to_string());
+                if !spoken.is_empty() {
+                    replacements.push((written.to_string(), spoken.to_string()));
+                }
+            }
+        } else {
+            terms.push(trimmed.to_string());
+        }
+    }
+    (terms, replacements)
 }
 
 /// Replace explicit `term = pronunciation` spoken phrases on case-insensitive ASCII
@@ -189,20 +218,27 @@ pub fn apply_pronunciation_replacements(text: &str, pairs: &[(String, String)]) 
         }
         let mut next = String::with_capacity(out.len());
         let lower = out.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
         let mut pos = 0_usize;
         while let Some(rel) = lower[pos..].find(&needle) {
             let abs = pos + rel;
             let end = abs + needle.len();
-            let left_ok = abs == 0 || is_word_boundary(bytes, abs - 1);
-            let right_ok = is_word_boundary(bytes, end);
+            let left_ok = out[..abs]
+                .chars()
+                .next_back()
+                .map_or(true, |c| !c.is_alphanumeric());
+            let right_ok = out[end..]
+                .chars()
+                .next()
+                .map_or(true, |c| !c.is_alphanumeric());
             if left_ok && right_ok {
                 next.push_str(&out[pos..abs]);
                 next.push_str(written.trim());
                 pos = end;
             } else {
-                next.push_str(&out[pos..=abs]);
-                pos = abs + 1;
+                let step = out[abs..].chars().next().map_or(0, char::len_utf8);
+                let advance_to = abs + step;
+                next.push_str(&out[pos..advance_to]);
+                pos = advance_to;
             }
         }
         next.push_str(&out[pos..]);
@@ -274,5 +310,60 @@ mod tests {
             apply_pronunciation_replacements("farm dash runner", &pairs),
             "farm dash runner"
         );
+    }
+
+    #[test]
+    fn pronunciation_replacement_handles_multibyte_utf8_without_panic() {
+        let pairs = vec![("E".to_string(), "é".to_string())];
+        assert_eq!(apply_pronunciation_replacements("café", &pairs), "café");
+        assert_eq!(apply_pronunciation_replacements("éx", &pairs), "éx");
+        assert_eq!(apply_pronunciation_replacements("é", &pairs), "E");
+        assert_eq!(
+            apply_pronunciation_replacements("un é bien", &pairs),
+            "un E bien"
+        );
+        assert_eq!(
+            apply_pronunciation_replacements("naïve café éclair", &pairs),
+            "naïve café éclair"
+        );
+
+        let multi = vec![
+            ("Uber".to_string(), "über".to_string()),
+            ("Cafe".to_string(), "café".to_string()),
+        ];
+        assert_eq!(
+            apply_pronunciation_replacements("übermensch und über im café!", &multi),
+            "übermensch und Uber im Cafe!"
+        );
+    }
+
+    #[test]
+    fn parse_hotword_entries_splits_written_and_spoken_pronunciations() {
+        let entries = vec![
+            "  ".to_string(),
+            "trueno".to_string(),
+            "aprender = ah pren der".to_string(),
+            "rm -r = \"r m dash r\"".to_string(),
+            " = orphan".to_string(),
+            "solo = ".to_string(),
+        ];
+        let (terms, pairs) = parse_hotword_entries(&entries);
+        assert_eq!(terms, vec!["trueno", "aprender", "rm -r", "solo"]);
+        assert_eq!(
+            pairs,
+            vec![
+                ("aprender".to_string(), "ah pren der".to_string()),
+                ("rm -r".to_string(), "r m dash r".to_string()),
+            ]
+        );
+
+        // Passing raw "term = pronunciation" into TdtHotwordBooster::from_terms only indexes the written term.
+        let vocab = test_vocab();
+        let booster =
+            TdtHotwordBooster::from_terms(&vocab, &["trueno = true eh no".into()], 2.0, 8);
+        let mut logits = vec![0.0_f32; 9];
+        booster.apply_bias(&mut logits, &[6]);
+        assert!((logits[7] - 2.0).abs() < 1e-6);
+        assert!((logits[8] - 0.0).abs() < 1e-6);
     }
 }
