@@ -281,6 +281,15 @@ impl Tokenizer {
             Self::SentencePiece(t) => t.vocab_size(),
         }
     }
+
+    /// Whether this tokenizer has BPE merge rules (always `true` for SentencePiece).
+    #[must_use]
+    pub fn has_bpe_merges(&self) -> bool {
+        match self {
+            Self::Bpe(t) => t.vocab().num_merges() > 0,
+            Self::SentencePiece(_) => true,
+        }
+    }
 }
 
 #[cfg(test)]
