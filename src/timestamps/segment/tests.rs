@@ -806,3 +806,115 @@ fn punctuation_before_a_space_still_ends_a_sentence() {
     let sentences = split_sentences("Wait... what?\nYes! Done.");
     assert_eq!(sentences, ["Wait...", "what?", "Yes!", "Done."]);
 }
+
+/// #188 — For all three Whisper vocabularies (51864 English-only, 51865 v2,
+/// 51866 large-v3 / turbo), `<|0.00|>` maps to 0.00 s and `<|notimestamps|>`
+/// is never treated as a timestamp.
+#[test]
+fn extract_segments_uses_vocab_timestamp_base_for_all_three_vocabs() {
+    let vocabs = [
+        (
+            "english_only_51864",
+            special_tokens::SpecialTokens::english_only(),
+        ),
+        (
+            "multilingual_v2_51865",
+            special_tokens::SpecialTokens::multilingual(),
+        ),
+        (
+            "multilingual_v3_51866",
+            special_tokens::SpecialTokens::multilingual_v3(),
+        ),
+    ];
+    let decode = |ts: &[u32]| -> Option<String> {
+        if ts == [100] {
+            Some("hello".to_string())
+        } else {
+            None
+        }
+    };
+
+    for (label, specials) in vocabs {
+        let ts0 = specials.timestamp_base;
+        let tokens = vec![specials.sot, ts0, 100, ts0 + 50, specials.eot];
+        assert!(
+            has_timestamps_with_specials(&tokens, &specials),
+            "{label}: <|0.00|> ({ts0}) must be recognized as a timestamp"
+        );
+        let segs = extract_segments_with_specials(&tokens, &specials, decode);
+        assert_eq!(segs.len(), 1, "{label}: expected 1 segment");
+        assert!(
+            (segs[0].start - 0.0).abs() < 1e-6,
+            "{label}: <|0.00|> ({ts0}) must give start=0.00s, got {}",
+            segs[0].start
+        );
+        assert!(
+            (segs[0].end - 1.0).abs() < 1e-6,
+            "{label}: <|1.00|> ({}) must give end=1.00s, got {}",
+            ts0 + 50,
+            segs[0].end
+        );
+        assert_eq!(segs[0].text, "hello", "{label}: text mismatch");
+    }
+}
+
+/// #188 — `<|notimestamps|>` (50362 on en-only, 50363 on v2, 50364 on v3) must
+/// never be treated as a timestamp token.
+#[test]
+fn no_timestamps_token_is_never_treated_as_a_time() {
+    let vocabs = [
+        (
+            "english_only_51864",
+            special_tokens::SpecialTokens::english_only(),
+        ),
+        (
+            "multilingual_v2_51865",
+            special_tokens::SpecialTokens::multilingual(),
+        ),
+        (
+            "multilingual_v3_51866",
+            special_tokens::SpecialTokens::multilingual_v3(),
+        ),
+    ];
+    let decode = |ts: &[u32]| -> Option<String> {
+        if ts == [100] {
+            Some("hello".to_string())
+        } else {
+            None
+        }
+    };
+
+    for (label, specials) in vocabs {
+        let no_ts_only = vec![specials.sot, specials.no_timestamps, 100, specials.eot];
+        assert!(
+            !has_timestamps_with_specials(&no_ts_only, &specials),
+            "{label}: <|notimestamps|> ({}) must not count as a timestamp",
+            specials.no_timestamps
+        );
+        assert!(
+            extract_segments_with_specials(&no_ts_only, &specials, decode).is_empty(),
+            "{label}: sequence with only <|notimestamps|> must yield no timestamped segments"
+        );
+
+        let with_real_ts = vec![
+            specials.sot,
+            specials.no_timestamps,
+            specials.timestamp_base,
+            100,
+            specials.timestamp_base + 50,
+            specials.eot,
+        ];
+        let segs = extract_segments_with_specials(&with_real_ts, &specials, decode);
+        assert_eq!(segs.len(), 1, "{label}: expected 1 segment");
+        assert!(
+            (segs[0].start - 0.0).abs() < 1e-6,
+            "{label}: <|notimestamps|> must be skipped and cue must start at 0.00s, got {}",
+            segs[0].start
+        );
+        assert!(
+            (segs[0].end - 1.0).abs() < 1e-6,
+            "{label}: cue must end at 1.00s, got {}",
+            segs[0].end
+        );
+    }
+}

@@ -281,10 +281,11 @@ fn a_silent_short_tail_ends_the_loop() {
 #[test]
 fn a_decode_without_timestamps_has_no_segments() {
     let decode = |_: &[u32]| Some("words".to_string());
-    assert!(WhisperApr::segments_from_tokens(&[100, 101], decode).is_empty());
-    let ts = crate::tokenizer::special_tokens::TIMESTAMP_BASE;
+    let specials = crate::tokenizer::special_tokens::SpecialTokens::multilingual();
+    assert!(WhisperApr::segments_from_tokens(&[100, 101], &specials, decode).is_empty());
+    let ts = specials.timestamp_base;
     assert_eq!(
-        WhisperApr::segments_from_tokens(&[ts, 100, ts + 50], decode).len(),
+        WhisperApr::segments_from_tokens(&[ts, 100, ts + 50], &specials, decode).len(),
         1
     );
 }
