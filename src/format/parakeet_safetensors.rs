@@ -497,7 +497,7 @@ impl ParakeetVocab {
     }
 
     /// Parse a HuggingFace `tokenizer.json` file (extracting `model.vocab` piece->id map).
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "cli", feature = "converter"))]
     pub fn from_hf_tokenizer_json(json_str: &str) -> Result<Self, &'static str> {
         let root: serde_json::Value =
             serde_json::from_str(json_str).map_err(|_| "invalid tokenizer.json")?;

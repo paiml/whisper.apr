@@ -453,7 +453,7 @@ fn test_vocab_tsv_rejects_blank_interior_lines_and_preserves_crlf() {
     assert!(ParakeetVocab::from_vocab_tsv("<unk>\t0.0\n\n").is_err());
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "cli", feature = "converter"))]
 #[test]
 fn test_parakeet_vocab_from_hf_tokenizer_json() {
     let json = r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"\u2581Hello":1,"\u2581world.":2}}}"#;
