@@ -158,6 +158,12 @@ pub struct WhisperCuda {
     /// WAPR-PERF-019: GPU-resident encoder post-norm beta (final layer norm)
     #[cfg(feature = "cuda")]
     gpu_enc_ln_post_beta: Option<GpuResidentTensor<f32>>,
+    /// Optional Parakeet-TDT runtime (`WAPR-TDT-001`)
+    #[cfg(feature = "cuda")]
+    parakeet: Option<Box<crate::model::transducer::parakeet_runtime::ParakeetTdtModel>>,
+    /// GPU-resident FastConformer encoder for Parakeet-TDT (`WAPR-TDT-001`)
+    #[cfg(feature = "cuda")]
+    parakeet_cuda: Option<crate::model::fastconformer::cuda::FastConformerCuda>,
 }
 
 /// aprender-gpu 0.63.0 multiplies in FP16 by default, and that kernel leaves output
@@ -370,6 +376,41 @@ impl WhisperCuda {
             WhisperError,
         ),
     > {
+        Self::try_new_with_components_and_parakeet(
+            encoder,
+            decoder,
+            config,
+            tokenizer,
+            mel_filters,
+            None,
+            device_ordinal,
+        )
+        .map_err(|(enc, dec, cfg, tok, mel, _, err)| (enc, dec, cfg, tok, mel, err))
+    }
+
+    /// Create a CUDA model with an optional Parakeet-TDT runtime, returning original host
+    /// components intact on failure (#228, #248).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn try_new_with_components_and_parakeet(
+        encoder: Encoder,
+        decoder: Decoder,
+        config: ModelConfig,
+        tokenizer: BpeTokenizer,
+        mel_filters: MelFilterbank,
+        parakeet: Option<Box<crate::model::transducer::parakeet_runtime::ParakeetTdtModel>>,
+        device_ordinal: i32,
+    ) -> Result<
+        Self,
+        (
+            Encoder,
+            Decoder,
+            ModelConfig,
+            BpeTokenizer,
+            MelFilterbank,
+            Option<Box<crate::model::transducer::parakeet_runtime::ParakeetTdtModel>>,
+            WhisperError,
+        ),
+    > {
         if !CudaExecutor::is_available() {
             return Err((
                 encoder,
@@ -377,14 +418,25 @@ impl WhisperCuda {
                 config,
                 tokenizer,
                 mel_filters,
+                parakeet,
                 WhisperError::Inference(
                     "CUDA not available. Install CUDA drivers or use CPU backend.".into(),
                 ),
             ));
         }
 
-        if let Err(err) = require_deterministic_gemm() {
-            return Err((encoder, decoder, config, tokenizer, mel_filters, err));
+        if parakeet.is_none() {
+            if let Err(err) = require_deterministic_gemm() {
+                return Err((
+                    encoder,
+                    decoder,
+                    config,
+                    tokenizer,
+                    mel_filters,
+                    parakeet,
+                    err,
+                ));
+            }
         }
 
         let executor = match CudaExecutor::new(device_ordinal) {
@@ -396,6 +448,7 @@ impl WhisperCuda {
                     config,
                     tokenizer,
                     mel_filters,
+                    parakeet,
                     WhisperError::Inference(format!("CUDA initialization failed: {e}")),
                 ));
             }
@@ -418,6 +471,7 @@ impl WhisperCuda {
             quant_type: None, // f32 for now
         });
 
+        let has_parakeet = parakeet.is_some();
         let mut model = Self {
             encoder,
             decoder,
@@ -458,18 +512,25 @@ impl WhisperCuda {
             gpu_enc_ln_post_gamma: None,
             #[cfg(feature = "cuda")]
             gpu_enc_ln_post_beta: None,
+            #[cfg(feature = "cuda")]
+            parakeet,
+            #[cfg(feature = "cuda")]
+            parakeet_cuda: None,
         };
 
-        // Initialize GPU KV caches for decoder self-attention
-        if let Err(err) = model.init_gpu_kv_cache() {
-            let (enc, dec, cfg, tok, mel) = model.into_components();
-            return Err((enc, dec, cfg, tok, mel, err));
+        // Initialize GPU KV caches for Whisper decoder self-attention (skip for Parakeet-TDT).
+        if !has_parakeet {
+            if let Err(err) = model.init_gpu_kv_cache() {
+                let (enc, dec, cfg, tok, mel, pk) = model.into_components_with_parakeet();
+                return Err((enc, dec, cfg, tok, mel, pk, err));
+            }
         }
 
         Ok(model)
     }
 
     /// Drop GPU resources and return the untouched host model components (#228).
+    #[allow(dead_code)]
     pub(crate) fn into_components(
         self,
     ) -> (Encoder, Decoder, ModelConfig, BpeTokenizer, MelFilterbank) {
@@ -479,6 +540,28 @@ impl WhisperCuda {
             self.config,
             self.tokenizer,
             self.mel_filters,
+        )
+    }
+
+    /// Drop GPU resources and return host components including optional Parakeet runtime.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_components_with_parakeet(
+        self,
+    ) -> (
+        Encoder,
+        Decoder,
+        ModelConfig,
+        BpeTokenizer,
+        MelFilterbank,
+        Option<Box<crate::model::transducer::parakeet_runtime::ParakeetTdtModel>>,
+    ) {
+        (
+            self.encoder,
+            self.decoder,
+            self.config,
+            self.tokenizer,
+            self.mel_filters,
+            self.parakeet,
         )
     }
 
@@ -1976,6 +2059,19 @@ impl WhisperCuda {
 
         let start = std::time::Instant::now();
 
+        if let Some(ref parakeet) = self.parakeet {
+            let ctx = self.executor.context();
+            let mut cuda_enc = parakeet
+                .build_cuda_encoder(ctx)
+                .map_err(WhisperError::Inference)?;
+            parakeet
+                .warmup_cuda_encoder(&mut cuda_enc, ctx)
+                .map_err(WhisperError::Inference)?;
+            self.parakeet_cuda = Some(cuda_enc);
+            self.weights_uploaded = true;
+            return Ok(start.elapsed().as_millis() as u64);
+        }
+
         // Step 1: Upload all weights
         self.upload_encoder_weights_to_gpu()?;
         self.upload_conv_weights_to_gpu()?;
@@ -3276,6 +3372,44 @@ impl WhisperCuda {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
+        #[cfg(feature = "cuda")]
+        if self.parakeet.is_some() {
+            let Self {
+                executor,
+                parakeet,
+                parakeet_cuda,
+                weights_uploaded,
+                ..
+            } = self;
+            let Some(parakeet) = parakeet.as_deref() else {
+                return Err(WhisperError::Inference(
+                    "Parakeet runtime missing in WhisperCuda".into(),
+                ));
+            };
+            let ctx = executor.context();
+            if parakeet_cuda.is_none() {
+                let cuda_enc = parakeet
+                    .build_cuda_encoder(ctx)
+                    .map_err(WhisperError::Inference)?;
+                *parakeet_cuda = Some(cuda_enc);
+                *weights_uploaded = true;
+            }
+            let Some(cuda_enc) = parakeet_cuda.as_mut() else {
+                return Err(WhisperError::Inference(
+                    "Parakeet CUDA encoder initialization failed".into(),
+                ));
+            };
+            return crate::WhisperApr::transcribe_parakeet_with(
+                parakeet,
+                audio,
+                options,
+                |pcm, bias| {
+                    parakeet
+                        .transcribe_pcm_cuda(cuda_enc, ctx, pcm, bias)
+                        .map_err(WhisperError::Inference)
+                },
+            );
+        }
         crate::WhisperApr::transcribe_windows(audio, &options, |window, window_options| {
             self.transcribe_gpu_single_chunk(window, window_options)
         })

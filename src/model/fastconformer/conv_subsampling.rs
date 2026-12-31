@@ -67,6 +67,36 @@ impl LinearLayer {
         })
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) const fn in_dim(&self) -> usize {
+        self.in_dim
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) const fn out_dim(&self) -> usize {
+        self.out_dim
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn to_f16_weights_and_bias(&self) -> (Vec<u16>, Vec<f32>) {
+        match &self.storage {
+            LinearStorage::Int4(block) => {
+                let w = block.dequantize_to_f16();
+                let b = block
+                    .bias_slice()
+                    .map_or_else(|| vec![0.0_f32; self.out_dim], <[f32]>::to_vec);
+                (w, b)
+            }
+            LinearStorage::Fp32 { weight, bias } => {
+                let w = weight
+                    .iter()
+                    .map(|&v| crate::model::transducer::int4_linear::f32_to_f16(v))
+                    .collect();
+                (w, bias.clone())
+            }
+        }
+    }
+
     pub(crate) fn apply(&self, input: &[f32]) -> Vec<f32> {
         match &self.storage {
             #[cfg(feature = "std")]
@@ -285,6 +315,27 @@ impl DwSepConv2dStage {
         Ok((pw_out, out_frames, out_freq))
     }
 
+    #[cfg(feature = "cuda")]
+    fn forward_dw_only(
+        &self,
+        input: &[f32],
+        n_frames: usize,
+        n_freq: usize,
+    ) -> Result<(Vec<f32>, usize, usize), &'static str> {
+        let (out_frames, out_freq) = (n_frames.div_ceil(2), n_freq.div_ceil(2));
+        let cap = out_frames
+            .checked_mul(out_freq)
+            .and_then(|val| val.checked_mul(self.in_channels))
+            .ok_or("dwsep output size overflow")?;
+        let mut dw_out = Vec::with_capacity(cap);
+        for out_t in 0..out_frames {
+            for out_f in 0..out_freq {
+                self.convolve_pixel(input, n_frames, n_freq, out_t, out_f, &mut dw_out);
+            }
+        }
+        Ok((dw_out, out_frames, out_freq))
+    }
+
     fn convolve_pixel(
         &self,
         input: &[f32],
@@ -414,6 +465,53 @@ impl ConvSubsampling8x {
         let out = self.out_proj.apply(&buf_3);
         if !out.iter().all(|val| val.is_finite()) {
             return Err("non-finite subsampling output");
+        }
+        Ok((out, frames_3))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn linear_layers(&self) -> [&LinearLayer; 3] {
+        [&self.stage1.pw_proj, &self.stage2.pw_proj, &self.out_proj]
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn forward_with_linear<F>(
+        &self,
+        mel: &[f32],
+        n_frames: usize,
+        mut linear_fn: F,
+    ) -> Result<(Vec<f32>, usize), String>
+    where
+        F: FnMut(usize, &[f32]) -> Result<Vec<f32>, String>,
+    {
+        let expected = n_frames
+            .checked_mul(self.n_mels)
+            .ok_or_else(|| "mel length overflow".to_string())?;
+        if n_frames == 0 || mel.len() != expected {
+            return Err("mel length must equal n_frames * n_mels with n_frames > 0".to_string());
+        }
+        if !mel.iter().all(|val| val.is_finite()) {
+            return Err("mel input contains non-finite values".to_string());
+        }
+        let (buf_1, frames_1, freq_1) = self
+            .stage0
+            .forward(mel, n_frames, self.n_mels)
+            .map_err(str::to_string)?;
+        let (dw_1, frames_2, freq_2) = self
+            .stage1
+            .forward_dw_only(&buf_1, frames_1, freq_1)
+            .map_err(str::to_string)?;
+        let mut buf_2 = linear_fn(0, &dw_1)?;
+        relu_finite_inplace(&mut buf_2).map_err(str::to_string)?;
+        let (dw_2, frames_3, _freq_3) = self
+            .stage2
+            .forward_dw_only(&buf_2, frames_2, freq_2)
+            .map_err(str::to_string)?;
+        let mut buf_3 = linear_fn(1, &dw_2)?;
+        relu_finite_inplace(&mut buf_3).map_err(str::to_string)?;
+        let out = linear_fn(2, &buf_3)?;
+        if !out.iter().all(|val| val.is_finite()) {
+            return Err("non-finite subsampling output".to_string());
         }
         Ok((out, frames_3))
     }

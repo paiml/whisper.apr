@@ -147,15 +147,32 @@ impl TdtJointNetwork {
         self.num_durations
     }
 
-    fn compute_combined(
-        &self,
-        enc_frame: &[f32],
-        pred_out: &[f32],
-    ) -> Result<Vec<f32>, &'static str> {
-        let enc_hidden = self.enc_proj.matvec(enc_frame)?;
-        let pred_hidden = self.pred_proj.matvec(pred_out)?;
-        let mut combined = Vec::with_capacity(enc_hidden.len());
-        for (&enc_val, &pred_val) in enc_hidden.iter().zip(pred_hidden.iter()) {
+    /// Project an encoder frame (`[d_model] -> [joint_dim]`).
+    ///
+    /// # Errors
+    /// Fails on input length mismatch or non-finite values.
+    pub fn project_encoder(&self, enc_frame: &[f32]) -> Result<Vec<f32>, &'static str> {
+        self.enc_proj.matvec(enc_frame)
+    }
+
+    /// Project a predictor output (`[pred_dim] -> [joint_dim]`).
+    ///
+    /// # Errors
+    /// Fails on input length mismatch or non-finite values.
+    pub fn project_predictor(&self, pred_out: &[f32]) -> Result<Vec<f32>, &'static str> {
+        self.pred_proj.matvec(pred_out)
+    }
+
+    /// Combine projected encoder and predictor hidden vectors via `ReLU(enc_h + pred_h)`.
+    ///
+    /// # Errors
+    /// Fails on length mismatch or non-finite activations.
+    pub fn combine_projected(enc_h: &[f32], pred_h: &[f32]) -> Result<Vec<f32>, &'static str> {
+        if enc_h.len() != pred_h.len() {
+            return Err("joint projected vector length mismatch");
+        }
+        let mut combined = Vec::with_capacity(enc_h.len());
+        for (&enc_val, &pred_val) in enc_h.iter().zip(pred_h.iter()) {
             let sum = enc_val + pred_val;
             if !sum.is_finite() {
                 return Err("non-finite joint hidden activation");
@@ -163,6 +180,45 @@ impl TdtJointNetwork {
             combined.push(if sum > 0.0 { sum } else { 0.0 });
         }
         Ok(combined)
+    }
+
+    /// Compute `out_proj(ReLU(enc_h + pred_h)) + lora_delta` from cached projections.
+    ///
+    /// # Errors
+    /// Fails on dimension mismatch or non-finite values.
+    pub fn forward_projected(
+        &self,
+        enc_h: &[f32],
+        pred_h: &[f32],
+        lora_delta: Option<&[f32]>,
+    ) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
+        let combined = Self::combine_projected(enc_h, pred_h)?;
+        let logits = self.out_proj.matvec(&combined)?;
+        self.split_logits(logits, lora_delta)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) const fn out_proj(&self) -> &Int4LinearBlock {
+        &self.out_proj
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn split_logits_pub(
+        &self,
+        logits: Vec<f32>,
+        delta: Option<&[f32]>,
+    ) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
+        self.split_logits(logits, delta)
+    }
+
+    fn compute_combined(
+        &self,
+        enc_frame: &[f32],
+        pred_out: &[f32],
+    ) -> Result<Vec<f32>, &'static str> {
+        let enc_hidden = self.project_encoder(enc_frame)?;
+        let pred_hidden = self.project_predictor(pred_out)?;
+        Self::combine_projected(&enc_hidden, &pred_hidden)
     }
 
     fn split_logits(

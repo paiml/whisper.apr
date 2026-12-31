@@ -565,9 +565,7 @@ fn run_gpu_transcription(
             // whisper.apr#145: on a shared-memory (Jetson) device, refuse before
             // the upload, naming the memory it needs. Discrete GPUs keep weights in VRAM.
             if crate::cli::gpu_fit::is_shared_memory_device() {
-                let need = crate::cli::gpu_fit::gpu_upload_bytes_needed(
-                    model.config().parameter_count() as u64,
-                );
+                let need = model.gpu_upload_bytes_estimate();
                 if let Some(msg) = crate::cli::gpu_fit::gpu_fit_refusal(
                     need,
                     crate::cli::gpu_fit::available_memory_bytes(),
@@ -600,8 +598,16 @@ fn run_gpu_transcription(
             Ok(())
         },
         |cuda_model| {
-            let (enc, dec, cfg, tok, mel) = cuda_model.into_components();
-            WhisperApr::from_cuda_components(enc, dec, cfg, tok, mel, weights_loaded)
+            let (enc, dec, cfg, tok, mel, pk) = cuda_model.into_components_with_parakeet();
+            WhisperApr::from_cuda_components_with_parakeet(
+                enc,
+                dec,
+                cfg,
+                tok,
+                mel,
+                pk,
+                weights_loaded,
+            )
         },
         |mut cuda_model| {
             cuda_model
