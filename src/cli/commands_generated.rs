@@ -728,7 +728,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     // Load model
     let (whisper, model_load_ms) = load_model_with_timing(&args, global)?;
     timings.model_load_ms = model_load_ms;
-    reject_model_options(&args, &whisper)?;
+    reject_model_options(&args, &terms_entries, &whisper)?;
 
     // Transcribe
     let transcribe_start = Instant::now();

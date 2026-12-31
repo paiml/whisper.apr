@@ -220,7 +220,14 @@ fn refusal_on(model: &crate::WhisperApr, extra: &[&str]) -> Option<String> {
     let crate::cli::args::Command::Transcribe(args) = given.command else {
         panic!("not transcribe")
     };
-    reject_model_options(&args, model)
+    let terms = match args.terms.as_deref() {
+        Some(path) => match super::super::terms_file::load_terms_file(path) {
+            Ok(entries) => entries,
+            Err(e) => return Some(e.to_string()),
+        },
+        None => Vec::new(),
+    };
+    reject_model_options(&args, &terms, model)
         .err()
         .map(|e| e.to_string())
 }
@@ -347,15 +354,21 @@ fn invalid_no_speech_thold_is_refused() {
 
 #[test]
 fn terms_file_guards_moonshine_bpe_merges_and_token_limit() {
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let dir = std::env::temp_dir();
     let pid = std::process::id();
-    let small_path = dir.join(format!("wapr_terms_small_{pid}.txt"));
-    let over_path = dir.join(format!("wapr_terms_over_{pid}.txt"));
-    std::fs::write(&small_path, "# terms\nab\nrm -r = \"r m dash r\"\n").expect("write small");
-    std::fs::write(&over_path, format!("{}\n", "c".repeat(225))).expect("write over");
+    let small_guard = TempFileGuard(dir.join(format!("wapr_terms_small_{pid}.txt")));
+    let over_guard = TempFileGuard(dir.join(format!("wapr_terms_over_{pid}.txt")));
+    std::fs::write(&small_guard.0, "# terms\nab\nrm -r = \"r m dash r\"\n").expect("write small");
+    std::fs::write(&over_guard.0, format!("{}\n", "c".repeat(225))).expect("write over");
 
-    let small_str = small_path.to_string_lossy().into_owned();
-    let over_str = over_path.to_string_lossy().into_owned();
+    let small_str = small_guard.0.to_string_lossy().into_owned();
+    let over_str = over_guard.0.to_string_lossy().into_owned();
 
     // Moonshine refuses --terms
     let moonshine_msg = model_refusal(ModelConfig::moonshine_tiny(), &["--terms", &small_str])
@@ -390,7 +403,4 @@ fn terms_file_guards_moonshine_bpe_merges_and_token_limit() {
         combo_msg.contains("--prompt/--terms") && combo_msg.contains("224"),
         "{combo_msg}"
     );
-
-    let _ = std::fs::remove_file(&small_path);
-    let _ = std::fs::remove_file(&over_path);
 }

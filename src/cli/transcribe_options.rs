@@ -193,9 +193,16 @@ fn reject_overlong_prompt(
 
 /// Refuse options that the loaded model cannot act on.
 ///
+/// `terms` must be the already-loaded `--terms` entries (parsed once before model load)
+/// so model validation and execution inspect the exact same entries without TOCTOU.
+///
 /// # Errors
 /// `InvalidArgument` naming every such option.
-pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) -> CliResult<()> {
+pub(crate) fn reject_model_options(
+    args: &TranscribeArgs,
+    terms: &[super::terms_file::TermEntry],
+    model: &WhisperApr,
+) -> CliResult<()> {
     if model.config().model_family == ModelFamily::Moonshine {
         let refused = moonshine_unread_options(args);
         if refused.is_empty() {
@@ -209,22 +216,18 @@ pub(crate) fn reject_model_options(args: &TranscribeArgs, model: &WhisperApr) ->
         )));
     }
 
-    let terms_entries = args
-        .terms
-        .as_deref()
-        .map(super::terms_file::load_terms_file)
-        .transpose()?;
     let has_prompt = !args.prompt.is_empty();
     let has_hotwords = args.hotwords.iter().any(|h| !h.trim().is_empty());
-    let has_terms = terms_entries.as_ref().is_some_and(|t| !t.is_empty());
+    let has_terms = !terms.is_empty();
 
     if !model.tokenizer().has_bpe_merges() {
         reject_missing_bpe_merges(has_prompt, has_hotwords, has_terms)?;
     }
 
-    let effective_prompt = match &terms_entries {
-        Some(entries) => super::terms_file::merge_terms_into_prompt(&args.prompt, entries),
-        None => args.prompt.clone(),
+    let effective_prompt = if has_terms {
+        super::terms_file::merge_terms_into_prompt(&args.prompt, terms)
+    } else {
+        args.prompt.clone()
     };
     let flag_label = match (has_prompt, has_terms) {
         (true, true) => "--prompt/--terms",
