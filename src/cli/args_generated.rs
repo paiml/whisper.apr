@@ -1262,6 +1262,10 @@ pub struct ScoreArgs {
     /// What the reference is; required with --reference or --set
     #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
+
+    /// Path to a term list (one term per line, '#' comments ignored) to score errors on listed terms
+    #[arg(long, requires = "reference")]
+    pub terms: Option<PathBuf>,
 }
 
 /// Arguments for diagnose command
