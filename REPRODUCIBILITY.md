@@ -14,14 +14,14 @@ following Popperian falsificationism methodology.
 nix develop
 
 # Verify environment
-rustc --version  # Expected: rustc 1.75+
+rustc --version  # Expected: rustc 1.91+
 wasm-pack --version
 ```
 
 ### Option 2: Docker
 
 ```dockerfile
-FROM rust:1.75
+FROM rust:1.91
 
 RUN rustup target add wasm32-unknown-unknown
 RUN cargo install wasm-pack cargo-nextest cargo-llvm-cov

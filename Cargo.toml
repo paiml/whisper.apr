@@ -2,7 +2,7 @@
 name = "whisper-apr"
 version = "0.3.3"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.91"
 # PMAT-158 / issue #54: disable auto-discovery of the 104 ad-hoc debug examples
 # and the 6 benches. They each re-link the lib (~+41s wall) and several benches
 # are broken against the current aprender API, which makes `cargo build

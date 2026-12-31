@@ -43,7 +43,7 @@ Look for issues labeled `good-first-issue` for beginner-friendly tasks:
 
 ### Prerequisites
 
-- Rust 1.75+ with the WASM target
+- Rust 1.91+ with the WASM target
 - (Optional) Nix for reproducible development environment
 
 ### Option 1: Using Nix (Recommended)
@@ -58,7 +58,7 @@ echo "use flake" > .envrc && direnv allow
 
 ### Option 2: Manual Setup
 
-1. Install Rust 1.75+ and the WASM target:
+1. Install Rust 1.91+ and the WASM target:
    ```bash
    rustup target add wasm32-unknown-unknown
    ```

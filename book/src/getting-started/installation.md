@@ -60,7 +60,7 @@ Available features:
 
 ### Prerequisites
 
-- Rust 1.75+ (edition 2021)
+- Rust 1.91+ (edition 2021)
 - wasm-pack (for WASM builds)
 - Node.js 18+ (for running browser tests)
 
