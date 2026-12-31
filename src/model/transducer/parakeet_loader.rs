@@ -92,9 +92,16 @@ impl TensorIndex {
     ) -> Result<LinearWeights, &'static str> {
         let weight_key = format!("{prefix}.weight");
         let bias_key = format!("{prefix}.bias");
+        if matches!(
+            self.map.get(weight_key.as_str()),
+            Some(OwnedTensor::Int4(p)) if p.group_size == 0
+        ) {
+            return Err("invalid INT4 group_size");
+        }
         let is_aligned_int4 = matches!(
             self.map.get(weight_key.as_str()),
-            Some(OwnedTensor::Int4(p)) if in_dim % p.group_size == 0 && in_dim % 2 == 0
+            Some(OwnedTensor::Int4(p))
+                if p.group_size != 0 && in_dim % p.group_size == 0 && in_dim % 2 == 0
         );
         if is_aligned_int4 {
             let Some(OwnedTensor::Int4(packed)) = self.map.remove(weight_key.as_str()) else {
@@ -132,9 +139,16 @@ impl TensorIndex {
         in_dim: usize,
     ) -> Result<Int4LinearBlock, &'static str> {
         let bias = self.take_f32(bias_key)?;
+        if matches!(
+            self.map.get(weight_key),
+            Some(OwnedTensor::Int4(p)) if p.group_size == 0
+        ) {
+            return Err("invalid INT4 group_size");
+        }
         let is_aligned_int4 = matches!(
             self.map.get(weight_key),
-            Some(OwnedTensor::Int4(p)) if in_dim % p.group_size == 0 && in_dim % 2 == 0
+            Some(OwnedTensor::Int4(p))
+                if p.group_size != 0 && in_dim % p.group_size == 0 && in_dim % 2 == 0
         );
         if is_aligned_int4 {
             let Some(OwnedTensor::Int4(packed)) = self.map.remove(weight_key) else {
@@ -431,5 +445,37 @@ mod tests {
         let dst = permute_cf_to_fc_columns(&src, 1, 2, 3).expect("permute");
         // Expected [F=3, C=2]: [c0f0, c1f0, c0f1, c1f1, c0f2, c1f2]
         assert_eq!(dst, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    #[test]
+    fn zero_group_size_int4_tensor_fails_closed_without_panic() {
+        use crate::format::parakeet_apr_io::ParakeetAprMetadata;
+
+        let bundle = ParakeetAprBundle {
+            metadata: ParakeetAprMetadata {
+                arch: "parakeet-tdt-0.6b-v3".into(),
+                license: "CC-BY-4.0".into(),
+                attribution: "test".into(),
+                quant: "int4".into(),
+                num_tensors: 2,
+            },
+            f32_tensors: vec![("layer.bias".into(), vec![4], vec![0.0_f32; 4])],
+            int4_tensors: vec![(
+                "layer.weight".into(),
+                IoInt4Tensor {
+                    shape: vec![4, 4],
+                    group_size: 0,
+                    scales: vec![1.0],
+                    data: vec![0_u8; 8],
+                },
+            )],
+            vocab: Vec::new(),
+        };
+        let (mut idx1, _) = TensorIndex::from_bundle(bundle.clone());
+        assert!(idx1.linear("layer", 4, 4).is_err());
+        let (mut idx2, _) = TensorIndex::from_bundle(bundle);
+        assert!(idx2
+            .int4_linear("layer.weight", "layer.bias", 4, 4)
+            .is_err());
     }
 }
