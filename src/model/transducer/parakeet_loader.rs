@@ -90,11 +90,32 @@ impl<'a> TensorIndex<'a> {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<LinearWeights, &'static str> {
+        let weight_key = format!("{prefix}.weight");
+        let bias_key = format!("{prefix}.bias");
+        if let Some(TensorRef::Int4(packed)) = self.map.get(weight_key.as_str()) {
+            if in_dim % packed.group_size == 0 && in_dim % 2 == 0 {
+                let opt_bias = if self.map.contains_key(bias_key.as_str()) {
+                    Some(self.get_f32(&bias_key)?)
+                } else {
+                    None
+                };
+                let block = Int4LinearBlock::from_packed_flat(
+                    &packed.data,
+                    &packed.scales,
+                    opt_bias,
+                    out_dim,
+                    in_dim,
+                    packed.group_size,
+                )?;
+                return Ok(LinearWeights::from_int4(block));
+            }
+        }
         Ok(LinearWeights {
-            weight: self.get_f32(&format!("{prefix}.weight"))?,
-            bias: self.get_opt_f32(&format!("{prefix}.bias"), out_dim)?,
+            weight: self.get_f32(&weight_key)?,
+            bias: self.get_opt_f32(&bias_key, out_dim)?,
             in_dim,
             out_dim,
+            int4: None,
         })
     }
 
@@ -105,8 +126,20 @@ impl<'a> TensorIndex<'a> {
         out_dim: usize,
         in_dim: usize,
     ) -> Result<Int4LinearBlock, &'static str> {
-        let weight = self.get_f32(weight_key)?;
         let bias = self.get_f32(bias_key)?;
+        if let Some(TensorRef::Int4(packed)) = self.map.get(weight_key) {
+            if in_dim % packed.group_size == 0 && in_dim % 2 == 0 {
+                return Int4LinearBlock::from_packed_flat(
+                    &packed.data,
+                    &packed.scales,
+                    Some(bias),
+                    out_dim,
+                    in_dim,
+                    packed.group_size,
+                );
+            }
+        }
+        let weight = self.get_f32(weight_key)?;
         Int4LinearBlock::from_f32(&weight, Some(&bias), out_dim, in_dim, INT4_GROUP_SIZE)
     }
 }
@@ -176,6 +209,7 @@ fn load_subsampling(
         bias: idx.get_f32(&format!("{p}.linear.bias"))?,
         in_dim: proj_in,
         out_dim: cfg.d_model,
+        int4: None,
     };
     Ok(ConvSubsamplingWeights {
         stage0,

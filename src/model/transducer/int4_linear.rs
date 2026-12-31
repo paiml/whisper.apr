@@ -49,6 +49,118 @@ impl Int4LinearBlock {
         })
     }
 
+    /// Construct directly from pre-packed row-major INT4 nibbles and per-group scales
+    /// (zero FP32 weight dequantization on load).
+    ///
+    /// # Errors
+    /// Fails on zero dims/group size, length mismatch, or non-finite/negative scales or bias.
+    pub fn from_packed(
+        packed_weights: Vec<u8>,
+        scales: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        out_dim: usize,
+        in_dim: usize,
+        group_size: usize,
+    ) -> Result<Self, &'static str> {
+        if out_dim == 0 || in_dim == 0 || group_size == 0 {
+            return Err("out_dim, in_dim, and group_size must be > 0");
+        }
+        let row_bytes = in_dim.div_ceil(2);
+        let groups_per_row = in_dim.div_ceil(group_size);
+        let expected_bytes = out_dim
+            .checked_mul(row_bytes)
+            .ok_or("packed weight size overflow")?;
+        let expected_scales = out_dim
+            .checked_mul(groups_per_row)
+            .ok_or("scale table size overflow")?;
+        if packed_weights.len() != expected_bytes || scales.len() != expected_scales {
+            return Err("packed INT4 weight or scale length mismatch");
+        }
+        if !scales.iter().all(|&sc| sc.is_finite() && sc >= 0.0) {
+            return Err("packed INT4 scales must be finite and >= 0");
+        }
+        if let Some(ref b) = bias {
+            if b.len() != out_dim || b.iter().any(|val| !val.is_finite()) {
+                return Err("invalid or non-finite bias");
+            }
+        }
+        Ok(Self {
+            packed_weights,
+            scales,
+            bias,
+            out_dim,
+            in_dim,
+            group_size,
+        })
+    }
+
+    /// Construct directly from a flat `APR2_TDT` INT4 tensor when `in_dim % group_size == 0`
+    /// (in which case flat nibbles and scales match row-major layout byte-for-byte).
+    ///
+    /// # Errors
+    /// Fails if `in_dim % group_size != 0` or any dimension/length/scale/bias check fails.
+    pub fn from_packed_flat(
+        flat_data: &[u8],
+        flat_scales: &[f32],
+        bias: Option<Vec<f32>>,
+        out_dim: usize,
+        in_dim: usize,
+        group_size: usize,
+    ) -> Result<Self, &'static str> {
+        if group_size == 0 || in_dim % group_size != 0 || in_dim % 2 != 0 {
+            return Err("from_packed_flat requires even in_dim divisible by group_size");
+        }
+        Self::from_packed(
+            flat_data.to_vec(),
+            flat_scales.to_vec(),
+            bias,
+            out_dim,
+            in_dim,
+            group_size,
+        )
+    }
+
+    /// Batch matrix-vector multiply over `[n_rows, in_dim]` -> `[n_rows, out_dim]`
+    /// with zero FP32 weight expansion and optional `rayon` parallelism.
+    #[must_use]
+    pub fn apply_batch(&self, input: &[f32]) -> Vec<f32> {
+        let row_bytes = self.in_dim.div_ceil(2);
+        let groups_per_row = self.in_dim.div_ceil(self.group_size);
+        let n_rows = input.len() / self.in_dim;
+        let compute_row = |out_row: &mut [f32], row: &[f32]| {
+            for (row_idx, dst) in out_row.iter_mut().enumerate() {
+                let b_start = row_idx * row_bytes;
+                let s_start = row_idx * groups_per_row;
+                let row_packed = &self.packed_weights[b_start..b_start + row_bytes];
+                let row_scales = &self.scales[s_start..s_start + groups_per_row];
+                let base = self
+                    .bias
+                    .as_ref()
+                    .and_then(|vec| vec.get(row_idx).copied())
+                    .unwrap_or(0.0);
+                *dst = base + row_dot(row_packed, row_scales, row, self.group_size);
+            }
+        };
+        let mut out = vec![0.0_f32; n_rows * self.out_dim];
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            if n_rows >= 4 {
+                out.par_chunks_exact_mut(self.out_dim)
+                    .zip(input.par_chunks_exact(self.in_dim))
+                    .for_each(|(out_row, row)| compute_row(out_row, row));
+                return out;
+            }
+        }
+        for (out_row, row) in out
+            .chunks_exact_mut(self.out_dim)
+            .zip(input.chunks_exact(self.in_dim))
+        {
+            compute_row(out_row, row);
+        }
+        out
+    }
+
     /// Fused nibble-unpack `W * input (+ bias)` with zero FP32 weight expansion.
     ///
     /// # Errors
@@ -153,6 +265,9 @@ fn pack_row(
 }
 
 fn row_dot(row_packed: &[u8], row_scales: &[f32], input: &[f32], group_size: usize) -> f32 {
+    if group_size == 32 && input.len() % 32 == 0 {
+        return row_dot_g32(row_packed, row_scales, input);
+    }
     let mut total = 0.0_f32;
     for (group_idx, &scale) in row_scales.iter().enumerate() {
         let start = group_idx * group_size;
@@ -166,6 +281,29 @@ fn row_dot(row_packed: &[u8], row_scales: &[f32], input: &[f32], group_size: usi
             group_acc += f32::from(quant) * inp_val;
         }
         total += group_acc * scale;
+    }
+    total
+}
+
+#[inline]
+fn row_dot_g32(row_packed: &[u8], row_scales: &[f32], input: &[f32]) -> f32 {
+    let mut total = 0.0_f32;
+    let mut deq = [0.0_f32; 32];
+    for ((&scale, bytes16), inp32) in row_scales
+        .iter()
+        .zip(row_packed.chunks_exact(16))
+        .zip(input.chunks_exact(32))
+    {
+        if scale == 0.0 {
+            continue;
+        }
+        for (j, &byte) in bytes16.iter().enumerate() {
+            let lo = f32::from((byte & 0x0F) as i8 - NIBBLE_OFFSET);
+            let hi = f32::from((byte >> 4) as i8 - NIBBLE_OFFSET);
+            deq[2 * j] = lo;
+            deq[2 * j + 1] = hi;
+        }
+        total += crate::simd::dot_nalloc(&deq, inp32) * scale;
     }
     total
 }

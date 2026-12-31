@@ -490,8 +490,31 @@ impl WhisperApr {
     ) -> WhisperResult<TranscriptionResult> {
         #[cfg(feature = "std")]
         if let Some(ref parakeet) = self.parakeet {
+            let booster = (!options.hotwords.is_empty())
+                .then(|| {
+                    parakeet.vocab().map(|vocab| {
+                        model::transducer::hotwords::TdtHotwordBooster::from_terms(
+                            vocab,
+                            &options.hotwords,
+                            model::transducer::hotwords::DEFAULT_TDT_HOTWORD_BIAS,
+                            parakeet.decoder_config().blank_id,
+                        )
+                    })
+                })
+                .flatten();
+            let mut hook = |logits: &mut [f32], emitted: &[u32]| {
+                if let Some(ref b) = booster {
+                    b.apply_bias(logits, emitted);
+                }
+            };
+            let bias_opt: Option<model::transducer::HotwordBiasFn<'_>> =
+                if booster.as_ref().is_some_and(|b| !b.is_empty()) {
+                    Some(&mut hook)
+                } else {
+                    None
+                };
             let out = parakeet
-                .transcribe_pcm(audio, None)
+                .transcribe_pcm(audio, bias_opt)
                 .map_err(|e| error::WhisperError::Inference(e.to_string()))?;
             let (text, segments) = parakeet.decode_to_segments(&out);
             let language = options.language.unwrap_or_else(|| "en".to_string());

@@ -10,20 +10,39 @@ pub(crate) fn check_finite(slice: &[f32], msg: &'static str) -> Result<(), &'sta
     }
 }
 
-/// Dense linear projection weights (`[out_dim, in_dim]`) and bias (`[out_dim]`).
+/// Dense linear projection weights (`[out_dim, in_dim]`) and bias (`[out_dim]`),
+/// optionally backed by a packed INT4 block (zero FP32 weight expansion in RAM).
 #[derive(Debug, Clone)]
 pub struct LinearWeights {
-    /// Row-major weight matrix of length `out_dim * in_dim`.
+    /// Row-major weight matrix of length `out_dim * in_dim` (empty when `int4` is `Some`).
     pub weight: Vec<f32>,
-    /// Bias vector of length `out_dim`.
+    /// Bias vector of length `out_dim` (empty when `int4` is `Some`).
     pub bias: Vec<f32>,
     /// Input feature dimension.
     pub in_dim: usize,
     /// Output feature dimension.
     pub out_dim: usize,
+    /// Optional packed INT4 weight block (takes precedence over `weight`/`bias`).
+    #[cfg(feature = "std")]
+    pub int4: Option<crate::model::transducer::int4_linear::Int4LinearBlock>,
 }
 
 impl LinearWeights {
+    /// Construct packed INT4 linear weights with zero FP32 weight allocation.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn from_int4(block: crate::model::transducer::int4_linear::Int4LinearBlock) -> Self {
+        let in_dim = block.in_dim();
+        let out_dim = block.out_dim();
+        Self {
+            weight: Vec::new(),
+            bias: Vec::new(),
+            in_dim,
+            out_dim,
+            int4: Some(block),
+        }
+    }
+
     /// Validate dimensions and finiteness against expected `(exp_in, exp_out)`.
     pub fn validate(&self, exp_in: usize, exp_out: usize) -> Result<(), &'static str> {
         if self.in_dim == 0 || self.out_dim == 0 {
@@ -31,6 +50,13 @@ impl LinearWeights {
         }
         if self.in_dim != exp_in || self.out_dim != exp_out {
             return Err("linear layer dimension mismatch");
+        }
+        #[cfg(feature = "std")]
+        if let Some(ref block) = self.int4 {
+            if block.in_dim() != exp_in || block.out_dim() != exp_out {
+                return Err("packed INT4 linear layer dimension mismatch");
+            }
+            return Ok(());
         }
         let expected = self
             .out_dim

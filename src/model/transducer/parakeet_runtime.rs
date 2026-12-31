@@ -187,13 +187,17 @@ impl ParakeetTdtModel {
 
     /// Run `PCM -> NemoMelExtractor -> bucket -> FastConformer -> TDT greedy decode`.
     ///
+    /// Recordings longer than 30 seconds are automatically split at low-RMS energy
+    /// valleys in `[20s, 30s]` (falling back to 30s windows with 2s overlap and
+    /// midpoint deduplication) to keep attention `O(T)` in recording length.
+    ///
     /// # Errors
     /// Returns an error if `pcm` contains non-finite values, or if mel extraction,
     /// encoder forward pass, predictor step, joint network, or TDT decoding fails.
     pub fn transcribe_pcm(
         &self,
         pcm: &[f32],
-        hotword_bias: Option<HotwordBiasFn<'_>>,
+        mut hotword_bias: Option<HotwordBiasFn<'_>>,
     ) -> Result<ParakeetTranscript, &'static str> {
         if pcm.is_empty() {
             return Ok(ParakeetTranscript {
@@ -206,10 +210,51 @@ impl ParakeetTdtModel {
         if !pcm.iter().all(|val| val.is_finite()) {
             return Err("pcm contains non-finite values");
         }
-        let duration_secs = pcm.len() as f32 / self.mel_config.sample_rate as f32;
+        let sr = self.mel_config.sample_rate;
+        let duration_secs = pcm.len() as f32 / sr as f32;
         if !duration_secs.is_finite() {
             return Err("audio duration is non-finite");
         }
+        let windows = super::windowing::plan_audio_windows(pcm, sr);
+        if windows.len() == 1 {
+            return self.transcribe_single_window(pcm, duration_secs, hotword_bias);
+        }
+        let mut all_tokens = Vec::new();
+        let mut total_enc_frames = 0_usize;
+        let mut total_padded_mel = 0_usize;
+        for win in &windows {
+            let slice = &pcm[win.start_sample..win.end_sample];
+            let win_dur = slice.len() as f32 / sr as f32;
+            let part = match hotword_bias.as_mut() {
+                Some(cb) => {
+                    let mut reborrow = |logits: &mut [f32], emitted: &[u32]| cb(logits, emitted);
+                    self.transcribe_single_window(slice, win_dur, Some(&mut reborrow))?
+                }
+                None => self.transcribe_single_window(slice, win_dur, None)?,
+            };
+            total_enc_frames = total_enc_frames.saturating_add(part.encoder_frames);
+            total_padded_mel = total_padded_mel.saturating_add(part.padded_mel_frames);
+            all_tokens.extend(super::windowing::merge_window_tokens(
+                &part.tokens,
+                win,
+                sr,
+                self.decoder_config.frame_shift_secs,
+            ));
+        }
+        Ok(ParakeetTranscript {
+            tokens: all_tokens,
+            encoder_frames: total_enc_frames,
+            padded_mel_frames: total_padded_mel,
+            duration_secs,
+        })
+    }
+
+    fn transcribe_single_window(
+        &self,
+        pcm: &[f32],
+        duration_secs: f32,
+        hotword_bias: Option<HotwordBiasFn<'_>>,
+    ) -> Result<ParakeetTranscript, &'static str> {
         let (mel_flat, raw_frames) = self.mel_extractor.extract(pcm)?;
         if raw_frames == 0 {
             return Ok(ParakeetTranscript {
