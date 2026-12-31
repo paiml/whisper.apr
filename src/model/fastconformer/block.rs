@@ -577,6 +577,26 @@ impl FastConformerBlock {
         Ok(out)
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn fp16_weight_bytes_and_max(&self) -> (u64, u64) {
+        let sizes = [
+            self.ffn[0].up_proj.fp16_weight_bytes(),
+            self.ffn[0].down_proj.fp16_weight_bytes(),
+            self.attn.qkv_out[0].fp16_weight_bytes(),
+            self.attn.qkv_out[1].fp16_weight_bytes(),
+            self.attn.qkv_out[2].fp16_weight_bytes(),
+            self.attn.pos_proj.fp16_weight_bytes(),
+            self.attn.qkv_out[3].fp16_weight_bytes(),
+            self.conv.pw_in.fp16_weight_bytes(),
+            self.conv.pw_out.fp16_weight_bytes(),
+            self.ffn[1].up_proj.fp16_weight_bytes(),
+            self.ffn[1].down_proj.fp16_weight_bytes(),
+        ];
+        sizes.into_iter().fold((0_u64, 0_u64), |(tot, mx), sz| {
+            (tot.saturating_add(sz), mx.max(sz))
+        })
+    }
+
     #[cfg(feature = "cuda")]
     pub(crate) fn linear_layers(&self) -> [&LinearLayer; 11] {
         [

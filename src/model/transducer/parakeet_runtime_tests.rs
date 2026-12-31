@@ -298,3 +298,33 @@ fn transcribe_pcm_short_inputs_and_zero_duration_termination() {
         max_possible
     );
 }
+
+#[test]
+fn backend_joint_out_error_propagates_instead_of_falling_back() {
+    struct FailingJointBackend;
+    impl super::ParakeetBackend<String> for FailingJointBackend {
+        fn encode(
+            &mut self,
+            encoder: &FastConformerEncoder,
+            mel: &[f32],
+            n_frames: usize,
+        ) -> Result<(Vec<f32>, usize), String> {
+            encoder.forward(mel, n_frames).map_err(str::to_string)
+        }
+
+        fn joint_out(&mut self, _combined: &[f32]) -> Result<Option<Vec<f32>>, String> {
+            Err("simulated cuda joint failure".to_string())
+        }
+    }
+
+    let model = ParakeetTdtModel::tiny_test().expect("tiny test model");
+    let (total_bytes, max_layer_bytes) = model.gpu_fp16_weight_bytes();
+    assert!(total_bytes > 0);
+    assert!(max_layer_bytes > 0 && max_layer_bytes <= total_bytes);
+
+    let pcm = synthetic_pcm(1_600);
+    let err = model
+        .transcribe_pcm_with_backend(&pcm, None, &mut FailingJointBackend)
+        .expect_err("joint_out Err must propagate instead of falling back to CPU");
+    assert_eq!(err, "simulated cuda joint failure");
+}

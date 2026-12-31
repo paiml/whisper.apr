@@ -3005,18 +3005,12 @@ impl WhisperApr {
         self.try_into_cuda(device_ordinal).map_err(|(_, err)| err)
     }
 
-    /// Estimated GPU upload memory in bytes for shared-memory OOM guard (#145).
-    #[cfg(feature = "realizar-gpu")]
+    /// Exact FP16 GPU weight upload size `(total_weight_bytes, max_single_layer_bytes)`
+    /// when backed by a Parakeet-TDT model, or `None` for Whisper/Moonshine models.
+    #[cfg(all(feature = "realizar-gpu", feature = "std"))]
     #[must_use]
-    pub(crate) fn gpu_upload_bytes_estimate(&self) -> u64 {
-        if self.is_parakeet() {
-            // Parakeet-TDT 0.6B v3 FastConformer uploads ~1.18 GiB of FP16 weights + scratch.
-            1_300_000_000
-        } else {
-            (self.config.parameter_count() as u64)
-                .saturating_mul(4)
-                .saturating_mul(2)
-        }
+    pub(crate) fn parakeet_gpu_fp16_weight_bytes(&self) -> Option<(u64, u64)> {
+        self.parakeet.as_ref().map(|p| p.gpu_fp16_weight_bytes())
     }
 
     /// Try to move this model onto CUDA, returning `self` intact on failure (#228).
@@ -3047,35 +3041,64 @@ impl WhisperApr {
         let conv_stem = self.conv_stem;
         let resampler = self.resampler;
         let weights_loaded = self.weights_loaded;
-        cuda::WhisperCuda::try_new_with_components_and_parakeet(
-            self.encoder,
-            self.decoder,
-            self.config,
-            bpe_tokenizer,
-            mel_filters,
-            self.parakeet,
-            device_ordinal,
-        )
-        .map_err(|(encoder, decoder, config, bpe, mel, parakeet, err)| {
-            (
-                Self {
-                    config,
-                    encoder,
-                    decoder,
-                    tokenizer: tokenizer::Tokenizer::Bpe(bpe),
-                    mel_filters: Some(mel),
-                    conv_stem,
-                    resampler,
-                    weights_loaded,
-                    parakeet,
-                },
-                err,
+        #[cfg(feature = "std")]
+        {
+            cuda::WhisperCuda::try_new_with_components_and_parakeet(
+                self.encoder,
+                self.decoder,
+                self.config,
+                bpe_tokenizer,
+                mel_filters,
+                self.parakeet,
+                device_ordinal,
             )
-        })
+            .map_err(|(encoder, decoder, config, bpe, mel, parakeet, err)| {
+                (
+                    Self {
+                        config,
+                        encoder,
+                        decoder,
+                        tokenizer: tokenizer::Tokenizer::Bpe(bpe),
+                        mel_filters: Some(mel),
+                        conv_stem,
+                        resampler,
+                        weights_loaded,
+                        parakeet,
+                    },
+                    err,
+                )
+            })
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cuda::WhisperCuda::try_new_with_components(
+                self.encoder,
+                self.decoder,
+                self.config,
+                bpe_tokenizer,
+                mel_filters,
+                device_ordinal,
+            )
+            .map_err(|(encoder, decoder, config, bpe, mel, err)| {
+                (
+                    Self {
+                        config,
+                        encoder,
+                        decoder,
+                        tokenizer: tokenizer::Tokenizer::Bpe(bpe),
+                        mel_filters: Some(mel),
+                        conv_stem,
+                        resampler,
+                        weights_loaded,
+                    },
+                    err,
+                )
+            })
+        }
     }
 
     /// Reconstruct a CPU `WhisperApr` preserving an optional Parakeet runtime (#228, #248).
-    #[cfg(feature = "realizar-gpu")]
+    #[cfg(all(feature = "realizar-gpu", feature = "std"))]
     pub(crate) fn from_cuda_components_with_parakeet(
         encoder: model::Encoder,
         decoder: model::Decoder,

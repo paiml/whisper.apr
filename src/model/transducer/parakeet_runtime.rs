@@ -251,6 +251,18 @@ impl ParakeetTdtModel {
         Ok(())
     }
 
+    /// Exact FP16 GPU weight upload bytes `(total_weight_bytes, max_single_layer_bytes)`
+    /// across all uploaded FastConformer linear layers and the TDT joint output projection.
+    #[must_use]
+    pub fn gpu_fp16_weight_bytes(&self) -> (u64, u64) {
+        let (enc_total, enc_max) = self.encoder.fp16_weight_bytes_and_max();
+        let joint_bytes = self.joint.out_proj_fp16_weight_bytes();
+        (
+            enc_total.saturating_add(joint_bytes),
+            enc_max.max(joint_bytes),
+        )
+    }
+
     fn transcribe_pcm_with_backend<E, B>(
         &self,
         pcm: &[f32],
@@ -398,7 +410,8 @@ impl ParakeetTdtModel {
         let mut pred_len = 0_usize;
         let mut cached_frame: Option<usize> = None;
         let mut cached_enc_h: Vec<f32> = Vec::new();
-        TdtDecoder::decode_greedy(
+        let mut backend_err: Option<E> = None;
+        let decoded = TdtDecoder::decode_greedy(
             &self.decoder_config,
             encoder_frames,
             |frame, emitted_ids| {
@@ -423,20 +436,23 @@ impl ParakeetTdtModel {
                     cached_enc_h = self.joint.project_encoder(enc_frame)?;
                     cached_frame = Some(frame);
                 }
-                #[cfg(feature = "cuda")]
-                {
-                    let combined = TdtJointNetwork::combine_projected(&cached_enc_h, &pred_h)?;
-                    if let Ok(Some(logits)) = backend.joint_out(&combined) {
-                        return self.joint.split_logits_pub(logits, None);
+                let combined = TdtJointNetwork::combine_projected(&cached_enc_h, &pred_h)?;
+                match backend.joint_out(&combined) {
+                    Ok(Some(logits)) => return self.joint.split_logits_pub(logits, None),
+                    Ok(None) => {}
+                    Err(err) => {
+                        backend_err = Some(err);
+                        return Err("parakeet backend joint_out failed");
                     }
                 }
-                #[cfg(not(feature = "cuda"))]
-                let _ = &mut *backend;
                 self.joint.forward_projected(&cached_enc_h, &pred_h, None)
             },
             hotword_bias,
-        )
-        .map_err(E::from)
+        );
+        match decoded {
+            Ok(tokens) => Ok(tokens),
+            Err(msg) => Err(backend_err.unwrap_or_else(|| E::from(msg))),
+        }
     }
 }
 
@@ -448,7 +464,6 @@ trait ParakeetBackend<E> {
         n_frames: usize,
     ) -> Result<(Vec<f32>, usize), E>;
 
-    #[cfg(feature = "cuda")]
     fn joint_out(&mut self, combined: &[f32]) -> Result<Option<Vec<f32>>, E>;
 }
 
@@ -464,7 +479,6 @@ impl ParakeetBackend<&'static str> for CpuParakeetBackend {
         encoder.forward(mel, n_frames)
     }
 
-    #[cfg(feature = "cuda")]
     fn joint_out(&mut self, _combined: &[f32]) -> Result<Option<Vec<f32>>, &'static str> {
         Ok(None)
     }

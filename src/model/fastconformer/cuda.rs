@@ -22,7 +22,9 @@ struct GpuLinearLayer {
 
 impl GpuLinearLayer {
     fn upload(ctx: &CudaContext, layer: &LinearLayer) -> Result<(Self, usize), String> {
-        let (weights_f16, bias) = layer.to_f16_weights_and_bias();
+        let (weights_f16, bias) = layer
+            .to_f16_weights_and_bias()
+            .map_err(|e| format!("failed to dequantize FastConformer FP16 weight: {e}"))?;
         let weight_f16 = GpuBuffer::from_host(ctx, &weights_f16)
             .map_err(|e| format!("failed to upload FastConformer FP16 weight: {e}"))?;
         let bytes = weight_f16.size_bytes();
@@ -38,7 +40,9 @@ impl GpuLinearLayer {
     }
 
     fn upload_int4(ctx: &CudaContext, block: &Int4LinearBlock) -> Result<(Self, usize), String> {
-        let weights_f16 = block.dequantize_to_f16();
+        let weights_f16 = block
+            .dequantize_to_f16()
+            .map_err(|e| format!("failed to dequantize joint FP16 weight: {e}"))?;
         let bias = block
             .bias_slice()
             .map_or_else(|| vec![0.0_f32; block.out_dim()], <[f32]>::to_vec);
@@ -400,6 +404,8 @@ mod tests {
         let model = crate::model::transducer::parakeet_runtime::ParakeetTdtModel::tiny_test()
             .expect("tiny parakeet model");
         let mut cuda_enc = model.build_cuda_encoder(&ctx).expect("build_cuda_encoder");
+        let (expected_bytes, _max_layer) = model.gpu_fp16_weight_bytes();
+        assert_eq!(cuda_enc.total_weight_bytes() as u64, expected_bytes);
         model
             .warmup_cuda_encoder(&mut cuda_enc, &ctx)
             .expect("warmup_cuda_encoder");

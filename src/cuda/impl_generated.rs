@@ -159,10 +159,10 @@ pub struct WhisperCuda {
     #[cfg(feature = "cuda")]
     gpu_enc_ln_post_beta: Option<GpuResidentTensor<f32>>,
     /// Optional Parakeet-TDT runtime (`WAPR-TDT-001`)
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "std")]
     parakeet: Option<Box<crate::model::transducer::parakeet_runtime::ParakeetTdtModel>>,
     /// GPU-resident FastConformer encoder for Parakeet-TDT (`WAPR-TDT-001`)
-    #[cfg(feature = "cuda")]
+    #[cfg(all(feature = "std", feature = "cuda"))]
     parakeet_cuda: Option<crate::model::fastconformer::cuda::FastConformerCuda>,
 }
 
@@ -425,18 +425,17 @@ impl WhisperCuda {
             ));
         }
 
-        if parakeet.is_none() {
-            if let Err(err) = require_deterministic_gemm() {
-                return Err((
-                    encoder,
-                    decoder,
-                    config,
-                    tokenizer,
-                    mel_filters,
-                    parakeet,
-                    err,
-                ));
-            }
+        #[cfg(feature = "cuda")]
+        if let Err(err) = require_deterministic_gemm() {
+            return Err((
+                encoder,
+                decoder,
+                config,
+                tokenizer,
+                mel_filters,
+                parakeet,
+                err,
+            ));
         }
 
         let executor = match CudaExecutor::new(device_ordinal) {
@@ -512,14 +511,16 @@ impl WhisperCuda {
             gpu_enc_ln_post_gamma: None,
             #[cfg(feature = "cuda")]
             gpu_enc_ln_post_beta: None,
-            #[cfg(feature = "cuda")]
+            #[cfg(feature = "std")]
             parakeet,
-            #[cfg(feature = "cuda")]
+            #[cfg(all(feature = "std", feature = "cuda"))]
             parakeet_cuda: None,
         };
 
-        // Initialize GPU KV caches for Whisper decoder self-attention (skip for Parakeet-TDT).
-        if !has_parakeet {
+        // Initialize GPU KV caches for Whisper decoder self-attention (skip only when
+        // CUDA Parakeet inference is active).
+        let skip_whisper_kv = cfg!(feature = "cuda") && has_parakeet;
+        if !skip_whisper_kv {
             if let Err(err) = model.init_gpu_kv_cache() {
                 let (enc, dec, cfg, tok, mel, pk) = model.into_components_with_parakeet();
                 return Err((enc, dec, cfg, tok, mel, pk, err));
@@ -544,6 +545,7 @@ impl WhisperCuda {
     }
 
     /// Drop GPU resources and return host components including optional Parakeet runtime.
+    #[cfg(feature = "std")]
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_components_with_parakeet(
         self,
@@ -2059,6 +2061,7 @@ impl WhisperCuda {
 
         let start = std::time::Instant::now();
 
+        #[cfg(feature = "std")]
         if let Some(ref parakeet) = self.parakeet {
             let ctx = self.executor.context();
             let mut cuda_enc = parakeet
@@ -3372,7 +3375,7 @@ impl WhisperCuda {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "std", feature = "cuda"))]
         if self.parakeet.is_some() {
             let Self {
                 executor,
@@ -3409,6 +3412,12 @@ impl WhisperCuda {
                         .map_err(WhisperError::Inference)
                 },
             );
+        }
+        #[cfg(all(feature = "std", not(feature = "cuda")))]
+        if self.parakeet.is_some() {
+            return Err(WhisperError::Inference(
+                "Parakeet GPU inference requires the cuda feature".into(),
+            ));
         }
         crate::WhisperApr::transcribe_windows(audio, &options, |window, window_options| {
             self.transcribe_gpu_single_chunk(window, window_options)

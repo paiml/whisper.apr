@@ -67,6 +67,13 @@ impl LinearLayer {
         })
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) const fn fp16_weight_bytes(&self) -> u64 {
+        (self.in_dim as u64)
+            .saturating_mul(self.out_dim as u64)
+            .saturating_mul(2)
+    }
+
     #[cfg(feature = "cuda")]
     pub(crate) const fn in_dim(&self) -> usize {
         self.in_dim
@@ -78,21 +85,21 @@ impl LinearLayer {
     }
 
     #[cfg(feature = "cuda")]
-    pub(crate) fn to_f16_weights_and_bias(&self) -> (Vec<u16>, Vec<f32>) {
+    pub(crate) fn to_f16_weights_and_bias(&self) -> Result<(Vec<u16>, Vec<f32>), &'static str> {
         match &self.storage {
             LinearStorage::Int4(block) => {
-                let w = block.dequantize_to_f16();
+                let w = block.dequantize_to_f16()?;
                 let b = block
                     .bias_slice()
                     .map_or_else(|| vec![0.0_f32; self.out_dim], <[f32]>::to_vec);
-                (w, b)
+                Ok((w, b))
             }
             LinearStorage::Fp32 { weight, bias } => {
                 let w = weight
                     .iter()
                     .map(|&v| crate::model::transducer::int4_linear::f32_to_f16(v))
                     .collect();
-                (w, bias.clone())
+                Ok((w, bias.clone()))
             }
         }
     }
@@ -467,6 +474,18 @@ impl ConvSubsampling8x {
             return Err("non-finite subsampling output");
         }
         Ok((out, frames_3))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn fp16_weight_bytes_and_max(&self) -> (u64, u64) {
+        let sizes = [
+            self.stage1.pw_proj.fp16_weight_bytes(),
+            self.stage2.pw_proj.fp16_weight_bytes(),
+            self.out_proj.fp16_weight_bytes(),
+        ];
+        sizes.into_iter().fold((0_u64, 0_u64), |(tot, mx), sz| {
+            (tot.saturating_add(sz), mx.max(sz))
+        })
     }
 
     #[cfg(feature = "cuda")]

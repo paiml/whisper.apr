@@ -181,6 +181,20 @@ impl FastConformerEncoder {
         self.config
     }
 
+    /// Total FP16 weight bytes and largest single projection size (in bytes) uploaded
+    /// to GPU for this encoder's linear layers.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn fp16_weight_bytes_and_max(&self) -> (u64, u64) {
+        let (mut total, mut max_layer) = self.subsampling.fp16_weight_bytes_and_max();
+        for layer in &self.layers {
+            let (lt, lm) = layer.fp16_weight_bytes_and_max();
+            total = total.saturating_add(lt);
+            max_layer = max_layer.max(lm);
+        }
+        (total, max_layer)
+    }
+
     #[cfg(feature = "cuda")]
     pub(crate) const fn subsampling(&self) -> &ConvSubsampling8x {
         &self.subsampling

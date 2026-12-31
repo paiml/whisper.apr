@@ -197,12 +197,19 @@ impl TdtJointNetwork {
         self.split_logits(logits, lora_delta)
     }
 
+    /// Exact FP16 weight bytes for the joint output projection (`in_dim * out_dim * 2`).
+    #[must_use]
+    pub const fn out_proj_fp16_weight_bytes(&self) -> u64 {
+        (self.out_proj.in_dim() as u64)
+            .saturating_mul(self.out_proj.out_dim() as u64)
+            .saturating_mul(2)
+    }
+
     #[cfg(feature = "cuda")]
     pub(crate) const fn out_proj(&self) -> &Int4LinearBlock {
         &self.out_proj
     }
 
-    #[cfg(feature = "cuda")]
     pub(crate) fn split_logits_pub(
         &self,
         logits: Vec<f32>,

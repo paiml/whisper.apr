@@ -15,9 +15,22 @@
 /// Bytes per FP32 weight.
 const F32_BYTES: u64 = 4;
 
+/// Fixed scratch + cuBLAS workspace headroom for Parakeet-TDT FP16 GPU upload
+/// (32 MiB device+host activation/output scratch + 256 MiB cuBLAS/CUDA context overhead).
+const PARAKEET_SCRATCH_AND_CUBLAS_HEADROOM_BYTES: u64 = 288 * 1024 * 1024;
+
 /// Free memory the GPU upload needs, in bytes: the FP32 weights, twice.
 pub fn gpu_upload_bytes_needed(parameter_count: u64) -> u64 {
     parameter_count.saturating_mul(F32_BYTES).saturating_mul(2)
+}
+
+/// Free memory the Parakeet-TDT FP16 GPU upload needs on a shared-memory device:
+/// all uploaded FP16 weights + peak host staging copy for the largest single layer
+/// + activation/output scratch buffers + cuBLAS workspace/context headroom.
+pub fn parakeet_gpu_upload_bytes_needed(fp16_weight_bytes: u64, max_layer_bytes: u64) -> u64 {
+    fp16_weight_bytes
+        .saturating_add(max_layer_bytes)
+        .saturating_add(PARAKEET_SCRATCH_AND_CUBLAS_HEADROOM_BYTES)
 }
 
 /// True when the device-tree model string names a Jetson. Jetsons are the
@@ -541,5 +554,20 @@ mod tests {
     #[test]
     fn need_is_two_fp32_copies_of_the_parameters() {
         assert_eq!(gpu_upload_bytes_needed(1_000), 8_000);
+    }
+
+    #[test]
+    fn parakeet_upload_bytes_includes_weights_staging_and_cublas_headroom() {
+        let weights = 1_268_000_000_u64;
+        let max_layer = 16_777_216_u64;
+        let need = parakeet_gpu_upload_bytes_needed(weights, max_layer);
+        assert!(
+            need > weights + max_layer + 256 * 1024 * 1024,
+            "need={need} must cover weights + staging + cuBLAS headroom"
+        );
+        assert_eq!(
+            parakeet_gpu_upload_bytes_needed(u64::MAX, max_layer),
+            u64::MAX
+        );
     }
 }

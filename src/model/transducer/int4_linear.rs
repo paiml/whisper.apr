@@ -278,15 +278,32 @@ impl Int4LinearBlock {
     }
 
     /// Dequantize packed INT4 weights into row-major IEEE-754 FP16 bits (`[out_dim, in_dim]`).
-    #[must_use]
-    pub fn dequantize_to_f16(&self) -> Vec<u16> {
+    ///
+    /// # Errors
+    /// Returns an error if dimensions are zero, size overflows, or packed/scale slices do not
+    /// match `(out_dim, in_dim, group_size)`.
+    pub fn dequantize_to_f16(&self) -> Result<Vec<u16>, &'static str> {
+        if self.in_dim == 0 || self.out_dim == 0 || self.group_size == 0 {
+            return Err("invalid zero dimension or group_size in INT4 block");
+        }
+        let total_elems = self
+            .out_dim
+            .checked_mul(self.in_dim)
+            .ok_or("dequantize_to_f16 output size overflow")?;
         let row_bytes = self.in_dim.div_ceil(2);
         let groups_per_row = self.in_dim.div_ceil(self.group_size);
+        let expected_packed = self.out_dim.checked_mul(row_bytes);
+        let expected_scales = self.out_dim.checked_mul(groups_per_row);
+        if expected_packed != Some(self.packed_weights.len())
+            || expected_scales != Some(self.scales.len())
+        {
+            return Err("packed weight or scale slice out of bounds");
+        }
         let in_dim = self.in_dim;
         let group_size = self.group_size;
         let packed = &self.packed_weights;
         let scales = &self.scales;
-        let mut out = vec![0_u16; self.out_dim * in_dim];
+        let mut out = vec![0_u16; total_elems];
 
         let deq_row = |row_idx: usize, dst: &mut [u16]| {
             let row_packed = &packed[row_idx * row_bytes..(row_idx + 1) * row_bytes];
@@ -319,7 +336,7 @@ impl Int4LinearBlock {
                 deq_row(row_idx, dst);
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -339,7 +356,7 @@ pub fn f32_to_f16(val: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7BFF;
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign;
     }
     if unbiased < -14 {
@@ -595,6 +612,12 @@ mod tiled_tests {
         assert_eq!(f32_to_f16(-100_000.0), 0xFBFF);
         assert_eq!(f32_to_f16(65520.0), 0x7BFF);
         assert_eq!(f32_to_f16(2.0_f32.powi(-24)), 0x0001);
+        // Exponent -25: exact 2^-25 is tie between 0 and 2^-24 -> rounds to even (0x0000);
+        // strictly above 2^-25 rounds up to smallest FP16 subnormal (0x0001 / 0x8001).
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-25) * 1.0001), 0x0001);
+        assert_eq!(f32_to_f16(-2.0_f32.powi(-25) * 1.0001), 0x8001);
+        assert_eq!(f32_to_f16(2.0_f32.powi(-26)), 0x0000);
         assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
         assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
         assert_ne!(f32_to_f16(f32::NAN) & 0x03FF, 0);
@@ -628,7 +651,7 @@ mod tiled_tests {
             .expect("from_f32");
         assert_eq!(block.bias_slice(), Some(bias.as_slice()));
 
-        let f16_w = block.dequantize_to_f16();
+        let f16_w = block.dequantize_to_f16().expect("dequantize_to_f16");
         assert_eq!(f16_w.len(), out_dim * in_dim);
 
         let inp: Vec<f32> = (0..in_dim).map(|i| (i as f32 - 32.0) * 0.05).collect();
@@ -641,5 +664,26 @@ mod tiled_tests {
             let diff = (acc - expected[o]).abs();
             assert!(diff < 1e-2, "row={o} diff={diff}");
         }
+
+        // Malformed / zero-dim / truncated blocks must return Err rather than panicking.
+        let zero_in = Int4LinearBlock {
+            packed_weights: Vec::new(),
+            scales: Vec::new(),
+            bias: None,
+            out_dim: 4,
+            in_dim: 0,
+            group_size: 32,
+        };
+        assert!(zero_in.dequantize_to_f16().is_err());
+
+        let truncated = Int4LinearBlock {
+            packed_weights: vec![0; 2],
+            scales: vec![1.0; 2],
+            bias: None,
+            out_dim: 4,
+            in_dim: 32,
+            group_size: 32,
+        };
+        assert!(truncated.dequantize_to_f16().is_err());
     }
 }
