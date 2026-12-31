@@ -278,10 +278,9 @@ bench-wasm: ## Run WASM-specific benchmarks
 	@echo "🌐 Running WASM benchmarks..."
 	cargo bench --bench wasm_simd --all-features --no-fail-fast
 
-bench-pipeline: ## Run pipeline-specific benchmarks (Steps A-L)
-	@echo "📊 Running pipeline benchmarks..."
-	cargo bench --bench pipeline --no-fail-fast
-	cargo bench --bench format_comparison --no-fail-fast
+bench-pipeline: ## Run declared pipeline/CLI benchmarks
+	@echo "📊 Running declared benchmarks (pipeline and format_comparison benches are retired in Cargo.toml)..."
+	cargo bench --bench cli_benchmarks --no-fail-fast
 
 bench-regression: ## Compare against golden trace baselines
 	@echo "📈 Running regression benchmarks..."
