@@ -2697,18 +2697,38 @@ impl WhisperApr {
     /// Returns error if CUDA is not available or device doesn't exist.
     #[cfg(feature = "realizar-gpu")]
     pub fn into_cuda(self, device_ordinal: i32) -> WhisperResult<cuda::WhisperCuda> {
-        let mel_filters = self.mel_filters.ok_or_else(|| {
-            WhisperError::Audio("CUDA requires mel filterbank (Whisper model)".into())
-        })?;
+        self.try_into_cuda(device_ordinal).map_err(|(_, err)| err)
+    }
+
+    /// Try to move this model onto CUDA, returning `self` intact on failure (#228).
+    #[cfg(feature = "realizar-gpu")]
+    pub(crate) fn try_into_cuda(
+        self,
+        device_ordinal: i32,
+    ) -> Result<cuda::WhisperCuda, (Self, WhisperError)> {
+        let Some(mel_filters) = self.mel_filters else {
+            return Err((
+                self,
+                WhisperError::Audio("CUDA requires mel filterbank (Whisper model)".into()),
+            ));
+        };
         let bpe_tokenizer = match self.tokenizer {
             tokenizer::Tokenizer::Bpe(bpe) => bpe,
-            tokenizer::Tokenizer::SentencePiece(_) => {
-                return Err(WhisperError::Model(
-                    "CUDA backend requires Whisper BPE tokenizer".into(),
+            other @ tokenizer::Tokenizer::SentencePiece(_) => {
+                return Err((
+                    Self {
+                        mel_filters: Some(mel_filters),
+                        tokenizer: other,
+                        ..self
+                    },
+                    WhisperError::Model("CUDA backend requires Whisper BPE tokenizer".into()),
                 ));
             }
         };
-        cuda::WhisperCuda::new_with_components(
+        let conv_stem = self.conv_stem;
+        let resampler = self.resampler;
+        let weights_loaded = self.weights_loaded;
+        cuda::WhisperCuda::try_new_with_components(
             self.encoder,
             self.decoder,
             self.config,
@@ -2716,6 +2736,43 @@ impl WhisperApr {
             mel_filters,
             device_ordinal,
         )
+        .map_err(|(encoder, decoder, config, bpe, mel, err)| {
+            (
+                Self {
+                    config,
+                    encoder,
+                    decoder,
+                    tokenizer: tokenizer::Tokenizer::Bpe(bpe),
+                    mel_filters: Some(mel),
+                    conv_stem,
+                    resampler,
+                    weights_loaded,
+                },
+                err,
+            )
+        })
+    }
+
+    /// Reconstruct a CPU `WhisperApr` from `WhisperCuda::into_components` (#228).
+    #[cfg(feature = "realizar-gpu")]
+    pub(crate) fn from_cuda_components(
+        encoder: model::Encoder,
+        decoder: model::Decoder,
+        config: model::ModelConfig,
+        tokenizer: tokenizer::BpeTokenizer,
+        mel_filters: audio::MelFilterbank,
+        weights_loaded: bool,
+    ) -> Self {
+        Self {
+            config,
+            encoder,
+            decoder,
+            tokenizer: tokenizer::Tokenizer::Bpe(tokenizer),
+            mel_filters: Some(mel_filters),
+            conv_stem: None,
+            resampler: None,
+            weights_loaded,
+        }
     }
 
     /// Get conv stem reference (Moonshine models)
