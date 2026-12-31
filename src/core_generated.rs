@@ -439,6 +439,9 @@ impl WhisperApr {
     /// Slack when deciding a re-decoded segment is already on the timeline.
     const SEEK_TOLERANCE_SECS: f32 = 0.05;
 
+    /// Rest under 1.0 s after one closing time mark on the last window is not decoded (#224).
+    const SINGLE_TIMESTAMP_TAIL_SAMPLES: usize = audio::SAMPLE_RATE as usize;
+
     /// Transcribe audio samples
     ///
     /// Automatically handles long audio by chunking with 5-second overlap.
@@ -606,6 +609,8 @@ impl WhisperApr {
 
         // 7. Extract segments with timestamps from generated tokens only
         let segments = self.segments_from_decode(generated);
+        let single_timestamp_ending =
+            crate::decode_stats::single_timestamp_ending(generated, self.config.n_vocab as usize);
 
         // 8. Build result with profiling from BrickProfiler (sovereign tooling)
         #[cfg(feature = "std")]
@@ -727,7 +732,11 @@ impl WhisperApr {
             segments,
             profiling,
         };
-        Ok(DecodedWindow { result, stats })
+        Ok(DecodedWindow {
+            result,
+            stats,
+            single_timestamp_ending,
+        })
     }
 
     /// The audio windows `transcribe_windows` will hand to the encoder.
@@ -916,6 +925,22 @@ impl WhisperApr {
         (kept, seek)
     }
 
+    /// Advance after a timed window: finish the last window on one closing mark with
+    /// under 1.0 s left (#224), otherwise follow `window_advance`.
+    fn next_window_advance(window: usize, covered: f32, last: bool, single: bool) -> usize {
+        let covered = if covered.is_finite() {
+            covered.max(0.0)
+        } else {
+            0.0
+        };
+        let rounded = (covered.round() as usize).min(window);
+        if last && single && window - rounded < Self::SINGLE_TIMESTAMP_TAIL_SAMPLES {
+            window
+        } else {
+            Self::window_advance(window, (covered as usize).min(window))
+        }
+    }
+
     /// Transcribe audio of any length, one encoder window at a time, for
     /// `WhisperApr::transcribe` and `WhisperCuda::transcribe_gpu`. `decode_window`
     /// transcribes one window and returns its segments
@@ -928,6 +953,10 @@ impl WhisperApr {
     ///
     /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
     /// the encoder accepts at most 1500 frames (30 s).
+    ///
+    /// When the final window ends with one closing time mark and under 1.0 s
+    /// (`SINGLE_TIMESTAMP_TAIL_SAMPLES`) remains after it, no further window is
+    /// decoded (#224). Every other case advances as before.
     ///
     /// Contract `timeline_coverage`, FALSIFY-CHUNKGAP-007..012.
     ///
@@ -988,6 +1017,7 @@ impl WhisperApr {
             let time_offset = offset as f32 / sample_rate;
             let decoded = decode_window(window, &window_options)?;
             let measured = DecodedWindow::reported(decoded, time_offset, &window_options);
+            let single = measured.single_timestamp_ending;
             let (decoded, silent) = measured.heard(&window_options);
 
             // Settle this window onto the timeline: drop the audio the earlier
@@ -1002,11 +1032,12 @@ impl WhisperApr {
                 decoded_until = offset as f32 / sample_rate;
                 continue;
             }
+            let last = window_end >= audio.len();
             let (kept, seek) = Self::seek_window_segments(
                 decoded.segments,
                 window_secs,
                 time_offset,
-                window_end >= audio.len(),
+                last,
                 decoded_until,
             );
             all_segments.extend(kept);
@@ -1014,10 +1045,9 @@ impl WhisperApr {
             // Advance to where the timeline now ends, never past what the
             // decode covered. A constant stride here is what dropped 8s and
             // 14s of speech in issue #84.
-            let covered =
-                (((seek - time_offset).max(0.0) * sample_rate) as usize).min(window.len());
+            let covered = (seek - time_offset).max(0.0) * sample_rate;
             decoded_until = seek;
-            offset += Self::window_advance(window.len(), covered);
+            offset += Self::next_window_advance(window.len(), covered, last, single);
         }
 
         let all_segments = inference::chunk_guards::window_sanitize::sanitize_window_segments(
