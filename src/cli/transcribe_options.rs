@@ -50,7 +50,10 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ),
         ("--entropy-thold", args.entropy_thold.is_some()),
         ("--logprob-thold", args.logprob_thold.is_some()),
-        ("--no-speech-thold", args.no_speech_thold.is_some()),
+        (
+            "--no-speech-thold with --beam-size",
+            args.beam_size > 0 && args.no_speech_thold.is_some(),
+        ),
         ("--suppress-regex", !args.suppress_regex.is_empty()),
         ("--grammar", !args.grammar.is_empty()),
         ("--grammar-rule", !args.grammar_rule.is_empty()),
