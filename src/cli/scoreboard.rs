@@ -303,11 +303,21 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
         summary_line(kind, errors, reference.len())
     };
     println!("{line}");
+    if let Some(base) = args.baseline.as_deref() {
+        baseline::check_baseline(
+            base,
+            baseline::BaselineKind::File,
+            kind,
+            wer_percent(errors.total(), reference.len()),
+        )?;
+    }
     Ok(CommandResult::success(line))
 }
 
+mod baseline;
 mod report;
 mod set;
+pub use baseline::{check_baseline, load_baseline, Baseline, BaselineKind};
 pub use set::run_set;
 
 #[cfg(test)]
