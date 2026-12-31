@@ -45,6 +45,7 @@
 //! ```
 
 pub mod apr2;
+pub mod apraudio;
 mod compress;
 pub mod export;
 #[cfg(all(feature = "cli", feature = "converter"))]

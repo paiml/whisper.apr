@@ -22,6 +22,7 @@
 //! ```
 
 mod beam;
+pub mod chunk_cursor;
 pub mod chunk_guards;
 mod greedy;
 mod prefix_cache;
