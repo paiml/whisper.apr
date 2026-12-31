@@ -1399,9 +1399,16 @@ impl WhisperApr {
         let max_tokens = config.n_text_ctx as usize;
 
         // Create KV cache for incremental decoding (O(n) instead of O(n²))
-        // Uses decoder's create_kv_cache() which dispatches GQA vs MHA automatically
+        // Uses decoder's create_kv_cache() which dispatches GQA vs MHA automatically.
+        // For beam search (beam_size > 1), each hypothesis gets its own prefix KV cache (#197)
+        // so sibling hypotheses never overwrite or skip each other's decoder state.
+        let use_beam_cache = matches!(
+            options.strategy,
+            DecodingStrategy::BeamSearch { beam_size, .. } if beam_size > 1
+        );
         let cache = RefCell::new(model_decoder.create_kv_cache());
         let processed_count = RefCell::new(0usize);
+        let beam_cache = RefCell::new(inference::PrefixKvCache::<model::DecoderKVCache>::new());
 
         // Create Whisper token suppressor using realizar's LogitProcessor architecture
         // This provides composable, reusable pre-sampling transforms
@@ -1431,22 +1438,38 @@ impl WhisperApr {
         let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
 
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
-            let seq_len = tokens.len();
-            let already_processed = *processed_count.borrow();
+            let mut logits = if use_beam_cache {
+                beam_cache.borrow_mut().eval(
+                    tokens,
+                    || model_decoder.create_kv_cache(),
+                    |hyp_cache, token| {
+                        model_decoder.forward_one_with_scratch(
+                            token,
+                            audio_features,
+                            hyp_cache,
+                            &mut scratch.borrow_mut(),
+                        )
+                    },
+                )?
+            } else {
+                let seq_len = tokens.len();
+                let already_processed = *processed_count.borrow();
 
-            // Process only the tokens we haven't seen yet
-            let mut logits = vec![f32::NEG_INFINITY; n_vocab];
+                // Process only the tokens we haven't seen yet
+                let mut single_logits = vec![f32::NEG_INFINITY; n_vocab];
 
-            for &token in tokens.iter().take(seq_len).skip(already_processed) {
-                logits = model_decoder.forward_one_with_scratch(
-                    token,
-                    audio_features,
-                    &mut cache.borrow_mut(),
-                    &mut scratch.borrow_mut(),
-                )?;
-            }
+                for &token in tokens.iter().take(seq_len).skip(already_processed) {
+                    single_logits = model_decoder.forward_one_with_scratch(
+                        token,
+                        audio_features,
+                        &mut cache.borrow_mut(),
+                        &mut scratch.borrow_mut(),
+                    )?;
+                }
 
-            *processed_count.borrow_mut() = seq_len;
+                *processed_count.borrow_mut() = seq_len;
+                single_logits
+            };
 
             // Apply Whisper-specific token suppression via LogitProcessor
             // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
@@ -6909,6 +6932,75 @@ mod tests {
         // 5 second overlap = 10-15 words of context
         let expected_overlap_words = overlap_seconds * 2.5;
         assert!(expected_overlap_words >= 10.0);
+    }
+
+    /// #197 — Real `model::Decoder` parity: interleaved beam hypotheses using
+    /// `PrefixKvCache<model::DecoderKVCache>` produce bit-for-bit identical logits
+    /// to decoding each hypothesis alone with a fresh `DecoderKVCache`.
+    #[test]
+    fn beam_prefix_kv_cache_matches_standalone_decoder_logits_bit_exact() {
+        let mut cfg = model::ModelConfig::tiny();
+        cfg.n_vocab = 64;
+        cfg.n_audio_layer = 1;
+        cfg.n_text_layer = 1;
+        cfg.n_audio_state = 8;
+        cfg.n_text_state = 8;
+        cfg.n_audio_head = 1;
+        cfg.n_text_head = 1;
+        cfg.n_text_ctx = 16;
+
+        let mut decoder = model::Decoder::new(&cfg);
+        for (i, v) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *v = ((i % 13) as f32 - 6.0) * 0.05;
+        }
+        decoder.finalize_weights();
+
+        let audio_features: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let mut beam_cache = inference::PrefixKvCache::<model::DecoderKVCache>::new();
+        let mut scratch = decoder.create_decoder_scratch();
+
+        // Interleave two hypotheses in beam-search step order (including rank flip at step 2)
+        let interleaved: &[&[u32]] = &[&[1], &[1, 10], &[1, 20], &[1, 20, 21], &[1, 10, 11]];
+        for &seq in interleaved {
+            let beam_logits = beam_cache
+                .eval(
+                    seq,
+                    || decoder.create_kv_cache(),
+                    |hyp_cache, tok| {
+                        decoder.forward_one_with_scratch(
+                            tok,
+                            &audio_features,
+                            hyp_cache,
+                            &mut scratch,
+                        )
+                    },
+                )
+                .expect("beam forward_one");
+
+            // Decode the exact same sequence alone with a fresh cache
+            let mut alone_cache = decoder.create_kv_cache();
+            let mut alone_scratch = decoder.create_decoder_scratch();
+            let mut alone_logits = Vec::new();
+            for &tok in seq {
+                alone_logits = decoder
+                    .forward_one_with_scratch(
+                        tok,
+                        &audio_features,
+                        &mut alone_cache,
+                        &mut alone_scratch,
+                    )
+                    .expect("alone forward_one");
+            }
+
+            assert_eq!(
+                beam_logits, alone_logits,
+                "interleaved beam logits diverged from standalone logits for seq {seq:?}"
+            );
+            assert!(
+                beam_logits.iter().all(|v| v.is_finite()),
+                "logits must all be finite for seq {seq:?}"
+            );
+        }
     }
 
     // =========================================================================
