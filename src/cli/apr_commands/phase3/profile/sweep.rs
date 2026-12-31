@@ -11,8 +11,6 @@
 //! Runs transcription at each thread count and reports speedup, efficiency,
 //! and Amdahl serial fraction. Computes `s` from `T(N) = T(1) * (s + (1-s)/N)`.
 
-use std::fs;
-
 use super::super::super::super::apr_args::AprProfileArgs;
 use super::super::super::super::commands::{CliError, CliResult, CommandResult};
 use super::super::emit_output;
@@ -240,7 +238,7 @@ pub(super) fn run_sweep_threads(
     );
     if let Some(out_str) = output {
         if let Some(ref out) = args.output {
-            fs::write(out, &out_str)
+            crate::cli::fs_io::write_bytes(out, &out_str)
                 .map_err(|e| CliError::InvalidArgument(format!("Write: {e}")))?;
         } else {
             println!("{out_str}");

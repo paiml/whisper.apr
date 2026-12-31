@@ -22,7 +22,6 @@
 //! - `usefulsensors/moonshine-tiny` → moonshine-tiny.apr
 //! - `usefulsensors/moonshine-base` → moonshine-base.apr
 
-use std::fs;
 use std::path::PathBuf;
 
 use super::args::ModelSize;
@@ -126,7 +125,7 @@ fn download_model(size: ModelSize, verbose: bool) -> ModelLoaderResult<PathBuf> 
 
     // Ensure cache directory exists
     if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::cli::fs_io::create_dir_all(parent)?;
     }
 
     let api = Api::new().map_err(|e| ModelLoaderError::Download(e.to_string()))?;
@@ -241,7 +240,7 @@ fn convert_safetensors_to_apr(
     }
 
     // Read safetensors file
-    let data = fs::read(safetensors_path)?;
+    let data = crate::cli::fs_io::read_bytes(safetensors_path)?;
     let tensors =
         SafeTensors::deserialize(&data).map_err(|e| ModelLoaderError::Download(e.to_string()))?;
 
@@ -316,7 +315,7 @@ fn convert_safetensors_to_apr(
     let apr_data = writer
         .write()
         .map_err(|e| ModelLoaderError::Download(format!("Failed to write APR: {e}")))?;
-    fs::write(apr_path, apr_data)?;
+    crate::cli::fs_io::write_bytes(apr_path, apr_data)?;
 
     if verbose {
         eprintln!("[INFO] Saved model to: {}", apr_path.display());
@@ -346,7 +345,7 @@ fn convert_moonshine_safetensors_to_apr(
         eprintln!("[INFO] Converting Moonshine SafeTensors to .apr format...");
     }
 
-    let data = fs::read(safetensors_path)?;
+    let data = crate::cli::fs_io::read_bytes(safetensors_path)?;
     let tensors =
         SafeTensors::deserialize(&data).map_err(|e| ModelLoaderError::Download(e.to_string()))?;
 
@@ -380,7 +379,7 @@ fn convert_moonshine_safetensors_to_apr(
     let apr_data = writer
         .write()
         .map_err(|e| ModelLoaderError::Download(format!("Failed to write APR: {e}")))?;
-    fs::write(apr_path, apr_data)?;
+    crate::cli::fs_io::write_bytes(apr_path, apr_data)?;
 
     if verbose {
         eprintln!("[INFO] Saved Moonshine model to: {}", apr_path.display());
@@ -462,7 +461,7 @@ fn load_moonshine_vocabulary(
 ) -> ModelLoaderResult<crate::tokenizer::Vocabulary> {
     use std::collections::HashMap;
 
-    let json_str = fs::read_to_string(tokenizer_path)?;
+    let json_str = crate::cli::fs_io::read_to_string(tokenizer_path)?;
     let json: serde_json::Value =
         serde_json::from_str(&json_str).map_err(|e| ModelLoaderError::Download(e.to_string()))?;
 
@@ -558,7 +557,7 @@ fn load_vocabulary_from_json(
     use std::collections::HashMap;
 
     // Read and parse vocab.json
-    let vocab_json = fs::read_to_string(vocab_path)?;
+    let vocab_json = crate::cli::fs_io::read_to_string(vocab_path)?;
     let token_map: HashMap<String, u32> =
         serde_json::from_str(&vocab_json).map_err(|e| ModelLoaderError::Download(e.to_string()))?;
 
@@ -699,7 +698,7 @@ fn load_mel_filters_from_preprocessor(
     verbose: bool,
 ) -> ModelLoaderResult<crate::format::MelFilterbankData> {
     // Read and parse preprocessor_config.json
-    let json_str = fs::read_to_string(preprocessor_path)?;
+    let json_str = crate::cli::fs_io::read_to_string(preprocessor_path)?;
     let config: serde_json::Value =
         serde_json::from_str(&json_str).map_err(|e| ModelLoaderError::Download(e.to_string()))?;
 
@@ -744,11 +743,21 @@ const GGUF_MAGIC: u32 = 0x4655_4747;
 /// into userspace memory. The OS pages in data on demand from the page cache,
 /// matching whisper.cpp's mmap-based loading strategy.
 fn load_model_from_path(path: &std::path::Path) -> ModelLoaderResult<WhisperApr> {
-    let file = fs::File::open(path)?;
+    let file = crate::cli::fs_io::open_file(path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| crate::cli::fs_io::with_path(path, &e))?;
+    if meta.is_dir() {
+        return Err(ModelLoaderError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: is a directory", path.display()),
+        )));
+    }
 
     // SAFETY: The file is opened read-only and not modified during the lifetime
     // of the mmap. The mmap is used only within this function scope.
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    let mmap =
+        unsafe { memmap2::Mmap::map(&file).map_err(|e| crate::cli::fs_io::with_path(path, &e))? };
     let bytes: &[u8] = &mmap;
 
     // Check for GGUF magic in first 4 bytes
@@ -918,6 +927,24 @@ mod tests {
             base_path.ends_with("moonshine-base.apr"),
             "Path should end with moonshine-base.apr: {}",
             base_path.display()
+        );
+    }
+
+    #[test]
+    fn load_model_from_path_directory_names_path() {
+        let dir =
+            std::env::temp_dir().join(format!("whisper_apr_model_dir_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let err = load_model_from_path(&dir).expect_err("directory must fail model load");
+        let _ = std::fs::remove_dir(&dir);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&dir.display().to_string()),
+            "expected error to name directory path, got: {msg}"
+        );
+        assert!(
+            msg.contains("is a directory"),
+            "expected error to explain directory rejection, got: {msg}"
         );
     }
 }

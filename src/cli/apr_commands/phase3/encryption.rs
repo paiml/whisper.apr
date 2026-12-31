@@ -37,7 +37,7 @@ pub(in super::super) fn run_encrypt(
 
         let password = require_password(args.password.as_deref())?;
 
-        let model_data = fs::read(&args.file)
+        let model_data = crate::cli::fs_io::read_bytes(&args.file)
             .map_err(|e| CliError::InvalidArgument(format!("Failed to read model: {e}")))?;
 
         let mut salt = [0u8; 16];
@@ -63,7 +63,7 @@ pub(in super::super) fn run_encrypt(
         output.extend_from_slice(&nonce_bytes);
         output.extend_from_slice(&ciphertext);
 
-        fs::write(&args.output, &output).map_err(|e| {
+        crate::cli::fs_io::write_bytes(&args.output, &output).map_err(|e| {
             CliError::InvalidArgument(format!("Failed to write encrypted model: {e}"))
         })?;
 
@@ -109,7 +109,7 @@ pub(in super::super) fn run_decrypt(
 
         let password = require_password(args.password.as_deref())?;
 
-        let content = fs::read(&args.file).map_err(|e| {
+        let content = crate::cli::fs_io::read_bytes(&args.file).map_err(|e| {
             CliError::InvalidArgument(format!("Failed to read encrypted file: {e}"))
         })?;
 
@@ -152,7 +152,7 @@ pub(in super::super) fn run_decrypt(
             )
         })?;
 
-        fs::write(&args.output, &plaintext).map_err(|e| {
+        crate::cli::fs_io::write_bytes(&args.output, &plaintext).map_err(|e| {
             CliError::InvalidArgument(format!("Failed to write decrypted model: {e}"))
         })?;
 
