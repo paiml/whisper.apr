@@ -4,13 +4,14 @@
 // Re-import crate modules for use in this module
 #[cfg(feature = "realizar-gpu")]
 use crate::cuda;
+use crate::decode_stats::{DecodedWindow, StatsRecorder, WindowStats};
 use crate::{
     audio, detection, error, format, inference, model, progress, timestamps, tokenizer, vad,
 };
 use aprender::format::AprV2DequantExt;
 pub use error::{WhisperError, WhisperResult};
 /// Log of the sum of exponentials, computed without overflow. `-inf` when empty or all masked.
-fn log_sum_exp(xs: &[f32]) -> f32 {
+pub(crate) fn log_sum_exp(xs: &[f32]) -> f32 {
     let max = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max.is_finite() {
         return max;
@@ -88,9 +89,11 @@ pub enum Task {
 /// Options for transcription
 #[derive(Debug, Clone, Default)]
 pub struct TranscribeOptions {
-    /// Language code (e.g., "en", "es") or "auto" for detection
+    /// Language code (e.g., "en", "es") or "auto" for detection.
+    /// On a Moonshine model this is not refused; it has no effect and only labels the result.
     pub language: Option<String>,
-    /// Task type (transcribe or translate)
+    /// Task type (transcribe or translate).
+    /// On a Moonshine model this is not refused and has no effect.
     pub task: Task,
     /// Decoding strategy
     pub strategy: DecodingStrategy,
@@ -100,6 +103,7 @@ pub struct TranscribeOptions {
     pub profile: bool,
     /// Initial prompt text to condition the decoder (WAPR-173).
     /// Guides vocabulary and style. Tokenized and prepended to decoder input.
+    /// On a Moonshine model this is not refused and has no effect.
     pub prompt: Option<String>,
     /// Hotwords to boost during decoding (WAPR-170).
     /// Each string is tokenized and biased positively in the logit space.
@@ -108,6 +112,10 @@ pub struct TranscribeOptions {
     /// occurrence) and the trigram block (-10 on a completed trigram).
     /// Off by default (#107): the reference decoder applies neither.
     pub repetition_penalty: bool,
+    /// No-speech probability above which a window of low average log
+    /// probability is dropped (#187); `None` means 0.6. Greedy and sampling only.
+    /// A Moonshine model has no `<|nospeech|>` token, so the value has no effect there.
+    pub no_speech_thold: Option<f32>,
 }
 
 /// A timestamped segment of transcription
@@ -476,7 +484,7 @@ impl WhisperApr {
         &self,
         audio: &[f32],
         options: TranscribeOptions,
-    ) -> WhisperResult<TranscriptionResult> {
+    ) -> WhisperResult<DecodedWindow> {
         #[cfg(feature = "std")]
         let start_total = if options.profile {
             Some(std::time::Instant::now())
@@ -586,7 +594,7 @@ impl WhisperApr {
         // 5. Decode tokens
         #[cfg(feature = "std")]
         let start_dec = start_total.map(|_| std::time::Instant::now());
-        let tokens = self.decode(&audio_features, &initial_tokens, &options)?;
+        let (tokens, stats) = self.decode(&audio_features, &initial_tokens, &options)?;
         #[cfg(feature = "std")]
         let dec_ms = start_dec.map(|s| s.elapsed().as_secs_f64() * 1000.0);
 
@@ -713,12 +721,13 @@ impl WhisperApr {
         #[cfg(not(feature = "std"))]
         let profiling = None;
 
-        Ok(TranscriptionResult {
+        let result = TranscriptionResult {
             text,
             language,
             segments,
             profiling,
-        })
+        };
+        Ok(DecodedWindow { result, stats })
     }
 
     /// The audio windows `transcribe_windows` will hand to the encoder.
@@ -927,16 +936,18 @@ impl WhisperApr {
         "whisper-chunk-advance-v1",
         equation = "timeline_coverage"
     )]
-    pub(crate) fn transcribe_windows(
+    pub(crate) fn transcribe_windows<W: Into<DecodedWindow>>(
         audio: &[f32],
         options: &TranscribeOptions,
-        mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<TranscriptionResult>,
+        mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
     ) -> WhisperResult<TranscriptionResult> {
+        let _ = crate::decode_stats::validate_no_speech_thold(options.no_speech_thold)?;
         // Audio that fits one window is decoded as it is. The decoder can still
         // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
         // The text stays as the model wrote it unless bounding drops a cue.
         if audio.len() <= Self::CHUNK_SAMPLES {
-            let mut decoded = decode_window(audio, options)?;
+            let window = DecodedWindow::reported(decode_window(audio, options)?, 0.0, options);
+            let (mut decoded, _) = window.heard(options);
             let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
             let timed_cues = decoded.segments.len();
             decoded.segments = if decoded.segments.is_empty() {
@@ -973,16 +984,18 @@ impl WhisperApr {
                 break;
             }
 
+            let time_offset = offset as f32 / sample_rate;
             let decoded = decode_window(window, &window_options)?;
+            let measured = DecodedWindow::reported(decoded, time_offset, &window_options);
+            let (decoded, silent) = measured.heard(&window_options);
 
             // Settle this window onto the timeline: drop the audio the earlier
             // windows already emitted (the overlap), and hand a segment cut at
             // the window edge to the next window.
-            let time_offset = offset as f32 / sample_rate;
             let window_secs = window.len() as f32 / sample_rate;
-            if decoded.segments.is_empty() && !decoded.text.trim().is_empty() {
-                // No timestamps, so no cue boundary to start again from: the whole
-                // window is taken, and the next one starts where it ended.
+            if decoded.segments.is_empty() && (silent || !decoded.text.trim().is_empty()) {
+                // No timestamps or no speech, so no cue boundary to start again from:
+                // the whole window is taken, and the next one starts where it ended.
                 all_segments.extend(Self::untimed_cues(&decoded.text, window_secs, time_offset));
                 offset = window_end;
                 decoded_until = offset as f32 / sample_rate;
@@ -1409,7 +1422,7 @@ impl WhisperApr {
         audio_features: &[f32],
         initial_tokens: &[u32],
         options: &TranscribeOptions,
-    ) -> WhisperResult<Vec<u32>> {
+    ) -> WhisperResult<(Vec<u32>, WindowStats)> {
         Self::decode_features(
             &self.decoder,
             &self.config,
@@ -1431,7 +1444,7 @@ impl WhisperApr {
         audio_features: &[f32],
         initial_tokens: &[u32],
         options: &TranscribeOptions,
-    ) -> WhisperResult<Vec<u32>> {
+    ) -> WhisperResult<(Vec<u32>, WindowStats)> {
         use std::cell::RefCell;
 
         let n_vocab = config.n_vocab as usize;
@@ -1489,6 +1502,10 @@ impl WhisperApr {
         // Pre-allocate decoder scratch buffers (PMAT-014 O1)
         let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
 
+        // No-speech probability and average log probability (#187).
+        let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
+        let recorder = RefCell::new(StatsRecorder::new(n_vocab));
+
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
             let mut logits = match &mut *cache_state.borrow_mut() {
                 DecodeCacheState::Beam(beam_cache) => {
@@ -1512,6 +1529,9 @@ impl WhisperApr {
                 DecodeCacheState::Single { cache, processed } => {
                     let seq_len = tokens.len();
                     let already_processed = *processed;
+                    recorder
+                        .borrow_mut()
+                        .chose_last(tokens, initial_tokens.len());
 
                     // Process only the tokens we haven't seen yet
                     let mut single_logits = vec![f32::NEG_INFINITY; n_vocab];
@@ -1523,6 +1543,7 @@ impl WhisperApr {
                             cache,
                             &mut scratch.borrow_mut(),
                         )?;
+                        recorder.borrow_mut().fed(token, &single_logits);
                     }
 
                     *processed = seq_len;
@@ -1558,12 +1579,15 @@ impl WhisperApr {
                 n_vocab,
                 options.repetition_penalty,
             );
+            if !beam {
+                recorder.borrow_mut().offered(&logits, tokens.len());
+            }
 
             Ok(logits)
         };
 
         // Choose decoding strategy
-        match options.strategy {
+        let tokens = match options.strategy {
             DecodingStrategy::Greedy => {
                 let decoder = inference::GreedyDecoder::new(max_tokens);
                 decoder.decode(logits_fn, initial_tokens, eot)
@@ -1584,7 +1608,12 @@ impl WhisperApr {
                     inference::GreedyDecoder::new(max_tokens).with_temperature(temperature);
                 decoder.decode(logits_fn, initial_tokens, eot)
             }
-        }
+        }?;
+
+        let mut recorder = recorder.into_inner();
+        recorder.chose_last(&tokens, initial_tokens.len());
+        let stats = recorder.stats(beam);
+        Ok((tokens, stats))
     }
 
     /// Apply n-gram repetition suppression to logits
@@ -3008,7 +3037,7 @@ impl WhisperApr {
             let initial_tokens = self.get_initial_tokens(&language, options.task);
 
             // Decode
-            let tokens = self.decode(&audio_features, &initial_tokens, &options)?;
+            let (tokens, _) = self.decode(&audio_features, &initial_tokens, &options)?;
 
             // Extract segments
             let segments = self.segments_from_decode(&tokens);
@@ -3083,7 +3112,7 @@ impl WhisperApr {
         // Decode each encoder output
         for features in &encoder_outputs {
             let initial_tokens = self.get_initial_tokens(&language, options.task);
-            let tokens = self.decode(features, &initial_tokens, &options)?;
+            let (tokens, _) = self.decode(features, &initial_tokens, &options)?;
 
             let segments = self.segments_from_decode(&tokens);
 
@@ -5767,6 +5796,7 @@ mod tests {
             prompt: Some("domain-specific prompt".into()),
             hotwords: vec!["hotword1".into(), "hotword2".into()],
             repetition_penalty: true,
+            no_speech_thold: None,
         };
 
         assert_eq!(options.language, Some("fr".to_string()));
@@ -7174,8 +7204,9 @@ mod tests {
         )
         .expect("decode_features beam search");
         assert!(
-            out.starts_with(&init) && out.len() > init.len(),
-            "expected beam decode output starting with SOT prefix, got {out:?}"
+            out.0.starts_with(&init) && out.0.len() > init.len(),
+            "expected beam decode output starting with SOT prefix, got {:?}",
+            out.0
         );
     }
 

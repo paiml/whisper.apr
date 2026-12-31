@@ -150,6 +150,8 @@ pub mod tui;
 
 pub use error::{WhisperError, WhisperResult};
 
+mod decode_stats;
+
 /// Core types and implementations
 #[allow(clippy::all)]
 mod core_generated;

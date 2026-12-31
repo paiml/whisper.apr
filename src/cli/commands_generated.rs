@@ -42,7 +42,7 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_unread_options, select_range, transcribe_range,
+    message_flags, reject_model_options, reject_unread_options, select_range, transcribe_range,
 };
 
 /// CLI error type
@@ -316,6 +316,7 @@ fn build_transcribe_options(args: &TranscribeArgs, _verbose: bool) -> Transcribe
             .cloned()
             .collect(),
         repetition_penalty: args.repetition_penalty,
+        no_speech_thold: args.no_speech_thold,
         ..Default::default()
     }
 }
@@ -720,6 +721,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     // Load model
     let (whisper, model_load_ms) = load_model_with_timing(&args, global)?;
     timings.model_load_ms = model_load_ms;
+    reject_model_options(&args, &whisper)?;
 
     // Transcribe
     let transcribe_start = Instant::now();
@@ -2368,6 +2370,7 @@ fn run_transcribe_internal(
             DecodingStrategy::Greedy
         },
         word_timestamps: args.word_timestamps,
+        no_speech_thold: args.no_speech_thold,
         profile: global.verbose,
         ..Default::default()
     };
@@ -6187,6 +6190,14 @@ mod tests {
         );
         assert!(args.action_items);
         assert!(args.key_points);
+    }
+
+    #[test]
+    fn no_speech_thold_reaches_the_options() {
+        let mut args = default_transcribe_args("test.wav".into());
+        args.no_speech_thold = Some(0.3);
+        let options = build_transcribe_options(&args, false);
+        assert_eq!(options.no_speech_thold, Some(0.3));
     }
 
     // -------------------------------------------------------------------------

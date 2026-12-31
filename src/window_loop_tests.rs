@@ -6,6 +6,7 @@
 //! decoder below knows which window it was handed and can answer the way
 //! Whisper does: it closes the sentences that end inside the window and stops.
 
+use crate::decode_stats::{DecodedWindow, WindowStats};
 use crate::{Segment, TranscribeOptions, TranscriptionResult, WhisperApr, WhisperError};
 
 const RATE: f32 = 16_000.0;
@@ -349,6 +350,113 @@ fn the_cuda_pipeline_uses_the_shared_window_loop() {
         arguments[..end].contains(ONE_WINDOW),
         "the one call of {ONE_WINDOW} is not in the shared loop's closure"
     );
+}
+
+/// The words of `window`, with made-up numbers from the decoder.
+fn measured(window: &[f32], no_speech_prob: f32, avg_logprob: f32) -> DecodedWindow {
+    let result = TranscriptionResult {
+        text: words_in(window).join(" "),
+        ..result(vec![])
+    };
+    let stats = WindowStats {
+        no_speech_prob: Some(no_speech_prob),
+        avg_logprob: Some(avg_logprob),
+    };
+    DecodedWindow { result, stats }
+}
+
+/// #187 — a silent start and a silent tail give no words, and the loop moves on
+/// by the whole window.
+#[test]
+fn a_silent_start_and_tail_give_no_words() {
+    let mut starts = Vec::new();
+    let out = WhisperApr::transcribe_windows(&audio(70), &TranscribeOptions::default(), |w, _| {
+        let from = (w[0] / RATE) as usize;
+        starts.push(from);
+        let prob = if from == 30 { 0.1 } else { 0.9 };
+        Ok(measured(w, prob, -1.5))
+    })
+    .expect("the stand-in decoder never fails");
+    let spoken: Vec<String> = (30..60).map(|s| format!("s{s}")).collect();
+    assert_eq!(out.text, spoken.join(" "));
+    assert_eq!(starts, [0, 30, 60]);
+    assert!(out
+        .segments
+        .iter()
+        .all(|s| s.start >= 30.0 && s.end <= 60.0));
+}
+
+/// #187 — on one short window: confident (quiet) speech is kept whatever the
+/// probability says, and the caller's threshold changes the result.
+#[test]
+fn the_no_speech_rule_needs_both_numbers_and_takes_the_threshold() {
+    let words = |thold, prob, avg| {
+        let options = TranscribeOptions {
+            no_speech_thold: thold,
+            ..TranscribeOptions::default()
+        };
+        WhisperApr::transcribe_windows(&audio(2), &options, |w, _| Ok(measured(w, prob, avg)))
+            .expect("the stand-in decoder never fails")
+            .text
+    };
+    assert_eq!(words(None, 0.9, -0.5), "s0 s1", "quiet speech");
+    assert_eq!(words(None, 0.5, -1.5), "s0 s1", "under 0.6");
+    assert_eq!(words(None, 0.7, -1.5), "");
+    assert_eq!(words(Some(0.8), 0.7, -1.5), "s0 s1");
+    assert_eq!(words(Some(0.4), 0.5, -1.5), "");
+}
+
+/// #187 — silent window with timed segments clears segments, silent middle
+/// window between spoken windows advances cleanly, all-silent yields empty,
+/// and invalid no_speech_thold fails closed.
+#[test]
+fn silent_middle_window_clears_timed_segments_and_invalid_thold_errors() {
+    // 85s: spoken 0-29s (advances to 29s), silent 29-59s (with hallucinated timed segment,
+    // clears segments and advances 30s to 59s), spoken 59-85s
+    let mut starts = Vec::new();
+    let out = WhisperApr::transcribe_windows(&audio(85), &TranscribeOptions::default(), |w, _| {
+        let from = (w[0] / RATE) as usize;
+        starts.push(from);
+        let seg = Segment {
+            start: 0.0,
+            end: (w.len() as f32 / RATE).min(29.0),
+            text: format!("w{from}"),
+            tokens: vec![],
+        };
+        let prob = if from == 29 { 0.95 } else { 0.1 };
+        Ok(DecodedWindow {
+            result: result(vec![seg]),
+            stats: WindowStats {
+                no_speech_prob: Some(prob),
+                avg_logprob: Some(-1.5),
+            },
+        })
+    })
+    .expect("valid threshold");
+    assert_eq!(out.text, "w0 w59");
+    assert_eq!(out.segments.len(), 2);
+    assert_eq!(starts, [0, 29, 59]);
+
+    // All-silent multi-window audio yields empty text and segments
+    let all_silent =
+        WhisperApr::transcribe_windows(&audio(65), &TranscribeOptions::default(), |w, _| {
+            Ok(measured(w, 0.95, -1.5))
+        })
+        .expect("all silent");
+    assert!(all_silent.text.is_empty() && all_silent.segments.is_empty());
+
+    // Invalid thresholds fail closed before decoding
+    for bad in [f32::NAN, -0.1, 1.1, f32::INFINITY, f32::NEG_INFINITY] {
+        let opts = TranscribeOptions {
+            no_speech_thold: Some(bad),
+            ..TranscribeOptions::default()
+        };
+        assert!(
+            WhisperApr::transcribe_windows(&audio(2), &opts, |w, _| Ok(measured(w, 0.9, -1.5)))
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
 }
 
 #[test]
