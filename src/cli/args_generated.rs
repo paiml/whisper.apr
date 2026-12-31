@@ -1263,6 +1263,10 @@ pub struct ScoreArgs {
     #[arg(long, value_enum)]
     pub reference_kind: Option<ReferenceKind>,
 
+    /// Path to a term list (one term per line, '#' comments ignored) to score errors on listed terms
+    #[arg(long, requires = "reference")]
+    pub terms: Option<PathBuf>,
+
     /// Baseline JSON report from a prior `score --json` run; exits non-zero if WER regresses
     #[arg(long, requires = "reference_kind")]
     pub baseline: Option<PathBuf>,

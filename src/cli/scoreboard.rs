@@ -297,10 +297,19 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
         .ok_or_else(|| CliError::InvalidArgument("-f is required with --reference".into()))?;
     let hypothesis = read_words(input)?;
     let errors = count_word_errors(&reference, &hypothesis);
+    let term_errors = args
+        .terms
+        .as_deref()
+        .map(|p| load_terms(p).map(|t| count_term_errors(&reference, &hypothesis, &t)))
+        .transpose()?;
     let line = if global.json {
-        report::file_report(kind, errors, reference.len())?
+        report::file_report(kind, errors, reference.len(), term_errors)?
     } else {
-        summary_line(kind, errors, reference.len())
+        let mut s = summary_line(kind, errors, reference.len());
+        if let Some(te) = term_errors {
+            s.push_str(&te.format_suffix());
+        }
+        s
     };
     println!("{line}");
     if let Some(base) = args.baseline.as_deref() {
@@ -317,8 +326,10 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
 mod baseline;
 mod report;
 mod set;
+mod terms;
 pub use baseline::{check_baseline, load_baseline, Baseline, BaselineKind};
 pub use set::run_set;
+pub use terms::{count_term_errors, load_terms, TermErrors};
 
 #[cfg(test)]
 mod tests;

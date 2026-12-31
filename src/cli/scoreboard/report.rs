@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::cli::commands::{CliError, CliResult};
 
 use super::set::{pooled, pooled_range, run_file, Scored};
-use super::{kind_name, wer_percent, ReferenceKind, WordErrors};
+use super::{kind_name, wer_percent, ReferenceKind, TermErrors, WordErrors};
 
 /// The word rules, written in every report
 const WORD_RULES: &str = "lowercase; apostrophes (' and U+2019) removed; a '.' or ',' \
@@ -54,11 +54,20 @@ impl Counts {
 }
 
 #[derive(Serialize)]
+struct TermsReport {
+    occurrences: usize,
+    errors: usize,
+    error_rate_percent: Option<f64>,
+}
+
+#[derive(Serialize)]
 struct FileReport {
     #[serde(flatten)]
     head: Head,
     #[serde(flatten)]
     counts: Counts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terms: Option<TermsReport>,
 }
 
 #[derive(Serialize)]
@@ -100,10 +109,16 @@ pub(super) fn file_report(
     kind: ReferenceKind,
     errors: WordErrors,
     words: usize,
+    terms: Option<TermErrors>,
 ) -> CliResult<String> {
     to_text(&FileReport {
         head: Head::new(kind),
         counts: Counts::new(errors, words),
+        terms: terms.map(|t| TermsReport {
+            occurrences: t.occurrences,
+            errors: t.errors,
+            error_rate_percent: t.error_rate_percent(),
+        }),
     })
 }
 
