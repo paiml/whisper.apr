@@ -51,6 +51,11 @@ pub(super) fn run_set_to(
     global: &Args,
     out: &mut dyn Write,
 ) -> CliResult<CommandResult> {
+    if args.cpp_bin.is_some() != args.cpp_model.is_some() {
+        return Err(CliError::InvalidArgument(
+            "--cpp-bin and --cpp-model must be provided together".into(),
+        ));
+    }
     let has_apr = args.model.is_some();
     let has_cpp = args.cpp_bin.is_some();
     if has_apr || has_cpp {
@@ -140,8 +145,8 @@ fn run_compare_set<'obj>(
         return Ok(CommandResult::success(report));
     }
 
-    let mut last_line = String::new();
-    for (rows, eng) in &runs {
+    let mut first_line = String::new();
+    for (idx, (rows, eng)) in runs.iter().enumerate() {
         writeln!(out, "=== ENGINE: {} ===", eng.name)?;
         let (errors, words) = pooled(rows);
         let run_in = run_file(rows, errors.longest_lost_run)
@@ -163,13 +168,15 @@ fn run_compare_set<'obj>(
         }
         writeln!(out, "{line}")?;
         writeln!(out, "{}", eng.format_summary_line())?;
-        last_line = line;
+        if idx == 0 {
+            first_line = line;
+        }
     }
 
     if let Some(base) = args.baseline.as_deref() {
         check_baseline(base, BaselineKind::Set, kind, first_wer)?;
     }
-    Ok(CommandResult::success(last_line))
+    Ok(CommandResult::success(first_line))
 }
 
 /// `run_set` with an optional injected transcriber (used by `--model` and unit tests).

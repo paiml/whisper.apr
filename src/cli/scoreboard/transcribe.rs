@@ -115,14 +115,14 @@ impl EngineRun {
             || "not_measured".to_owned(),
             |b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
         );
-        let bin_hash = self
-            .binary_sha256
-            .as_deref()
-            .map_or("not_measured", |h| &h[..h.len().min(12)]);
-        let model_hash = self
-            .model_sha256
-            .as_deref()
-            .map_or("not_measured", |h| &h[..h.len().min(12)]);
+        let bin_hash: String = self.binary_sha256.as_deref().map_or_else(
+            || "not_measured".to_owned(),
+            |h| h.chars().take(12).collect(),
+        );
+        let model_hash: String = self.model_sha256.as_deref().map_or_else(
+            || "not_measured".to_owned(),
+            |h| h.chars().take(12).collect(),
+        );
         format!(
             "ENGINE {} | model={} | backend={} | wall={:.0}ms | audio={:.2}s | RTF={} | peak_mem={} | model_load={:.0}ms | bin_sha256={} | model_sha256={} | settings={}(bs={},bo={},nf={},lang={})",
             self.name,
@@ -286,8 +286,9 @@ impl WhisperAprTranscriber {
         let binary_sha256 = std::env::current_exe()
             .ok()
             .and_then(|p| crate::timestamps::alignment::align_window::sha256_file_hex(&p).ok());
-        let model_sha256 =
-            crate::timestamps::alignment::align_window::sha256_file_hex(model_path).ok();
+        let model_sha256 = Some(crate::timestamps::alignment::align_window::sha256_file_hex(
+            model_path,
+        )?);
 
         let load_start = Instant::now();
         let whisper = crate::cli::model_loader::load_model_from_path(model_path)

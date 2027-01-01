@@ -1711,19 +1711,78 @@ fn write_tiny_pcm_wav(path: &Path, duration_secs: f32) {
 
 #[test]
 fn sha256_file_hex_matches_fips_vectors() {
+    use crate::timestamps::alignment::align_window::{sha256_file_hex, sha256_hex};
+
     let dir = TempDir::new().expect("tempdir");
-    let empty = dir.path().join("empty.bin");
-    let abc = dir.path().join("abc.bin");
-    fs::write(&empty, b"").expect("write empty");
-    fs::write(&abc, b"abc").expect("write abc");
+
+    // 0, 3, 55, 56 (NIST 2-block), 63, 64, 65 byte padding boundaries
+    let cases: &[(&str, &[u8], Option<&str>)] = &[
+        (
+            "empty.bin",
+            b"",
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        ),
+        (
+            "abc.bin",
+            b"abc",
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        ),
+        ("len55.bin", &[b'x'; 55], None),
+        (
+            "len56_nist.bin",
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+        ),
+        ("len63.bin", &[b'y'; 63], None),
+        ("len64.bin", &[b'z'; 64], None),
+        ("len65.bin", &[b'w'; 65], None),
+    ];
+    for (name, bytes, expected_nist) in cases {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).expect("write fixture");
+        let got = sha256_file_hex(&path).expect("hash fixture");
+        assert_eq!(got, sha256_hex(bytes), "mismatch on {name}");
+        if let Some(nist) = expected_nist {
+            assert_eq!(got, *nist, "NIST mismatch on {name}");
+        }
+    }
+
+    // Multi-chunk >64 KiB streaming (65,537 bytes)
+    let multi_chunk: Vec<u8> = (0..65_537_usize).map(|i| (i % 251) as u8).collect();
+    let multi_path = dir.path().join("chunk65537.bin");
+    fs::write(&multi_path, &multi_chunk).expect("write multi_chunk");
     assert_eq!(
-        crate::timestamps::alignment::align_window::sha256_file_hex(&empty).expect("empty sha"),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        sha256_file_hex(&multi_path).expect("multi_chunk sha"),
+        sha256_hex(&multi_chunk)
     );
+
+    // Official NIST 1,000,000 'a' long-message vector
+    let million_a = vec![b'a'; 1_000_000];
+    let million_path = dir.path().join("million_a.bin");
+    fs::write(&million_path, &million_a).expect("write million_a");
     assert_eq!(
-        crate::timestamps::alignment::align_window::sha256_file_hex(&abc).expect("abc sha"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        sha256_file_hex(&million_path).expect("million_a sha"),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
     );
+
+    // Non-regular files must be refused fail-closed without hanging
+    let dir_err = sha256_file_hex(dir.path()).expect_err("directory must be rejected");
+    assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    #[cfg(unix)]
+    {
+        let dev_null = Path::new("/dev/null");
+        if dev_null.exists() {
+            let err = sha256_file_hex(dev_null).expect_err("/dev/null must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        let fifo = dir.path().join("test.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if status.is_ok_and(|s| s.success()) {
+            let err = sha256_file_hex(&fifo).expect_err("FIFO must be rejected without blocking");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
 }
 
 #[test]
@@ -1971,6 +2030,87 @@ fn whisper_cpp_transcriber_end_to_end_hashes_settings_and_fail_closed() {
         .transcribe_clip(&wav_path)
         .expect_err("missing srt must fail closed");
     assert!(err.to_string().contains("no SRT file"), "{err}");
+
+    // Malformed SRT fails closed
+    let bad_srt_bin = dir.path().join("bad-srt-whisper-cli");
+    fs::write(
+        &bad_srt_bin,
+        "#!/bin/sh\nout_prefix=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then out_prefix=\"$2\"; shift 2; else shift; fi\ndone\nprintf '1\\nnot-a-timestamp\\nhello\\n' > \"${out_prefix}.srt\"\n",
+    )
+    .expect("write bad srt");
+    fs::set_permissions(&bad_srt_bin, fs::Permissions::from_mode(0o755)).expect("chmod bad srt");
+    let mut bad_srt_engine =
+        cpp::WhisperCppTranscriber::open(&bad_srt_bin, &model_path, false, None)
+            .expect("open bad srt");
+    assert!(bad_srt_engine.transcribe_clip(&wav_path).is_err());
+
+    // --gpu with CPU-only stderr fails closed (never falsely labels CPU fallback as GPU)
+    let mut gpu_fallback_engine =
+        cpp::WhisperCppTranscriber::open(&mock_bin, &model_path, true, None)
+            .expect("open gpu fallback");
+    let gpu_err = gpu_fallback_engine
+        .transcribe_clip(&wav_path)
+        .expect_err("gpu fallback without stderr confirmation must fail closed");
+    assert!(
+        gpu_err
+            .to_string()
+            .contains("did not confirm GPU execution"),
+        "{gpu_err}"
+    );
+
+    // --gpu with confirmed CUDA stderr succeeds and reports whisper.cpp-gpu
+    let gpu_ok_bin = dir.path().join("gpu-ok-whisper-cli");
+    fs::write(
+        &gpu_ok_bin,
+        "#!/bin/sh\necho 'whisper_init_with_params_no_state: use gpu = 1' >&2\necho 'ggml_cuda_init: found 1 CUDA devices' >&2\nout_prefix=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then out_prefix=\"$2\"; shift 2; else shift; fi\ndone\nprintf '1\\n00:00:00,000 --> 00:00:01,000\\nhello world\\n' > \"${out_prefix}.srt\"\n",
+    )
+    .expect("write gpu ok");
+    fs::set_permissions(&gpu_ok_bin, fs::Permissions::from_mode(0o755)).expect("chmod gpu ok");
+    let mut gpu_ok_engine = cpp::WhisperCppTranscriber::open(&gpu_ok_bin, &model_path, true, None)
+        .expect("open gpu ok");
+    assert_eq!(gpu_ok_engine.backend(), "whisper.cpp-gpu");
+    let gpu_clip = gpu_ok_engine
+        .transcribe_clip(&wav_path)
+        .expect("confirmed gpu run should pass");
+    assert_eq!(gpu_clip.text, "hello world");
+
+    // TempDirGuard creates 0o700 dir and cleans up on drop
+    let created_path = {
+        let guard = cpp::TempDirGuard::create().expect("create temp dir");
+        let p = guard.path().to_path_buf();
+        assert!(p.is_dir());
+        let mode = fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        p
+    };
+    assert!(
+        !created_path.exists(),
+        "TempDirGuard must remove dir on drop"
+    );
+
+    // resolve_binary skips non-executable file and rejects missing binary/model
+    let non_exec = dir.path().join("non-exec-bin");
+    fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non_exec");
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    assert!(matches!(
+        cpp::resolve_binary(&non_exec),
+        Err(CliError::FileNotFound(_))
+    ));
+    assert!(matches!(
+        cpp::WhisperCppTranscriber::open(
+            &mock_bin,
+            Path::new("/nonexistent/ggml.bin"),
+            false,
+            None
+        ),
+        Err(CliError::FileNotFound(_))
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_init: use gpu = 1\nggml_cuda_init: ok"
+    ));
+    assert!(!cpp::stderr_confirms_gpu("whisper_init: use gpu = 0\n"));
+    assert!(!cpp::stderr_confirms_gpu("falling back to CPU"));
+    assert!(!cpp::stderr_confirms_gpu(""));
 }
 
 #[test]

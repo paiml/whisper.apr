@@ -5,11 +5,15 @@
 //! computes SHA-256 digests of both the binary and GGML model file, and parses
 //! the generated `.srt` output for word error and cue timing comparison.
 
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
+use std::fs::DirBuilder;
+use std::hash::{BuildHasher, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::commands::{load_audio_samples, CliError, CliResult};
 use crate::timestamps::alignment::align_window::sha256_file_hex;
@@ -19,18 +23,49 @@ use super::transcribe::{ClipTranscriber, DecodeSettings, TranscribedClip};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// RAII temp directory removed automatically on drop.
-struct TempDirGuard(PathBuf);
+/// RAII private (`0o700`) temp directory created atomically and removed on drop.
+pub(super) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn create() -> CliResult<Self> {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("wapr-cpp-score-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
+    /// Atomically creates a fresh unpredictable temp directory (`0o700` on Unix).
+    ///
+    /// Never uses `create_dir_all` and never reuses an existing directory (prevents
+    /// CWE-377 symlink/pre-creation attacks and stale `out.srt` anti-vacuity bypass).
+    pub(super) fn create() -> CliResult<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0_u128, |d| d.as_nanos());
+            let mut h1 = RandomState::new().build_hasher();
+            h1.write_u64(seq);
+            h1.write_u128(nanos);
+            let r1 = h1.finish();
+            let mut h2 = RandomState::new().build_hasher();
+            h2.write_u32(std::process::id());
+            h2.write_u64(r1);
+            let r2 = h2.finish();
+
+            let dir = base.join(format!("wapr-cpp-{r1:016x}{r2:016x}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(CliError::Io(e)),
+            }
+        }
+        Err(CliError::InvalidArgument(
+            "failed to create unique temporary directory for whisper.cpp after 64 attempts".into(),
+        ))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -41,10 +76,30 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Resolves a binary path either directly (if it contains a path separator) or via `PATH`.
+/// Returns true if `path` is a regular file with execute permission (on Unix).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves a binary path either directly (if it contains a path separator) or via `PATH`,
+/// skipping non-executable regular files so they cannot shadow a valid executable later in `PATH`.
 pub(super) fn resolve_binary(bin: &Path) -> CliResult<PathBuf> {
     if bin.components().count() > 1 {
-        if bin.is_file() {
+        if is_executable_file(bin) {
             return Ok(bin.to_path_buf());
         }
         return Err(CliError::FileNotFound(bin.display().to_string()));
@@ -52,12 +107,37 @@ pub(super) fn resolve_binary(bin: &Path) -> CliResult<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(bin);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
         }
     }
     Err(CliError::FileNotFound(bin.display().to_string()))
+}
+
+/// Checks whether `whisper.cpp` stderr confirms actual GPU execution (fail-closed for `--gpu`).
+///
+/// Rejects explicit CPU-fallback markers (`use gpu = 0`, `no gpu`, `falling back to cpu`) and
+/// requires positive GPU initialization evidence (`use gpu = 1`, `ggml_cuda`, `ggml_metal`,
+/// `ggml_vulkan`, `ggml_hip`, `ggml_sycl`, or `cuda0`).
+#[must_use]
+pub(super) fn stderr_confirms_gpu(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("use gpu = 0")
+        || lower.contains("use_gpu = 0")
+        || lower.contains("no gpu")
+        || lower.contains("falling back to cpu")
+    {
+        return false;
+    }
+    lower.contains("use gpu = 1")
+        || lower.contains("use_gpu = 1")
+        || lower.contains("ggml_cuda")
+        || lower.contains("ggml_metal")
+        || lower.contains("ggml_vulkan")
+        || lower.contains("ggml_hip")
+        || lower.contains("ggml_sycl")
+        || lower.contains("cuda0")
 }
 
 /// Builds the exact deterministic greedy CLI arguments matching `whisper-apr` (#95).
@@ -150,6 +230,8 @@ impl ClipTranscriber for WhisperCppTranscriber {
     }
 
     fn model_load_ms(&self) -> f64 {
+        // whisper.cpp spawns a fresh subprocess per clip, so model load time is
+        // folded into each clip's wall_ms rather than a one-time startup phase.
         0.0
     }
 
@@ -198,9 +280,9 @@ impl ClipTranscriber for WhisperCppTranscriber {
                 ))
             })?;
         let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let stderr = String::from_utf8_lossy(&output.stderr);
 
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             let snippet = stderr.trim();
             return Err(CliError::InvalidArgument(format!(
                 "whisper.cpp exited with {} on {}: {}",
@@ -211,6 +293,13 @@ impl ClipTranscriber for WhisperCppTranscriber {
                 } else {
                     snippet
                 }
+            )));
+        }
+
+        if self.use_gpu && !stderr_confirms_gpu(&stderr) {
+            return Err(CliError::InvalidArgument(format!(
+                "whisper.cpp --gpu requested on {} but stderr did not confirm GPU execution; refusing to label CPU fallback as GPU",
+                audio_path.display()
             )));
         }
 
