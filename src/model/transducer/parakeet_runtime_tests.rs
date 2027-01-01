@@ -328,3 +328,29 @@ fn backend_joint_out_error_propagates_instead_of_falling_back() {
         .expect_err("joint_out Err must propagate instead of falling back to CPU");
     assert_eq!(err, "simulated cuda joint failure");
 }
+
+#[test]
+fn default_bucket_multiple_avoids_unmasked_tail_padding() {
+    assert_eq!(DEFAULT_BUCKET_MULTIPLE, 1);
+    let model = ParakeetTdtModel::tiny_test().expect("tiny test model");
+    assert_eq!(model.bucket_multiple(), 1);
+    // 4000 samples with hop_len=160 yields 26 raw mel frames (not a multiple of 32).
+    let pcm = synthetic_pcm(4_000);
+    let expected_raw_frames = 1 + 4_000 / model.mel_config().hop_len;
+    assert_ne!(expected_raw_frames % 32, 0);
+    let out = model.transcribe_pcm(&pcm, None).expect("default pass");
+    assert_eq!(out.padded_mel_frames, expected_raw_frames);
+
+    // Explicit bucket_multiple > 1 still pads to the requested multiple.
+    let explicit = ParakeetTdtModel::new(
+        model.mel_config().clone(),
+        model.encoder.clone(),
+        model.predictor.clone(),
+        model.joint.clone(),
+        model.decoder_config().clone(),
+        32,
+    )
+    .expect("explicit bucket_multiple=32 model");
+    let padded = explicit.transcribe_pcm(&pcm, None).expect("padded pass");
+    assert_eq!(padded.padded_mel_frames, 32);
+}

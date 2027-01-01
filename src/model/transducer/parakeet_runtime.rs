@@ -8,8 +8,14 @@ use super::int4_linear::Int4LinearBlock;
 use super::joint::{LstmLayer, LstmPredictor, TdtJointNetwork};
 use super::{HotwordBiasFn, TdtDecoder, TransducerConfig, TransducerToken};
 
-/// Default time-axis bucketing multiple to avoid variable-seqlen JIT jitter.
-pub const DEFAULT_BUCKET_MULTIPLE: usize = 32;
+/// Default mel time-axis bucketing multiple (`1` = no unmasked zero-padding).
+///
+/// `NemoMelExtractor` outputs per-feature z-normalized log-mel features where `0.0`
+/// represents mean speech energy rather than silence. Because `FastConformerEncoder`
+/// runs unmasked self-attention and depthwise convolutions, appending unmasked `0.0`
+/// tail frames corrupts trailing speech frames. Callers that explicitly require padded
+/// multiples may still pass `bucket_multiple > 1` to [`ParakeetTdtModel::new`].
+pub const DEFAULT_BUCKET_MULTIPLE: usize = 1;
 
 /// Output of an end-to-end Parakeet-TDT transcription pass.
 #[derive(Debug, Clone, PartialEq)]
@@ -362,18 +368,25 @@ impl ParakeetTdtModel {
         if mel_flat.len() != expected_mel {
             return Err(E::from("mel feature length mismatch"));
         }
-        let mel_rows: Vec<Vec<f32>> = mel_flat.chunks_exact(n_mels).map(<[f32]>::to_vec).collect();
-        let padded_rows = bucket_mel_frames(&mel_rows, self.bucket_multiple);
-        let padded_mel_frames = padded_rows.len();
-        let padded_cap = padded_mel_frames
-            .checked_mul(n_mels)
-            .ok_or_else(|| E::from("padded mel length overflow"))?;
-        let mut padded_flat = Vec::with_capacity(padded_cap);
-        for row in &padded_rows {
-            padded_flat.extend_from_slice(row);
-        }
-        let (enc_hidden, padded_enc) =
-            backend.encode(&self.encoder, &padded_flat, padded_mel_frames)?;
+        let (enc_hidden, padded_enc, padded_mel_frames) = if self.bucket_multiple <= 1 {
+            let (enc_hidden, padded_enc) = backend.encode(&self.encoder, &mel_flat, raw_frames)?;
+            (enc_hidden, padded_enc, raw_frames)
+        } else {
+            let mel_rows: Vec<Vec<f32>> =
+                mel_flat.chunks_exact(n_mels).map(<[f32]>::to_vec).collect();
+            let padded_rows = bucket_mel_frames(&mel_rows, self.bucket_multiple);
+            let padded_mel_frames = padded_rows.len();
+            let padded_cap = padded_mel_frames
+                .checked_mul(n_mels)
+                .ok_or_else(|| E::from("padded mel length overflow"))?;
+            let mut padded_flat = Vec::with_capacity(padded_cap);
+            for row in &padded_rows {
+                padded_flat.extend_from_slice(row);
+            }
+            let (enc_hidden, padded_enc) =
+                backend.encode(&self.encoder, &padded_flat, padded_mel_frames)?;
+            (enc_hidden, padded_enc, padded_mel_frames)
+        };
         let encoder_frames = ConvSubsampling8x::subsampled_len(raw_frames).min(padded_enc);
         let tokens = self.decode_encoder_frames_with_backend(
             &enc_hidden,
