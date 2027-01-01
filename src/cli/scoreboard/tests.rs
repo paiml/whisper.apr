@@ -6,6 +6,7 @@ use crate::cli::{run, Args, CliError, Command};
 use clap::Parser;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
 const FIRST: &str = "The quick brown fox jumps over the lazy dog.";
 const SECOND: &str = "Nobody expected the speech recognizer to finish early.";
@@ -649,6 +650,7 @@ fn row(errors: usize, words: usize) -> Scored {
         words,
         timing: None,
         timing_errors_ms: Vec::new(),
+        run: None,
     }
 }
 
@@ -1208,5 +1210,473 @@ fn expect_silent_conflicts_with_reference_and_set() {
         ][..],
     ] {
         assert!(parse(argv).is_err(), "{argv:?}");
+    }
+}
+
+// =========================================================================
+// #182 Item 3: score --set --model live transcription, speed, memory & backend
+// =========================================================================
+
+struct MockTranscriber {
+    model: String,
+    backend: String,
+    model_load_ms: f64,
+    responses: std::collections::HashMap<String, CliResult<transcribe::TranscribedClip>>,
+    calls: usize,
+}
+
+impl MockTranscriber {
+    fn new(backend: &str) -> Self {
+        Self {
+            model: "models/mock-tiny.apr".to_owned(),
+            backend: backend.to_owned(),
+            model_load_ms: 42.0,
+            responses: std::collections::HashMap::new(),
+            calls: 0,
+        }
+    }
+
+    fn with_clip(mut self, file_name: &str, clip: transcribe::TranscribedClip) -> Self {
+        self.responses.insert(file_name.to_owned(), Ok(clip));
+        self
+    }
+
+    fn with_err(mut self, file_name: &str, msg: &str) -> Self {
+        self.responses.insert(
+            file_name.to_owned(),
+            Err(CliError::InvalidArgument(msg.to_owned())),
+        );
+        self
+    }
+}
+
+impl transcribe::ClipTranscriber for MockTranscriber {
+    fn model_label(&self) -> &str {
+        &self.model
+    }
+
+    fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    fn model_load_ms(&self) -> f64 {
+        self.model_load_ms
+    }
+
+    fn transcribe_clip(&mut self, audio_path: &Path) -> CliResult<transcribe::TranscribedClip> {
+        self.calls += 1;
+        let key = audio_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        match self.responses.get(key) {
+            Some(Ok(clip)) => Ok(clip.clone()),
+            Some(Err(e)) => Err(CliError::InvalidArgument(e.to_string())),
+            None => Err(CliError::InvalidArgument(format!("unexpected clip: {key}"))),
+        }
+    }
+}
+
+#[test]
+fn parse_vm_hwm_bytes_handles_valid_missing_and_malformed() {
+    let status = "Name:\twhisper-apr\nVmPeak:\t  204800 kB\nVmHWM:\t  131072 kB\n";
+    assert_eq!(transcribe::parse_vm_hwm_bytes(status), Some(131_072 * 1024));
+    assert_eq!(transcribe::parse_vm_hwm_bytes("Name:\twhisper-apr\n"), None);
+    assert_eq!(
+        transcribe::parse_vm_hwm_bytes("VmHWM:\tnotanumber kB\n"),
+        None
+    );
+    assert_eq!(
+        transcribe::parse_vm_hwm_bytes("VmHWM:\t18446744073709551615 kB\n"),
+        None
+    );
+    #[cfg(target_os = "linux")]
+    assert!(transcribe::read_peak_memory_bytes().is_some_and(|b| b > 0));
+}
+
+#[test]
+fn compute_rtf_handles_positive_zero_and_non_finite() {
+    let rtf = transcribe::compute_rtf(500.0, 2.0).expect("positive duration");
+    assert!((rtf - 0.25).abs() < 1e-9);
+    assert_eq!(transcribe::compute_rtf(500.0, 0.0), None);
+    assert_eq!(transcribe::compute_rtf(500.0, -1.0), None);
+    assert_eq!(transcribe::compute_rtf(500.0, f64::NAN), None);
+    assert_eq!(transcribe::compute_rtf(500.0, f64::INFINITY), None);
+    assert_eq!(transcribe::compute_rtf(-10.0, 2.0), None);
+}
+
+#[test]
+fn score_set_model_cli_parsing_and_conflicts() {
+    let ok = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        "list.tsv",
+        "--reference-kind",
+        "human-checked",
+        "--model",
+        "tiny.apr",
+        "--gpu",
+        "--language",
+        "en",
+    ])
+    .expect("valid --set --model args");
+    let Command::Score(score) = ok.command else {
+        panic!("expected Score");
+    };
+    assert_eq!(score.model.as_deref(), Some(Path::new("tiny.apr")));
+    assert!(score.gpu);
+    assert_eq!(score.language.as_deref(), Some("en"));
+
+    for bad in [
+        // --model requires --set
+        &["whisper-apr", "score", "-f", "a.srt", "--model", "tiny.apr"][..],
+        // --gpu requires --model
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--gpu",
+        ][..],
+        // --language requires --model
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--language",
+            "en",
+        ][..],
+        // --model conflicts with --expect-silent
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--model",
+            "tiny.apr",
+            "--expect-silent",
+        ][..],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn score_set_with_transcriber_records_wer_timing_speed_memory_and_backend() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "clip1.wav", "dummy wav 1");
+    write_file(dir.path(), "clip2.wav", "dummy wav 2");
+    write_file(
+        dir.path(),
+        "ref1.srt",
+        "1\n00:00:00,000 --> 00:00:02,000\nhello world\n",
+    );
+    write_file(
+        dir.path(),
+        "ref2.srt",
+        "1\n00:00:00,000 --> 00:00:02,000\ngood morning rust\n",
+    );
+    write_file(
+        dir.path(),
+        "list.tsv",
+        "clip1.wav\tref1.srt\nclip2.wav\tref2.srt\n",
+    );
+
+    let mut mock = MockTranscriber::new("cpu-simd-parallel")
+        .with_clip(
+            "clip1.wav",
+            transcribe::TranscribedClip {
+                text: "hello world".to_owned(),
+                cues: vec![TimedCue {
+                    start_secs: 0.1,
+                    end_secs: 2.1,
+                    words: vec!["hello".to_owned(), "world".to_owned()],
+                }],
+                wall_ms: 400.0,
+                audio_secs: 2.0,
+            },
+        )
+        .with_clip(
+            "clip2.wav",
+            transcribe::TranscribedClip {
+                text: "good evening rust".to_owned(),
+                cues: vec![TimedCue {
+                    start_secs: 0.0,
+                    end_secs: 2.0,
+                    words: vec!["good".to_owned(), "evening".to_owned(), "rust".to_owned()],
+                }],
+                wall_ms: 600.0,
+                audio_secs: 2.0,
+            },
+        );
+
+    let list_path = dir.path().join("list.tsv");
+    let list_str = list_path.to_str().expect("utf8");
+
+    // Text mode
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "human-checked",
+    ])
+    .expect("parse text");
+    let Command::Score(score) = &args.command else {
+        panic!("expected Score");
+    };
+    let mut out = Vec::new();
+    set::run_set_with_transcriber(score, &args, Some(&mut mock), &mut out).expect("text run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(mock.calls, 2);
+    assert!(text.contains("clip1.wav:"), "{text}");
+    assert!(
+        text.contains("wall 400ms, audio 2.00s, RTF 0.200"),
+        "{text}"
+    );
+    assert!(
+        text.contains("wall 600ms, audio 2.00s, RTF 0.300"),
+        "{text}"
+    );
+    assert!(text.contains("TOTAL WER 20.0%"), "{text}");
+    assert!(text.contains("timing MAE"), "{text}");
+    assert!(
+        text.contains("ENGINE whisper-apr | model=models/mock-tiny.apr | backend=cpu-simd-parallel | wall=1000ms | audio=4.00s | RTF=0.250"),
+        "{text}"
+    );
+
+    // JSON mode
+    let json_args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "human-checked",
+    ])
+    .expect("parse json");
+    let Command::Score(json_score) = &json_args.command else {
+        panic!("expected Score");
+    };
+    let mut json_out = Vec::new();
+    set::run_set_with_transcriber(json_score, &json_args, Some(&mut mock), &mut json_out)
+        .expect("json run");
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out).expect("valid json report");
+    assert_eq!(parsed["engine"]["name"], "whisper-apr");
+    assert_eq!(parsed["engine"]["model"], "models/mock-tiny.apr");
+    assert_eq!(parsed["engine"]["backend"], "cpu-simd-parallel");
+    assert_eq!(parsed["engine"]["model_load_ms"], 42.0);
+    assert_eq!(parsed["engine"]["wall_ms"], 1000.0);
+    assert_eq!(parsed["engine"]["audio_secs"], 4.0);
+    assert!((parsed["engine"]["rtf"].as_f64().expect("rtf") - 0.25).abs() < 1e-9);
+    #[cfg(target_os = "linux")]
+    assert!(parsed["engine"]["peak_memory_bytes"]
+        .as_u64()
+        .is_some_and(|b| b > 0));
+    assert_eq!(parsed["rows"][0]["run"]["wall_ms"], 400.0);
+    assert_eq!(parsed["rows"][1]["run"]["wall_ms"], 600.0);
+    assert!(parsed["total"]["timing"]["matched_words"]
+        .as_u64()
+        .is_some_and(|n| n > 0));
+}
+
+#[test]
+fn score_set_with_transcriber_zero_duration_reports_null_rtf_not_zero() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "empty.wav", "dummy");
+    write_file(dir.path(), "ref.txt", "hello");
+    write_file(dir.path(), "list.tsv", "empty.wav\tref.txt\n");
+
+    let mut mock = MockTranscriber::new("cpu").with_clip(
+        "empty.wav",
+        transcribe::TranscribedClip {
+            text: "hello".to_owned(),
+            cues: Vec::new(),
+            wall_ms: 15.0,
+            audio_secs: 0.0,
+        },
+    );
+    let list_path = dir.path().join("list.tsv");
+    let list_str = list_path.to_str().expect("utf8");
+
+    let args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    let Command::Score(score) = &args.command else {
+        panic!("expected Score");
+    };
+    let mut out = Vec::new();
+    set::run_set_with_transcriber(score, &args, Some(&mut mock), &mut out).expect("run");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert!(parsed["rows"][0]["run"]["rtf"].is_null());
+    assert!(parsed["engine"]["rtf"].is_null());
+}
+
+#[test]
+fn score_set_with_transcriber_fails_closed_before_transcribing_on_missing_or_empty() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "ok.wav", "dummy");
+    write_file(dir.path(), "ref.txt", "hello world");
+    write_file(dir.path(), "empty.txt", "   \n");
+    write_file(
+        dir.path(),
+        "missing_audio.tsv",
+        "ok.wav\tref.txt\nmissing.wav\tref.txt\n",
+    );
+    write_file(
+        dir.path(),
+        "empty_ref.tsv",
+        "ok.wav\tref.txt\nok.wav\tempty.txt\n",
+    );
+
+    for list_name in ["missing_audio.tsv", "empty_ref.tsv"] {
+        let mut mock = MockTranscriber::new("cpu");
+        let list_path = dir.path().join(list_name);
+        let args = parse(&[
+            "whisper-apr",
+            "score",
+            "--set",
+            list_path.to_str().expect("utf8"),
+            "--reference-kind",
+            "script",
+        ])
+        .expect("parse");
+        let Command::Score(score) = &args.command else {
+            panic!("expected Score");
+        };
+        let mut out = Vec::new();
+        let err = set::run_set_with_transcriber(score, &args, Some(&mut mock), &mut out)
+            .expect_err("must fail before transcribing");
+        assert_eq!(mock.calls, 0, "must not transcribe on invalid list ({err})");
+        assert!(out.is_empty(), "must print nothing on failure");
+    }
+}
+
+#[test]
+fn score_set_with_transcriber_fails_closed_on_engine_error_and_checks_baseline() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "a.wav", "dummy");
+    write_file(dir.path(), "b.wav", "dummy");
+    write_file(dir.path(), "r.txt", "one two");
+    write_file(dir.path(), "list.tsv", "a.wav\tr.txt\nb.wav\tr.txt\n");
+
+    let mut failing = MockTranscriber::new("cpu")
+        .with_clip(
+            "a.wav",
+            transcribe::TranscribedClip {
+                text: "one two".to_owned(),
+                cues: Vec::new(),
+                wall_ms: 100.0,
+                audio_secs: 1.0,
+            },
+        )
+        .with_err("b.wav", "decode failed");
+
+    let list_path = dir.path().join("list.tsv");
+    let list_str = list_path.to_str().expect("utf8");
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    let Command::Score(score) = &args.command else {
+        panic!("expected Score");
+    };
+    let mut out = Vec::new();
+    assert!(set::run_set_with_transcriber(score, &args, Some(&mut failing), &mut out).is_err());
+    assert!(out.is_empty(), "no partial output on engine failure");
+
+    // Baseline check in --model mode
+    write_file(
+        dir.path(),
+        "base.json",
+        r#"{"reference_kind":"script","rows":[],"total":{"words":4,"substituted":0,"lost":0,"invented":0,"wer_percent":0.0,"longest_lost_run":0},"range_95":{"low_percent":0.0,"high_percent":5.0}}"#,
+    );
+    let base_path = dir.path().join("base.json");
+    let mut worse = MockTranscriber::new("cpu")
+        .with_clip(
+            "a.wav",
+            transcribe::TranscribedClip {
+                text: "wrong two".to_owned(),
+                cues: Vec::new(),
+                wall_ms: 100.0,
+                audio_secs: 1.0,
+            },
+        )
+        .with_clip(
+            "b.wav",
+            transcribe::TranscribedClip {
+                text: "wrong two".to_owned(),
+                cues: Vec::new(),
+                wall_ms: 100.0,
+                audio_secs: 1.0,
+            },
+        );
+    let base_args = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "script",
+        "--baseline",
+        base_path.to_str().expect("utf8"),
+    ])
+    .expect("parse baseline");
+    let Command::Score(base_score) = &base_args.command else {
+        panic!("expected Score");
+    };
+    let mut base_out = Vec::new();
+    assert!(
+        set::run_set_with_transcriber(base_score, &base_args, Some(&mut worse), &mut base_out)
+            .is_err()
+    );
+}
+
+#[test]
+fn whisper_apr_transcriber_open_refuses_missing_model_and_unavailable_gpu() {
+    let args = parse(&["whisper-apr", "score", "-f", "a.srt"]).expect("parse");
+    let missing = transcribe::WhisperAprTranscriber::open(
+        Path::new("/nonexistent/wapr_missing_model.apr"),
+        false,
+        None,
+        &args,
+    );
+    assert!(matches!(missing, Err(CliError::FileNotFound(_))));
+
+    #[cfg(not(feature = "realizar-gpu"))]
+    {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(dir.path(), "stub.apr", "not a real model");
+        let err = transcribe::WhisperAprTranscriber::open(
+            &dir.path().join("stub.apr"),
+            true,
+            None,
+            &args,
+        )
+        .err()
+        .expect("gpu without feature must fail closed");
+        assert!(err.to_string().contains("realizar-gpu"), "{err}");
     }
 }

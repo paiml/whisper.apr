@@ -360,6 +360,7 @@ mod report;
 mod set;
 mod terms;
 mod timing;
+mod transcribe;
 pub use baseline::{check_baseline, load_baseline, Baseline, BaselineKind};
 pub use set::run_set;
 pub use terms::{count_term_errors, load_terms, TermErrors};
