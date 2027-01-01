@@ -217,3 +217,105 @@ fn test_224_detect_trailing_silence_extreme_min_rms_overflow_guard() {
     let speech = vec![0.1_f32; 16_000];
     assert_eq!(detect_trailing_silence_secs(&speech, 16_000, &cfg), 0.0);
 }
+
+#[test]
+fn test_204_active_speech_duration_and_non_pcm_guard() {
+    let cfg = ChunkGuardConfig::default();
+    let sr = 16_000_u32;
+    let mut pcm = vec![0.05_f32; sr as usize * 10];
+    pcm.extend(vec![0.0_f32; sr as usize * 20]);
+    assert!(approx_eq(
+        active_speech_duration_secs(&pcm, sr, &cfg),
+        10.0,
+        0.05
+    ));
+    assert_eq!(active_speech_duration_secs(&[], sr, &cfg), 0.0);
+    assert_eq!(active_speech_duration_secs(&pcm, 0, &cfg), 0.0);
+
+    // Out-of-range synthetic sample-index buffers are rejected as non-PCM.
+    let index_buf: Vec<f32> = (0..sr as usize * 10).map(|i| i as f32).collect();
+    assert_eq!(active_speech_duration_secs(&index_buf, sr, &cfg), 0.0);
+}
+
+#[test]
+fn test_204_count_speech_units_latin_and_cjk() {
+    assert_eq!(count_speech_units(""), 0);
+    assert_eq!(count_speech_units("   ...  "), 0);
+    assert_eq!(count_speech_units("The letter ran as follows."), 5);
+    assert_eq!(count_speech_units("今日は晴れです。"), 4);
+}
+
+#[test]
+fn test_204_is_sparse_edge_cue_boundaries() {
+    let cfg = ChunkGuardConfig::default();
+    let sr = 16_000_u32;
+    let active_30s = vec![0.05_f32; sr as usize * 30];
+
+    // 5 words over 29.98 s on 30 s active speech reaching edge -> sparse
+    assert!(is_sparse_edge_cue(
+        29.98,
+        true,
+        "The letter ran as follows.",
+        30.0,
+        &active_30s,
+        sr,
+        &cfg
+    ));
+
+    // Normal density (>= 0.5 wps: 16 words in 30 s) -> NOT sparse
+    assert!(!is_sparse_edge_cue(
+        29.98,
+        true,
+        "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen",
+        30.0,
+        &active_30s,
+        sr,
+        &cfg
+    ));
+
+    // Not reaching edge -> NOT sparse
+    assert!(!is_sparse_edge_cue(
+        25.0,
+        false,
+        "The letter ran as follows.",
+        30.0,
+        &active_30s,
+        sr,
+        &cfg
+    ));
+
+    // Window <= 20 s -> NOT sparse
+    assert!(!is_sparse_edge_cue(
+        19.9,
+        true,
+        "The letter ran as follows.",
+        20.0,
+        &active_30s[..sr as usize * 20],
+        sr,
+        &cfg
+    ));
+
+    // Short span < 8 s -> NOT sparse
+    assert!(!is_sparse_edge_cue(
+        7.5,
+        true,
+        "Hello.",
+        30.0,
+        &active_30s,
+        sr,
+        &cfg
+    ));
+
+    // Mostly silent (2 s active + 28 s silence) -> NOT sparse
+    let mut mostly_silent = vec![0.05_f32; sr as usize * 2];
+    mostly_silent.extend(vec![0.0_f32; sr as usize * 28]);
+    assert!(!is_sparse_edge_cue(
+        29.98,
+        true,
+        "The letter ran as follows.",
+        30.0,
+        &mostly_silent,
+        sr,
+        &cfg
+    ));
+}
