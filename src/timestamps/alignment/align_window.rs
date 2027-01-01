@@ -260,6 +260,23 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+/// Streams a file in 64 KiB chunks and returns its 64-char lowercase SHA-256 hex digest.
+#[cfg(feature = "cli")]
+pub(crate) fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
 fn hash_layer_norm(h: &mut Sha256, ln: &LayerNorm) {
     h.update_f32s(&ln.weight);
     h.update_f32s(&ln.bias);

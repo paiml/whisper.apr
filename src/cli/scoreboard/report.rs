@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::cli::commands::{CliError, CliResult};
 
 use super::set::{pooled, pooled_range, pooled_timing, run_file, Scored};
-use super::transcribe::{EngineRun, RunMetrics};
+use super::transcribe::{DecodeSettings, EngineRun, RunMetrics};
 use super::{kind_name, wer_percent, ReferenceKind, TermErrors, TimingMetrics, WordErrors};
 
 /// The word rules, written in every report
@@ -116,6 +116,9 @@ struct EngineReport<'a> {
     name: &'a str,
     model: &'a str,
     backend: &'a str,
+    binary_sha256: Option<&'a str>,
+    model_sha256: Option<&'a str>,
+    settings: &'a DecodeSettings,
     model_load_ms: f64,
     wall_ms: f64,
     audio_secs: f64,
@@ -129,6 +132,9 @@ impl<'a> From<&'a EngineRun> for EngineReport<'a> {
             name: &e.name,
             model: &e.model,
             backend: &e.backend,
+            binary_sha256: e.binary_sha256.as_deref(),
+            model_sha256: e.model_sha256.as_deref(),
+            settings: &e.settings,
             model_load_ms: e.model_load_ms,
             wall_ms: e.wall_ms,
             audio_secs: e.audio_secs,
@@ -184,6 +190,21 @@ struct SetReport<'a> {
     range_95: Option<Range>,
 }
 
+#[derive(Serialize)]
+struct EngineSetBody<'a> {
+    engine: EngineReport<'a>,
+    rows: Vec<Row<'a>>,
+    total: Total<'a>,
+    range_95: Option<Range>,
+}
+
+#[derive(Serialize)]
+struct CompareSetReport<'a> {
+    #[serde(flatten)]
+    head: Head,
+    engines: Vec<EngineSetBody<'a>>,
+}
+
 fn to_text<T: Serialize>(report: &T) -> CliResult<String> {
     serde_json::to_string_pretty(report)
         .map_err(|e| CliError::InvalidArgument(format!("json serialization failed: {e}")))
@@ -237,6 +258,44 @@ pub(super) fn set_report(
             low_percent,
             high_percent,
         }),
+    })
+}
+
+/// The report of a multi-engine comparison on the same set
+pub(super) fn compare_set_report(
+    kind: ReferenceKind,
+    runs: &[(Vec<Scored>, EngineRun)],
+) -> CliResult<String> {
+    let engines = runs
+        .iter()
+        .map(|(rows, eng)| {
+            let (errors, words) = pooled(rows);
+            EngineSetBody {
+                engine: EngineReport::from(eng),
+                rows: rows
+                    .iter()
+                    .map(|r| Row {
+                        file: &r.name,
+                        counts: Counts::new(r.errors, r.words),
+                        timing: r.timing.map(TimingReport::from),
+                        run: r.run.map(RunReport::from),
+                    })
+                    .collect(),
+                total: Total {
+                    counts: Counts::new(errors, words),
+                    longest_lost_run_file: run_file(rows, errors.longest_lost_run),
+                    timing: pooled_timing(rows).map(TimingReport::from),
+                },
+                range_95: pooled_range(rows).map(|(low_percent, high_percent)| Range {
+                    low_percent,
+                    high_percent,
+                }),
+            }
+        })
+        .collect();
+    to_text(&CompareSetReport {
+        head: Head::new(kind),
+        engines,
     })
 }
 
