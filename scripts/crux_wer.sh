@@ -18,6 +18,7 @@ CPP_MODEL=""
 USE_GPU=0
 MAX_WER=""
 SELF_TEST=0
+_SELF_TEST_TMP=""
 
 die() {
   printf 'ERROR: %s\n' "$1" >&2
@@ -134,7 +135,7 @@ score_wer() {
   local ref_text="$1"
   local hyp_text="$2"
   local expect_empty="$3"
-  awk -v ref_in="$ref_text" -v hyp_in="$hyp_text" -v exp_empty="$expect_empty" -v sq="'" '
+  CRUX_REF="$ref_text" CRUX_HYP="$hyp_text" CRUX_EXP_EMPTY="$expect_empty" awk -v sq="'" '
     function normalize(s, arr,    t, n, i, out_n) {
       t = tolower(s)
       gsub(/\[blank_audio\]/, " ", t)
@@ -154,9 +155,9 @@ score_wer() {
       return out_n
     }
     BEGIN {
-      rn = normalize(ref_in, r)
-      hn = normalize(hyp_in, h)
-      if (exp_empty == "true" || rn == 0) {
+      rn = normalize(ENVIRON["CRUX_REF"], r)
+      hn = normalize(ENVIRON["CRUX_HYP"], h)
+      if (ENVIRON["CRUX_EXP_EMPTY"] == "true" || rn == 0) {
         if (hn == 0) {
           printf "0 0 0 0 0.00\n"
         } else {
@@ -401,11 +402,18 @@ run_harness() {
   printf 'CRUX-WER PASS: %d clips scored -> %s\n' "$clip_count" "$receipt"
 }
 
+cleanup_self_test_tmp() {
+  local dir="${_SELF_TEST_TMP:-}"
+  if [ -n "$dir" ] && [ "$dir" != "/" ] && [ -d "$dir" ]; then
+    rm -rf -- "$dir"
+  fi
+}
+
 run_self_test() {
   local tmp_dir
   tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/crux-wer-selftest.XXXXXX")
-  # shellcheck disable=SC2064
-  trap "rm -rf -- '$tmp_dir'" EXIT
+  _SELF_TEST_TMP="$tmp_dir"
+  trap cleanup_self_test_tmp EXIT
 
   printf 'Running crux_wer.sh --self-test...\n'
 
