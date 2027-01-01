@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+- **Parakeet-TDT 0.6B v3 INT4 runtime**: `APR2_TDT` packed INT4 weight loader and v2 vocabulary,
+  L1-tiled multi-frame INT4 GEMM, zero-clone model loading, CUDA FastConformer FP16 cuBLAS encoder
+  with TDT joint projection caching, parallelized FastConformer conv/norm/SiLU with SIMD-packed
+  RelPos MHSA, energy-valley long-audio windowing, and prefix-trie TDT hotword biasing (#248).
+- **Forced alignment, terms, and CLI scoring**: decoder cross-attention capture (`align_window`,
+  `align_long`), `transcribe --terms` file support with prompt/hotword merging, measured auto-GPU
+  selection (`--gpu` / `--no-gpu`), no-speech silence gate (`--no-speech-thold`), and
+  `score --terms` / `score --baseline` regression gates (#213, #236, #267, #274, #276, #280).
+- **Measured release gates and CRUX-WER receipts**: tracked 6-clip manifest (`crux/clips.toml`),
+  deterministic CRUX-WER evaluation harness (`scripts/crux_wer.sh`), cross-architecture `x86_64`
+  and `aarch64` v0.4.0 baseline receipts (`crux/receipts/0.4.0/`), release tag verifier
+  (`scripts/verify_release_tag.sh`), published-crate dogfood gate (`scripts/release-dogfood.sh`),
+  and 4-gate Hugging Face release bundle verifier (`scripts/verify_hf_release_bundle.sh`) (#89, #250).
+- **Upgrade & test hardening**: upgraded `aprender` crates to `0.83`, ungated ground-truth and
+  CLI parity integration tests with fail-loud missing-fixture assertions, and added `ChunkCursor`
+  with `APRAUD01` zero-alloc BLAKE3-256 shard format (#272, #273, #277, #292).
+
 ### Changed
 - **BREAKING (build-only): `cli` is now in default features.** `cargo install whisper-apr` (and
   `cargo install --path .` from a checkout) lands the `whisper-apr` binary on PATH without
@@ -222,7 +242,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - .apr model format with LZ4 compression
 - Support for tiny, base, and small model sizes
 
-[Unreleased]: https://github.com/paiml/whisper.apr/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/paiml/whisper.apr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/paiml/whisper.apr/compare/v0.3.3...v0.4.0
 [0.2.2]: https://github.com/paiml/whisper.apr/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/paiml/whisper.apr/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/paiml/whisper.apr/compare/v0.1.0...v0.2.0
