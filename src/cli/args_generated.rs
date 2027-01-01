@@ -1278,6 +1278,13 @@ pub struct ScoreArgs {
     /// Baseline JSON report from a prior `score --json` run; exits non-zero if WER regresses
     #[arg(long, requires = "reference_kind")]
     pub baseline: Option<PathBuf>,
+
+    /// Expect a silent or tone-only clip: hypothesis must produce zero words after the word rules
+    #[arg(
+        long,
+        conflicts_with_all = ["reference", "reference_kind", "set", "terms", "baseline", "min_score", "duration"]
+    )]
+    pub expect_silent: bool,
 }
 
 /// Arguments for diagnose command

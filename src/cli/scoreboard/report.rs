@@ -5,8 +5,8 @@ use serde::Serialize;
 
 use crate::cli::commands::{CliError, CliResult};
 
-use super::set::{pooled, pooled_range, run_file, Scored};
-use super::{kind_name, wer_percent, ReferenceKind, TermErrors, WordErrors};
+use super::set::{pooled, pooled_range, pooled_timing, run_file, Scored};
+use super::{kind_name, wer_percent, ReferenceKind, TermErrors, TimingMetrics, WordErrors};
 
 /// The word rules, written in every report
 const WORD_RULES: &str = "lowercase; apostrophes (' and U+2019) removed; a '.' or ',' \
@@ -61,6 +61,27 @@ struct TermsReport {
 }
 
 #[derive(Serialize)]
+struct TimingReport {
+    matched_words: usize,
+    mean_abs_error_ms: f64,
+    median_abs_error_ms: f64,
+    p95_abs_error_ms: f64,
+    max_abs_error_ms: f64,
+}
+
+impl From<TimingMetrics> for TimingReport {
+    fn from(m: TimingMetrics) -> Self {
+        Self {
+            matched_words: m.matched_words,
+            mean_abs_error_ms: m.mean_abs_error_ms,
+            median_abs_error_ms: m.median_abs_error_ms,
+            p95_abs_error_ms: m.p95_abs_error_ms,
+            max_abs_error_ms: m.max_abs_error_ms,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct FileReport {
     #[serde(flatten)]
     head: Head,
@@ -68,6 +89,8 @@ struct FileReport {
     counts: Counts,
     #[serde(skip_serializing_if = "Option::is_none")]
     terms: Option<TermsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<TimingReport>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +98,8 @@ struct Row<'a> {
     file: &'a str,
     #[serde(flatten)]
     counts: Counts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<TimingReport>,
 }
 
 #[derive(Serialize)]
@@ -82,6 +107,17 @@ struct Total<'a> {
     #[serde(flatten)]
     counts: Counts,
     longest_lost_run_file: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing: Option<TimingReport>,
+}
+
+#[derive(Serialize)]
+struct SilentReport<'a> {
+    expect_silent: bool,
+    word_rules: &'static str,
+    invented: usize,
+    passed: bool,
+    words: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -110,6 +146,7 @@ pub(super) fn file_report(
     errors: WordErrors,
     words: usize,
     terms: Option<TermErrors>,
+    timing: Option<TimingMetrics>,
 ) -> CliResult<String> {
     to_text(&FileReport {
         head: Head::new(kind),
@@ -119,6 +156,7 @@ pub(super) fn file_report(
             errors: t.errors,
             error_rate_percent: t.error_rate_percent(),
         }),
+        timing: timing.map(TimingReport::from),
     })
 }
 
@@ -132,15 +170,28 @@ pub(super) fn set_report(kind: ReferenceKind, rows: &[Scored]) -> CliResult<Stri
             .map(|r| Row {
                 file: &r.name,
                 counts: Counts::new(r.errors, r.words),
+                timing: r.timing.map(TimingReport::from),
             })
             .collect(),
         total: Total {
             counts: Counts::new(errors, words),
             longest_lost_run_file: run_file(rows, errors.longest_lost_run),
+            timing: pooled_timing(rows).map(TimingReport::from),
         },
         range_95: pooled_range(rows).map(|(low_percent, high_percent)| Range {
             low_percent,
             high_percent,
         }),
+    })
+}
+
+/// The report of `score --expect-silent --json`
+pub(super) fn silent_report(words: &[String]) -> CliResult<String> {
+    to_text(&SilentReport {
+        expect_silent: true,
+        word_rules: WORD_RULES,
+        invented: words.len(),
+        passed: words.is_empty(),
+        words,
     })
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 use clap::ValueEnum;
 
 use super::args::{Args, ScoreArgs};
-use super::commands::{parse_srt_timestamp_line, CliError, CliResult, CommandResult};
+use super::commands::{CliError, CliResult, CommandResult};
 
 /// What the reference text is, stated in every report.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -53,36 +53,24 @@ fn digits_around(chars: &[char], i: usize) -> bool {
     before.is_some_and(char::is_ascii_digit) && chars.get(i + 1).is_some_and(char::is_ascii_digit)
 }
 
-/// Text lines of one trimmed cue block, or `None` when the block cannot be read: an
-/// optional number line, a timestamp line, then text lines, none of which holds "-->".
-fn cue_text<'a, 'b>(block: &'a [&'b str]) -> Option<&'a [&'b str]> {
-    let timed = match block.split_first() {
-        Some((first, rest)) if first.bytes().all(|b| b.is_ascii_digit()) => rest,
-        _ => block,
-    };
-    let (stamp, text) = timed.split_first()?;
-    parse_srt_timestamp_line(stamp)?;
-    let one_cue = !text.iter().any(|l| l.contains("-->"));
-    one_cue.then_some(text)
+/// True when `path` has a `.srt` extension (case-insensitive)
+pub(super) fn is_srt_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
 }
 
-/// The text of every cue of an SRT file without whole `[TAG]` words.
-/// `Err` holds the number, counted from 1, of the first block that cannot be read.
-fn srt_text(content: &str) -> Result<String, usize> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let lines: Vec<&str> = content.lines().map(str::trim).collect();
-    let blocks = lines.split(|l| l.is_empty()).filter(|b| !b.is_empty());
-    let mut kept = String::new();
-    for (i, block) in blocks.enumerate() {
-        let text = cue_text(block).ok_or(i + 1)?;
-        for token in text.iter().flat_map(|l| l.split_whitespace()) {
-            if !(token.starts_with('[') && token.ends_with(']')) {
-                kept.push_str(token);
-                kept.push(' ');
-            }
-        }
+/// Parses an `.srt` file into timed cues, failing closed on missing files or invalid cues.
+pub(super) fn read_srt_cues(path: &Path) -> CliResult<Vec<TimedCue>> {
+    if !path.exists() {
+        return Err(CliError::FileNotFound(path.display().to_string()));
     }
-    Ok(kept)
+    let content = crate::cli::fs_io::read_to_string(path)?;
+    parse_srt_cues(&content).map_err(|block| {
+        CliError::InvalidArgument(format!(
+            "{}: cannot read SRT cue block {block}",
+            path.display()
+        ))
+    })
 }
 
 /// Word errors of one alignment, split by kind
@@ -247,35 +235,39 @@ fn summary_with_range(
 
 /// Words of a reference or hypothesis file; `.srt` by extension, anything else is plain text
 fn read_words(path: &Path) -> CliResult<Vec<String>> {
+    if is_srt_path(path) {
+        let cues = read_srt_cues(path)?;
+        return Ok(cues.into_iter().flat_map(|c| c.words).collect());
+    }
     if !path.exists() {
         return Err(CliError::FileNotFound(path.display().to_string()));
     }
     let content = crate::cli::fs_io::read_to_string(path)?;
-    let is_srt = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("srt"));
-    if !is_srt {
-        return Ok(normalize_words(&content));
-    }
-    let text = srt_text(&content).map_err(|block| {
-        CliError::InvalidArgument(format!(
-            "{}: cannot read SRT cue block {block}",
-            path.display()
-        ))
-    })?;
-    Ok(normalize_words(&text))
+    Ok(normalize_words(&content))
 }
 
-/// Words of a reference file; an error when there are none
-fn reference_file_words(path: &Path) -> CliResult<Vec<String>> {
-    let words = read_words(path)?;
+/// Reads words and optional timed cues (present for `.srt` files)
+pub(super) fn read_words_and_cues(path: &Path) -> CliResult<(Vec<String>, Option<Vec<TimedCue>>)> {
+    if is_srt_path(path) {
+        let cues = read_srt_cues(path)?;
+        let words = cues.iter().flat_map(|c| c.words.iter().cloned()).collect();
+        return Ok((words, Some(cues)));
+    }
+    Ok((read_words(path)?, None))
+}
+
+/// Words and optional timed cues of a reference file; an error when there are no words
+pub(super) fn reference_file_words_and_cues(
+    path: &Path,
+) -> CliResult<(Vec<String>, Option<Vec<TimedCue>>)> {
+    let (words, cues) = read_words_and_cues(path)?;
     if words.is_empty() {
         return Err(CliError::InvalidArgument(format!(
             "reference {} has no words after the word rules",
             path.display()
         )));
     }
-    Ok(words)
+    Ok((words, cues))
 }
 
 /// Entry point of `score` when `--reference` is given.
@@ -290,24 +282,31 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
     let kind = args
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--reference needs --reference-kind".into()))?;
-    let reference = reference_file_words(reference_path)?;
+    let (reference, ref_cues) = reference_file_words_and_cues(reference_path)?;
     let input = args
         .input
         .as_deref()
         .ok_or_else(|| CliError::InvalidArgument("-f is required with --reference".into()))?;
-    let hypothesis = read_words(input)?;
+    let (hypothesis, hyp_cues) = read_words_and_cues(input)?;
     let errors = count_word_errors(&reference, &hypothesis);
     let term_errors = args
         .terms
         .as_deref()
         .map(|p| load_terms(p).map(|t| count_term_errors(&reference, &hypothesis, &t)))
         .transpose()?;
+    let timing = match (&ref_cues, &hyp_cues) {
+        (Some(r), Some(h)) => compute_timing_metrics(r, h),
+        _ => None,
+    };
     let line = if global.json {
-        report::file_report(kind, errors, reference.len(), term_errors)?
+        report::file_report(kind, errors, reference.len(), term_errors, timing)?
     } else {
         let mut s = summary_line(kind, errors, reference.len());
         if let Some(te) = term_errors {
             s.push_str(&te.format_suffix());
+        }
+        if let Some(tm) = timing {
+            s.push_str(&tm.format_suffix());
         }
         s
     };
@@ -323,13 +322,50 @@ pub fn run_reference(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult
     Ok(CommandResult::success(line))
 }
 
+/// Entry point of `score --expect-silent`: verifies a silent or tone-only clip produced zero words.
+///
+/// # Errors
+/// Returns an error if `-f` is missing, the file is missing/unreadable, an SRT cue is malformed,
+/// or the hypothesis contains one or more invented words after the word rules.
+pub fn run_expect_silent(args: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
+    let input = args
+        .input
+        .as_deref()
+        .ok_or_else(|| CliError::InvalidArgument("-f is required with --expect-silent".into()))?;
+    let words = read_words(input)?;
+    let line = if global.json {
+        report::silent_report(&words)?
+    } else if words.is_empty() {
+        "SILENT PASS (0 invented words)".to_owned()
+    } else {
+        format!(
+            "SILENT FAIL ({} invented words: {})",
+            words.len(),
+            words.join(" ")
+        )
+    };
+    println!("{line}");
+    if !words.is_empty() {
+        return Err(CliError::InvalidArgument(format!(
+            "silent clip {} produced {} invented words",
+            input.display(),
+            words.len()
+        )));
+    }
+    Ok(CommandResult::success(line))
+}
+
 mod baseline;
 mod report;
 mod set;
 mod terms;
+mod timing;
 pub use baseline::{check_baseline, load_baseline, Baseline, BaselineKind};
 pub use set::run_set;
 pub use terms::{count_term_errors, load_terms, TermErrors};
+pub use timing::{
+    compute_timing_metrics, matched_word_timing_errors_ms, parse_srt_cues, TimedCue, TimingMetrics,
+};
 
 #[cfg(test)]
 mod tests;

@@ -647,6 +647,8 @@ fn row(errors: usize, words: usize) -> Scored {
             longest_lost_run: 0,
         },
         words,
+        timing: None,
+        timing_errors_ms: Vec::new(),
     }
 }
 
@@ -891,4 +893,320 @@ fn set_unreadable_srt_cue_refuses_the_whole_set() {
     let (result, printed) = run_set_captured(&dir, "a.txt\ta.txt\nbroken.srt\ta.txt\n");
     assert_eq!(printed, "", "the good row before the error was printed");
     assert_refused(result.map(|r| r.message), "broken.srt", 2);
+}
+
+#[test]
+fn timing_identical_srt_cues_is_zero_ms() {
+    let srt = "1\n00:00:00,000 --> 00:00:02,000\nhello world\n\n\
+               2\n00:00:02,500 --> 00:00:04,500\nrust audio\n";
+    let cues = parse_srt_cues(srt).expect("parse cues");
+    let tm = compute_timing_metrics(&cues, &cues).expect("timing");
+    assert_eq!(tm.matched_words, 4);
+    assert!((tm.mean_abs_error_ms - 0.0).abs() < 1e-9);
+    assert!((tm.median_abs_error_ms - 0.0).abs() < 1e-9);
+    assert!((tm.p95_abs_error_ms - 0.0).abs() < 1e-9);
+    assert!((tm.max_abs_error_ms - 0.0).abs() < 1e-9);
+}
+
+#[test]
+fn timing_shifted_srt_cues_reports_exact_shift_ms() {
+    let ref_srt = "1\n00:00:00,000 --> 00:00:02,000\nhello world\n\n\
+                   2\n00:00:03,000 --> 00:00:05,000\ntesting timing\n";
+    let hyp_srt = "1\n00:00:00,250 --> 00:00:02,250\nhello world\n\n\
+                   2\n00:00:03,250 --> 00:00:05,250\ntesting timing\n";
+    let ref_file = temp_file("timing-shift-ref.srt", ref_srt);
+    let hyp_file = temp_file("timing-shift-hyp.srt", hyp_srt);
+
+    let text_args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        hyp_file.to_str().expect("utf8"),
+        "--reference",
+        ref_file.to_str().expect("utf8"),
+        "--reference-kind",
+        "human-checked",
+    ])
+    .expect("parse text");
+    let text_out = run(text_args).expect("run text").message;
+    assert!(
+        text_out
+            .contains("timing MAE 250ms (median 250ms, p95 250ms, max 250ms over 4 matched words)"),
+        "unexpected text: {text_out}"
+    );
+
+    let json_args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "-f",
+        hyp_file.to_str().expect("utf8"),
+        "--reference",
+        ref_file.to_str().expect("utf8"),
+        "--reference-kind",
+        "human-checked",
+    ])
+    .expect("parse json");
+    let report = json(&run(json_args).expect("run json").message);
+    assert_eq!(report["timing"]["matched_words"], 4);
+    assert!((report["timing"]["mean_abs_error_ms"].as_f64().expect("f64") - 250.0).abs() < 1e-6);
+    assert!(
+        (report["timing"]["median_abs_error_ms"]
+            .as_f64()
+            .expect("f64")
+            - 250.0)
+            .abs()
+            < 1e-6
+    );
+    assert!((report["timing"]["p95_abs_error_ms"].as_f64().expect("f64") - 250.0).abs() < 1e-6);
+    assert!((report["timing"]["max_abs_error_ms"].as_f64().expect("f64") - 250.0).abs() < 1e-6);
+}
+
+#[test]
+fn timing_split_cue_interpolates_to_zero_ms() {
+    let ref_cues = parse_srt_cues("1\n00:00:00,000 --> 00:00:02,000\nhello world\n").expect("ref");
+    let hyp_cues = parse_srt_cues(
+        "1\n00:00:00,000 --> 00:00:01,000\nhello\n\n\
+         2\n00:00:01,000 --> 00:00:02,000\nworld\n",
+    )
+    .expect("hyp");
+    let tm = compute_timing_metrics(&ref_cues, &hyp_cues).expect("timing");
+    assert_eq!(tm.matched_words, 2);
+    assert!(tm.max_abs_error_ms < 1e-9);
+}
+
+#[test]
+fn timing_no_matched_words_is_not_measured() {
+    let ref_file = temp_file(
+        "timing-nomatch-ref.srt",
+        "1\n00:00:00,000 --> 00:00:01,000\nalpha beta\n",
+    );
+    let hyp_file = temp_file(
+        "timing-nomatch-hyp.srt",
+        "1\n00:00:00,000 --> 00:00:01,000\ngamma delta\n",
+    );
+    let args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "-f",
+        hyp_file.to_str().expect("utf8"),
+        "--reference",
+        ref_file.to_str().expect("utf8"),
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse");
+    let report = json(&run(args).expect("run").message);
+    assert!(
+        report.get("timing").is_none(),
+        "expected omitted timing: {report}"
+    );
+}
+
+#[test]
+fn timing_reversed_srt_cue_is_refused() {
+    let reversed = "1\n00:00:05,000 --> 00:00:02,000\nhello\n";
+    assert_eq!(parse_srt_cues(reversed), Err(1));
+}
+
+#[test]
+fn set_srt_pairs_report_per_row_and_pooled_timing_in_text_and_json() {
+    let dir = set_dir("timing-set");
+    write_file(
+        &dir,
+        "r1.srt",
+        "1\n00:00:00,000 --> 00:00:02,000\none two\n",
+    );
+    write_file(
+        &dir,
+        "h1.srt",
+        "1\n00:00:00,100 --> 00:00:02,100\none two\n",
+    );
+    write_file(
+        &dir,
+        "r2.srt",
+        "1\n00:00:00,000 --> 00:00:02,000\nthree four\n",
+    );
+    write_file(
+        &dir,
+        "h2.srt",
+        "1\n00:00:00,300 --> 00:00:02,300\nthree four\n",
+    );
+
+    let (res, printed) = run_set_captured(&dir, "h1.srt\tr1.srt\nh2.srt\tr2.srt\n");
+    res.expect("text set run");
+    assert!(
+        printed.contains("h1.srt:") && printed.contains("timing MAE 100ms"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("h2.srt:") && printed.contains("timing MAE 300ms"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("TOTAL WER")
+            && printed.contains(
+                "timing MAE 200ms (median 200ms, p95 300ms, max 300ms over 4 matched words)"
+            ),
+        "{printed}"
+    );
+
+    let list_path = dir.join("list.tsv");
+    let json_args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_path.to_str().expect("utf8"),
+        "--reference-kind",
+        "human-checked",
+    ])
+    .expect("parse json set");
+    let report = json(&run(json_args).expect("run json set").message);
+    assert_eq!(report["rows"][0]["timing"]["matched_words"], 2);
+    assert!(
+        (report["rows"][0]["timing"]["mean_abs_error_ms"]
+            .as_f64()
+            .expect("f64")
+            - 100.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (report["rows"][1]["timing"]["mean_abs_error_ms"]
+            .as_f64()
+            .expect("f64")
+            - 300.0)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(report["total"]["timing"]["matched_words"], 4);
+    assert!(
+        (report["total"]["timing"]["mean_abs_error_ms"]
+            .as_f64()
+            .expect("f64")
+            - 200.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (report["total"]["timing"]["max_abs_error_ms"]
+            .as_f64()
+            .expect("f64")
+            - 300.0)
+            .abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn expect_silent_passes_on_empty_and_blank_audio_tag_srt() {
+    let blank_srt = temp_file(
+        "silent-blank.srt",
+        "1\n00:00:00,000 --> 00:00:05,000\n[BLANK_AUDIO]\n",
+    );
+    let text_args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        blank_srt.to_str().expect("utf8"),
+        "--expect-silent",
+    ])
+    .expect("parse text");
+    let res = run(text_args).expect("blank audio passes");
+    assert_eq!(res.message, "SILENT PASS (0 invented words)");
+
+    let json_args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "-f",
+        blank_srt.to_str().expect("utf8"),
+        "--expect-silent",
+    ])
+    .expect("parse json");
+    let report = json(&run(json_args).expect("json pass").message);
+    assert_eq!(report["expect_silent"], true);
+    assert_eq!(report["invented"], 0);
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["words"], serde_json::json!([]));
+    assert!(report["word_rules"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+fn expect_silent_fails_on_planted_hallucinated_words() {
+    let noisy_srt = temp_file(
+        "silent-hallucinated.srt",
+        "1\n00:00:00,000 --> 00:00:05,000\nThank you.\n",
+    );
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        noisy_srt.to_str().expect("utf8"),
+        "--expect-silent",
+    ])
+    .expect("parse");
+    let err = run(args).expect_err("hallucinated words must fail");
+    assert!(
+        err.to_string().contains("produced 2 invented words"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn expect_silent_refuses_malformed_srt_and_missing_file() {
+    let broken = temp_file("silent-broken.srt", "not a valid srt cue\n");
+    let args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        broken.to_str().expect("utf8"),
+        "--expect-silent",
+    ])
+    .expect("parse");
+    let err = run(args).expect_err("malformed srt must fail");
+    assert!(
+        err.to_string().contains("cannot read SRT cue block 1"),
+        "{err}"
+    );
+
+    let missing_args = parse(&[
+        "whisper-apr",
+        "score",
+        "-f",
+        "/nonexistent/wapr_silent_missing.srt",
+        "--expect-silent",
+    ])
+    .expect("parse missing");
+    assert!(matches!(run(missing_args), Err(CliError::FileNotFound(_))));
+}
+
+#[test]
+fn expect_silent_conflicts_with_reference_and_set() {
+    for argv in [
+        &[
+            "whisper-apr",
+            "score",
+            "-f",
+            "a.srt",
+            "--expect-silent",
+            "--reference",
+            "r.srt",
+            "--reference-kind",
+            "script",
+        ][..],
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--expect-silent",
+        ][..],
+    ] {
+        assert!(parse(argv).is_err(), "{argv:?}");
+    }
 }
