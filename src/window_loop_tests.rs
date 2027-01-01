@@ -708,3 +708,200 @@ fn non_final_advance_truncates_covered_samples_as_before() {
     .expect("the stand-in decoder never fails");
     assert_eq!(starts, [0, 262_079]);
 }
+
+/// Normalized active-speech PCM (`[-0.1, 0.1]`, RMS ~0.0707 >> 0.005) for `#204` tests.
+fn active_audio(secs: usize) -> Vec<f32> {
+    (0..secs * 16_000)
+        .map(|i| 0.1 * ((i as f32) * 0.05).sin())
+        .collect()
+}
+
+/// #204 — a 30 s active-speech window that emits one sparse cue to the window edge
+/// is retried once on a 20 s window and recovers the passage.
+#[test]
+fn sparse_window_is_retried_and_recovers_passage() {
+    let pcm = active_audio(65);
+    let mut calls: Vec<usize> = Vec::new();
+    let out = WhisperApr::transcribe_windows(&pcm, &TranscribeOptions::default(), |w, _| {
+        calls.push(w.len());
+        let secs = w.len() as f32 / RATE;
+        if calls.len() == 1 {
+            // 30 s decode stops early: 5 words claiming 29.98 s
+            assert_eq!(w.len(), 30 * 16_000);
+            return Ok(result(vec![Segment {
+                start: 0.0,
+                end: 29.98,
+                text: "The letter ran as follows.".to_string(),
+                tokens: vec![],
+            }]));
+        }
+        if calls.len() == 2 {
+            // Bounded 20 s retry recovers the passage
+            assert_eq!(w.len(), 20 * 16_000);
+            return Ok(result(vec![
+                Segment {
+                    start: 0.0,
+                    end: 9.0,
+                    text: "The letter ran as follows and continued with many spoken words here."
+                        .to_string(),
+                    tokens: vec![],
+                },
+                Segment {
+                    start: 9.0,
+                    end: 18.0,
+                    text: "Every sentence in the passage was recovered cleanly without loss."
+                        .to_string(),
+                    tokens: vec![],
+                },
+            ]));
+        }
+        // Subsequent windows decode normally at >= 1 word/sec
+        let words: Vec<String> = (0..(secs as usize).max(1))
+            .map(|i| format!("w{}_{i}", calls.len()))
+            .collect();
+        Ok(result(vec![Segment {
+            start: 0.0,
+            end: secs,
+            text: words.join(" "),
+            tokens: vec![],
+        }]))
+    })
+    .expect("stand-in decoder never fails");
+
+    assert!(
+        out.text
+            .contains("Every sentence in the passage was recovered cleanly"),
+        "expected recovered passage, got: {}",
+        out.text
+    );
+    assert_eq!(calls[0], 30 * 16_000);
+    assert_eq!(calls[1], 20 * 16_000);
+    assert_eq!(
+        calls.len(),
+        4,
+        "1 sparse + 1 retry + 2 remaining windows: {calls:?}"
+    );
+}
+
+/// #204 — a normal active-speech window (>= 0.5 words/sec) is never retried.
+#[test]
+fn normal_window_is_not_retried() {
+    let pcm = active_audio(65);
+    let mut calls: Vec<usize> = Vec::new();
+    let out = WhisperApr::transcribe_windows(&pcm, &TranscribeOptions::default(), |w, _| {
+        calls.push(w.len());
+        let secs = w.len() as f32 / RATE;
+        let words: Vec<String> = (0..(secs as usize).max(1))
+            .map(|i| format!("tok{}_{i}", calls.len()))
+            .collect();
+        Ok(result(vec![Segment {
+            start: 0.0,
+            end: secs,
+            text: words.join(" "),
+            tokens: vec![],
+        }]))
+    })
+    .expect("stand-in decoder never fails");
+
+    assert_eq!(calls, [30 * 16_000, 30 * 16_000, 5 * 16_000]);
+    assert!(out.text.contains("tok1_0") && out.text.contains("tok3_0"));
+}
+
+/// #204 — if the single 20 s retry is also sparse, the retry stops and the loop
+/// moves on without looping or retrying a second time.
+#[test]
+fn second_sparse_answer_ends_retry() {
+    let pcm = active_audio(65);
+    let mut calls: Vec<usize> = Vec::new();
+    let out = WhisperApr::transcribe_windows(&pcm, &TranscribeOptions::default(), |w, _| {
+        calls.push(w.len());
+        let secs = w.len() as f32 / RATE;
+        Ok(result(vec![Segment {
+            start: 0.0,
+            end: secs,
+            text: "The letter ran as follows.".to_string(),
+            tokens: vec![],
+        }]))
+    })
+    .expect("stand-in decoder never fails");
+
+    // Window 1 (30s) + 1 retry (20s), Window 2 (30s) + 1 retry (20s), Window 3 (5s, <=20s no retry)
+    assert_eq!(
+        calls,
+        [
+            30 * 16_000,
+            20 * 16_000,
+            30 * 16_000,
+            20 * 16_000,
+            5 * 16_000
+        ]
+    );
+    assert!(out.text.contains("The letter ran as follows."));
+}
+
+/// #204 — a 30 s window with only 2 s of active speech and 28 s of silence is NOT
+/// retried even when the cue spans 30 s with 5 words.
+#[test]
+fn sparse_window_with_mostly_silence_is_not_retried() {
+    let mut pcm = vec![0.0_f32; 65 * 16_000];
+    for (i, sample) in pcm[..2 * 16_000].iter_mut().enumerate() {
+        *sample = 0.1 * ((i as f32) * 0.05).sin();
+    }
+    let mut calls: Vec<usize> = Vec::new();
+    let _out = WhisperApr::transcribe_windows(&pcm, &TranscribeOptions::default(), |w, _| {
+        calls.push(w.len());
+        let secs = w.len() as f32 / RATE;
+        Ok(result(vec![Segment {
+            start: 0.0,
+            end: secs,
+            text: "The letter ran as follows.".to_string(),
+            tokens: vec![],
+        }]))
+    })
+    .expect("stand-in decoder never fails");
+
+    assert_eq!(calls, [30 * 16_000, 30 * 16_000, 5 * 16_000]);
+}
+
+/// #204 — standalone 30 s clip (`audio.len() == CHUNK_SAMPLES`, matching `--duration 30000`)
+/// retries once on 20 s and decodes the remaining tail when sparse.
+#[test]
+fn standalone_30s_sparse_window_recovers_passage() {
+    let pcm = active_audio(30);
+    let mut calls: Vec<usize> = Vec::new();
+    let out = WhisperApr::transcribe_windows(&pcm, &TranscribeOptions::default(), |w, _| {
+        calls.push(w.len());
+        match calls.len() {
+            1 => Ok(result(vec![Segment {
+                start: 0.0,
+                end: 29.98,
+                text: "The letter ran as follows.".to_string(),
+                tokens: vec![],
+            }])),
+            2 => Ok(result(vec![Segment {
+                start: 0.0,
+                end: 18.0,
+                text: "The letter ran as follows and continued across the first eighteen seconds."
+                    .to_string(),
+                tokens: vec![],
+            }])),
+            _ => Ok(result(vec![Segment {
+                start: 0.0,
+                end: w.len() as f32 / RATE,
+                text: "Then the speaker finished the rest of the passage.".to_string(),
+                tokens: vec![],
+            }])),
+        }
+    })
+    .expect("stand-in decoder never fails");
+
+    assert_eq!(
+        calls.len(),
+        3,
+        "30s sparse + 20s retry + 12s tail: {calls:?}"
+    );
+    assert_eq!(calls[0], 30 * 16_000);
+    assert_eq!(calls[1], 20 * 16_000);
+    assert!(out.text.contains("first eighteen seconds"));
+    assert!(out.text.contains("rest of the passage"));
+}

@@ -19,6 +19,22 @@ const KNOWN_OUTROS: &[&[&str]] = &[
 /// Minimum consecutive repetitions of a trailing phrase to flag hallucination.
 const MIN_TRAILING_REPEATS: usize = 3;
 
+/// Minimum cue span (seconds) and active-speech duration required before a
+/// single edge-reaching cue is treated as suspiciously sparse (`#204`).
+pub const SPARSE_WINDOW_MIN_SPAN_SECS: f32 = 8.0;
+
+/// Maximum speech units per second below which a long edge-reaching cue is
+/// considered suspiciously sparse (`#204`).
+pub const SPARSE_WINDOW_MAX_WPS: f32 = 0.5;
+
+/// Shorter retry window length (seconds) used for the single bounded retry
+/// when a 30 s window stops early on active speech (`#204`).
+pub const SPARSE_RETRY_WINDOW_SECS: usize = 20;
+
+/// Upper bound on frame mean-square energy for normalized PCM (`<= 2.0` RMS),
+/// rejecting non-PCM synthetic index buffers.
+const MAX_NORMALIZED_PCM_MEAN_SQ: f32 = 4.0;
+
 /// Configuration for Whisper chunk-level inference guards.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChunkGuardConfig {
@@ -272,6 +288,107 @@ fn tokens_match_overlap(prev: &[String], next: &[(usize, String)], k: usize) -> 
         .iter()
         .zip(&next[..k])
         .all(|(a, (_, b))| !a.is_empty() && a == b)
+}
+
+/// Measures the duration (in seconds) of active normalized PCM speech in `pcm` (`#204`).
+///
+/// Scans `pcm` in 20 ms frames and sums frames whose mean-square energy lies in
+/// `[cfg.min_rms_energy^2, 4.0]`. Non-finite or out-of-range frames (`mean_sq > 4.0`)
+/// are ignored so synthetic sample-index buffers are not mistaken for active speech.
+#[must_use]
+pub fn active_speech_duration_secs(pcm: &[f32], sample_rate: u32, cfg: &ChunkGuardConfig) -> f32 {
+    if pcm.is_empty()
+        || sample_rate == 0
+        || !cfg.min_rms_energy.is_finite()
+        || cfg.min_rms_energy <= 0.0
+    {
+        return 0.0;
+    }
+
+    let frame_len = (sample_rate as usize / 50).max(1);
+    let threshold_sq = cfg.min_rms_energy * cfg.min_rms_energy;
+    if !threshold_sq.is_finite() {
+        return 0.0;
+    }
+
+    let mut active_samples: usize = 0;
+    for frame in pcm.chunks(frame_len) {
+        let sum_sq: f32 = frame.iter().map(|&s| s * s).sum();
+        let mean_sq = sum_sq / (frame.len() as f32);
+        if mean_sq.is_finite() && mean_sq >= threshold_sq && mean_sq <= MAX_NORMALIZED_PCM_MEAN_SQ {
+            active_samples += frame.len();
+        }
+    }
+
+    active_samples as f32 / sample_rate as f32
+}
+
+/// Returns `true` when `ch` is a CJK ideograph or kana character.
+const fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+/// Counts speech units in `text` for density estimation (`#204`).
+///
+/// Space-delimited non-CJK words count as 1 unit each; CJK characters (which carry
+/// no word spaces) contribute `(cjk_chars + 1) / 2` units so CJK cues are not
+/// misclassified as single-word sparse cues.
+#[must_use]
+pub fn count_speech_units(text: &str) -> usize {
+    let mut units: usize = 0;
+    let mut cjk_chars: usize = 0;
+    for token in text.split_whitespace() {
+        let mut token_cjk = 0usize;
+        let mut has_non_cjk_alnum = false;
+        for ch in token.chars() {
+            if is_cjk_char(ch) {
+                token_cjk += 1;
+            } else if ch.is_alphanumeric() {
+                has_non_cjk_alnum = true;
+            }
+        }
+        cjk_chars += token_cjk;
+        if has_non_cjk_alnum {
+            units += 1;
+        }
+    }
+    units + cjk_chars.div_ceil(2)
+}
+
+/// Returns `true` when a single cue stretching to the window edge has implausibly
+/// few speech units for both its claimed span and the window's active speech (`#204`).
+#[must_use]
+pub fn is_sparse_edge_cue(
+    cue_span_secs: f32,
+    reaches_edge: bool,
+    cue_text: &str,
+    window_secs: f32,
+    pcm: &[f32],
+    sample_rate: u32,
+    cfg: &ChunkGuardConfig,
+) -> bool {
+    if !reaches_edge
+        || !window_secs.is_finite()
+        || window_secs <= SPARSE_RETRY_WINDOW_SECS as f32
+        || !cue_span_secs.is_finite()
+        || cue_span_secs < SPARSE_WINDOW_MIN_SPAN_SECS
+    {
+        return false;
+    }
+
+    let units = count_speech_units(cue_text) as f32;
+    if units / cue_span_secs >= SPARSE_WINDOW_MAX_WPS {
+        return false;
+    }
+
+    let active_secs = active_speech_duration_secs(pcm, sample_rate, cfg);
+    active_secs >= SPARSE_WINDOW_MIN_SPAN_SECS && (units / active_secs) < SPARSE_WINDOW_MAX_WPS
 }
 
 #[cfg(test)]

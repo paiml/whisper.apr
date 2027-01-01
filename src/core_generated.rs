@@ -1067,6 +1067,185 @@ impl WhisperApr {
     ///
     /// # Errors
     /// Returns the first error of `decode_window`; no partial transcript.
+    /// Sums speech units across a slice of segments (`#204`).
+    fn total_speech_units(segments: &[Segment]) -> usize {
+        segments
+            .iter()
+            .map(|s| inference::chunk_guards::count_speech_units(&s.text))
+            .sum()
+    }
+
+    /// Attempts a single bounded 20 s retry for a sparse edge-reaching single cue (`#204`).
+    ///
+    /// Returns `Some((kept, seek, retry_len, retry_last, retry_single))` only when the
+    /// retry is non-silent, emits timed segments, and yields strictly more speech units.
+    #[allow(clippy::too_many_arguments)]
+    fn try_sparse_window_retry<W: Into<DecodedWindow>>(
+        audio: &[f32],
+        offset: usize,
+        window: &[f32],
+        time_offset: f32,
+        decoded_until: f32,
+        primary_cue: &Segment,
+        options: &TranscribeOptions,
+        guard_cfg: &inference::chunk_guards::ChunkGuardConfig,
+        decode_window: &mut impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
+    ) -> WhisperResult<Option<(Vec<Segment>, f32, usize, bool, bool)>> {
+        const SPARSE_RETRY_SAMPLES: usize =
+            inference::chunk_guards::SPARSE_RETRY_WINDOW_SECS * audio::SAMPLE_RATE as usize;
+        let sample_rate = audio::SAMPLE_RATE as f32;
+        let window_secs = window.len() as f32 / sample_rate;
+        if window.len() <= SPARSE_RETRY_SAMPLES
+            || !inference::chunk_guards::is_sparse_edge_cue(
+                primary_cue.end - primary_cue.start,
+                primary_cue.end > time_offset + window_secs - Self::WINDOW_EDGE_SECS,
+                &primary_cue.text,
+                window_secs,
+                window,
+                audio::SAMPLE_RATE,
+                guard_cfg,
+            )
+        {
+            return Ok(None);
+        }
+
+        let retry_end = offset + SPARSE_RETRY_SAMPLES;
+        let retry_window = &audio[offset..retry_end];
+        let retry_secs = retry_window.len() as f32 / sample_rate;
+        let retry_last = retry_end >= audio.len();
+        let retry_measured =
+            DecodedWindow::reported(decode_window(retry_window, options)?, time_offset, options);
+        let retry_single = retry_measured.single_timestamp_ending;
+        let (retry_decoded, retry_silent) = retry_measured.heard(options);
+        if retry_silent || retry_decoded.segments.is_empty() {
+            return Ok(None);
+        }
+
+        let (retry_kept, retry_seek) = Self::seek_window_segments(
+            retry_decoded.segments,
+            retry_secs,
+            time_offset,
+            retry_last,
+            decoded_until,
+        );
+        let primary_units = inference::chunk_guards::count_speech_units(&primary_cue.text);
+        if Self::total_speech_units(&retry_kept) > primary_units {
+            Ok(Some((
+                retry_kept,
+                retry_seek,
+                retry_window.len(),
+                retry_last,
+                retry_single,
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Decodes the trailing slice after a standalone 20–30 s sparse retry (`#204`).
+    fn decode_standalone_tail<W: Into<DecodedWindow>>(
+        audio: &[f32],
+        tail_offset: usize,
+        retry_seek: f32,
+        options: &TranscribeOptions,
+        decode_window: &mut impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
+    ) -> WhisperResult<Vec<Segment>> {
+        if audio.len().saturating_sub(tail_offset) < audio::SAMPLE_RATE as usize / 2 {
+            return Ok(Vec::new());
+        }
+        let sample_rate = audio::SAMPLE_RATE as f32;
+        let tail = &audio[tail_offset..];
+        let tail_time = tail_offset as f32 / sample_rate;
+        let tail_secs = tail.len() as f32 / sample_rate;
+        let tail_measured =
+            DecodedWindow::reported(decode_window(tail, options)?, tail_time, options);
+        let (tail_decoded, tail_silent) = tail_measured.heard(options);
+        if tail_decoded.segments.is_empty() && (tail_silent || !tail_decoded.text.trim().is_empty())
+        {
+            return Ok(Self::untimed_cues(&tail_decoded.text, tail_secs, tail_time));
+        }
+        let (tail_kept, _) = Self::seek_window_segments(
+            tail_decoded.segments,
+            tail_secs,
+            tail_time,
+            true,
+            retry_seek,
+        );
+        Ok(tail_kept)
+    }
+
+    /// Single-window path (`audio.len() <= CHUNK_SAMPLES`), including the bounded 20 s
+    /// sparse-cue retry + tail decode for standalone 20–30 s clips (`#204`).
+    fn transcribe_single_window<W: Into<DecodedWindow>>(
+        audio: &[f32],
+        options: &TranscribeOptions,
+        guard_cfg: &inference::chunk_guards::ChunkGuardConfig,
+        decode_window: &mut impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
+    ) -> WhisperResult<TranscriptionResult> {
+        let sample_rate = audio::SAMPLE_RATE as f32;
+        let window = DecodedWindow::reported(decode_window(audio, options)?, 0.0, options);
+        let (mut decoded, silent) = window.heard(options);
+        let audio_secs = audio.len() as f32 / sample_rate;
+        let timed_cues = decoded.segments.len();
+        decoded.segments = if decoded.segments.is_empty() {
+            Self::untimed_cues(&decoded.text, audio_secs, 0.0)
+        } else {
+            Self::place_window_segments(decoded.segments, audio_secs, 0.0)
+        };
+        if !silent && timed_cues == 1 && decoded.segments.len() == 1 {
+            if let Some((mut all_segments, retry_seek, retry_len, _, retry_single)) =
+                Self::try_sparse_window_retry(
+                    audio,
+                    0,
+                    audio,
+                    0.0,
+                    0.0,
+                    &decoded.segments[0],
+                    options,
+                    guard_cfg,
+                    decode_window,
+                )?
+            {
+                let tail_offset = Self::next_window_advance(
+                    retry_len,
+                    retry_seek.max(0.0) * sample_rate,
+                    false,
+                    retry_single,
+                );
+                let tail_kept = Self::decode_standalone_tail(
+                    audio,
+                    tail_offset,
+                    retry_seek,
+                    options,
+                    decode_window,
+                )?;
+                all_segments.extend(tail_kept);
+                let all_segments =
+                    inference::chunk_guards::window_sanitize::sanitize_window_segments(
+                        all_segments,
+                        audio,
+                        audio::SAMPLE_RATE,
+                        guard_cfg,
+                    );
+                let text = Self::text_of(&all_segments);
+                let segments = timestamps::split_long_segments(
+                    &Self::stitch_segments(all_segments),
+                    Self::MAX_SUBTITLE_SECS,
+                );
+                return Ok(TranscriptionResult {
+                    text,
+                    language: decoded.language,
+                    segments,
+                    profiling: None,
+                });
+            }
+        }
+        if decoded.segments.len() < timed_cues {
+            decoded.text = Self::text_of(&decoded.segments);
+        }
+        Ok(decoded)
+    }
+
     #[provable_contracts_macros::contract(
         "whisper-chunk-advance-v1",
         equation = "timeline_coverage"
@@ -1077,26 +1256,17 @@ impl WhisperApr {
         mut decode_window: impl FnMut(&[f32], &TranscribeOptions) -> WhisperResult<W>,
     ) -> WhisperResult<TranscriptionResult> {
         let _ = crate::decode_stats::validate_no_speech_thold(options.no_speech_thold)?;
+        let guard_cfg = inference::chunk_guards::ChunkGuardConfig::default();
+        let sample_rate = audio::SAMPLE_RATE as f32;
+
         // Audio that fits one window is decoded as it is. The decoder can still
         // claim 30 s of speech for a 2 s recording, so its cues are bounded too.
-        // The text stays as the model wrote it unless bounding drops a cue.
+        // The text stays as the model wrote it unless bounding drops a cue or a
+        // sparse edge-reaching cue triggers one bounded 20 s retry (#204).
         if audio.len() <= Self::CHUNK_SAMPLES {
-            let window = DecodedWindow::reported(decode_window(audio, options)?, 0.0, options);
-            let (mut decoded, _) = window.heard(options);
-            let audio_secs = audio.len() as f32 / audio::SAMPLE_RATE as f32;
-            let timed_cues = decoded.segments.len();
-            decoded.segments = if decoded.segments.is_empty() {
-                Self::untimed_cues(&decoded.text, audio_secs, 0.0)
-            } else {
-                Self::place_window_segments(decoded.segments, audio_secs, 0.0)
-            };
-            if decoded.segments.len() < timed_cues {
-                decoded.text = Self::text_of(&decoded.segments);
-            }
-            return Ok(decoded);
+            return Self::transcribe_single_window(audio, options, &guard_cfg, &mut decode_window);
         }
 
-        let sample_rate = audio::SAMPLE_RATE as f32;
         // One language for the whole recording.
         let language = options.language.clone().unwrap_or_else(|| "en".to_string());
         let window_options = TranscribeOptions {
@@ -1138,13 +1308,42 @@ impl WhisperApr {
                 continue;
             }
             let last = window_end >= audio.len();
-            let (kept, seek) = Self::seek_window_segments(
+            let (mut kept, mut seek) = Self::seek_window_segments(
                 decoded.segments,
                 window_secs,
                 time_offset,
                 last,
                 decoded_until,
             );
+            let mut used_window_len = window.len();
+            let mut used_last = last;
+            let mut used_single = single;
+
+            // #204: If a single cue claims a long span to the window edge with
+            // implausibly few words on active speech, retry once on a shorter
+            // 20 s window and keep the retry only when it yields more words.
+            if !silent && kept.len() == 1 {
+                if let Some((retry_kept, retry_seek, retry_len, retry_last, retry_single)) =
+                    Self::try_sparse_window_retry(
+                        audio,
+                        offset,
+                        window,
+                        time_offset,
+                        decoded_until,
+                        &kept[0],
+                        &window_options,
+                        &guard_cfg,
+                        &mut decode_window,
+                    )?
+                {
+                    kept = retry_kept;
+                    seek = retry_seek;
+                    used_window_len = retry_len;
+                    used_last = retry_last;
+                    used_single = retry_single;
+                }
+            }
+
             all_segments.extend(kept);
 
             // Advance to where the timeline now ends, never past what the
@@ -1152,14 +1351,14 @@ impl WhisperApr {
             // 14s of speech in issue #84.
             let covered = (seek - time_offset).max(0.0) * sample_rate;
             decoded_until = seek;
-            offset += Self::next_window_advance(window.len(), covered, last, single);
+            offset += Self::next_window_advance(used_window_len, covered, used_last, used_single);
         }
 
         let all_segments = inference::chunk_guards::window_sanitize::sanitize_window_segments(
             all_segments,
             audio,
             audio::SAMPLE_RATE,
-            &inference::chunk_guards::ChunkGuardConfig::default(),
+            &guard_cfg,
         );
         // The text is the kept cues, so the two agree.
         let text = Self::text_of(&all_segments);
