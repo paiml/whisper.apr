@@ -1,4 +1,5 @@
 use super::set::{self, pooled_range, Scored};
+use super::transcribe::ClipTranscriber;
 use super::*;
 use crate::cli::commands::{CliResult, CommandResult};
 use crate::cli::parity::levenshtein_distance;
@@ -1679,4 +1680,588 @@ fn whisper_apr_transcriber_open_refuses_missing_model_and_unavailable_gpu() {
         .expect("gpu without feature must fail closed");
         assert!(err.to_string().contains("realizar-gpu"), "{err}");
     }
+}
+
+// =========================================================================
+// #182 Item 4: whisper.cpp second engine, SHA-256 hashes, matching #95 settings
+// =========================================================================
+
+fn write_tiny_pcm_wav(path: &Path, duration_secs: f32) {
+    let sample_rate: u32 = 16_000;
+    let num_samples = (sample_rate as f32 * duration_secs) as u32;
+    let data_bytes = num_samples * 2;
+    let riff_size = 36 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav.resize(44 + data_bytes as usize, 0);
+    fs::write(path, wav).expect("write wav");
+}
+
+#[test]
+fn sha256_file_hex_matches_fips_vectors() {
+    use crate::timestamps::alignment::align_window::{sha256_file_hex, sha256_hex};
+
+    let dir = TempDir::new().expect("tempdir");
+
+    // 0, 3, 55, 56 (NIST 2-block), 63, 64, 65 byte padding boundaries
+    let cases: &[(&str, &[u8], Option<&str>)] = &[
+        (
+            "empty.bin",
+            b"",
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        ),
+        (
+            "abc.bin",
+            b"abc",
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        ),
+        ("len55.bin", &[b'x'; 55], None),
+        (
+            "len56_nist.bin",
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            Some("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+        ),
+        ("len63.bin", &[b'y'; 63], None),
+        ("len64.bin", &[b'z'; 64], None),
+        ("len65.bin", &[b'w'; 65], None),
+    ];
+    for (name, bytes, expected_nist) in cases {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).expect("write fixture");
+        let got = sha256_file_hex(&path).expect("hash fixture");
+        assert_eq!(got, sha256_hex(bytes), "mismatch on {name}");
+        if let Some(nist) = expected_nist {
+            assert_eq!(got, *nist, "NIST mismatch on {name}");
+        }
+    }
+
+    // Multi-chunk >64 KiB streaming (65,537 bytes)
+    let multi_chunk: Vec<u8> = (0..65_537_usize).map(|i| (i % 251) as u8).collect();
+    let multi_path = dir.path().join("chunk65537.bin");
+    fs::write(&multi_path, &multi_chunk).expect("write multi_chunk");
+    assert_eq!(
+        sha256_file_hex(&multi_path).expect("multi_chunk sha"),
+        sha256_hex(&multi_chunk)
+    );
+
+    // Official NIST 1,000,000 'a' long-message vector
+    let million_a = vec![b'a'; 1_000_000];
+    let million_path = dir.path().join("million_a.bin");
+    fs::write(&million_path, &million_a).expect("write million_a");
+    assert_eq!(
+        sha256_file_hex(&million_path).expect("million_a sha"),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+
+    // Non-regular files must be refused fail-closed without hanging
+    let dir_err = sha256_file_hex(dir.path()).expect_err("directory must be rejected");
+    assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    #[cfg(unix)]
+    {
+        let dev_null = Path::new("/dev/null");
+        let err = sha256_file_hex(dev_null).expect_err("/dev/null must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let fifo = dir.path().join("test.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must execute");
+        assert!(status.success(), "mkfifo must succeed");
+        let err = sha256_file_hex(&fifo).expect_err("FIFO must be rejected without blocking");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn build_cpp_args_enforces_matching_greedy_settings() {
+    let cpu_args: Vec<String> = cpp::build_cpp_args(
+        Path::new("ggml-tiny.bin"),
+        Path::new("clip.wav"),
+        Path::new("/tmp/out"),
+        false,
+        "en",
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert_eq!(
+        cpu_args,
+        vec![
+            "-m",
+            "ggml-tiny.bin",
+            "-f",
+            "clip.wav",
+            "-bs",
+            "1",
+            "-bo",
+            "1",
+            "-nf",
+            "-l",
+            "en",
+            "-osrt",
+            "-of",
+            "/tmp/out",
+            "--no-gpu",
+        ]
+    );
+
+    let gpu_args: Vec<String> = cpp::build_cpp_args(
+        Path::new("ggml-tiny.bin"),
+        Path::new("clip.wav"),
+        Path::new("/tmp/out"),
+        true,
+        "es",
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(!gpu_args.iter().any(|a| a == "--no-gpu"));
+    assert!(gpu_args.windows(2).any(|w| w == ["-l", "es"]));
+}
+
+#[test]
+fn score_set_cpp_cli_parsing_and_conflicts() {
+    // whisper.cpp alone
+    let cpp_only = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        "list.tsv",
+        "--reference-kind",
+        "human-checked",
+        "--cpp-bin",
+        "whisper-cli",
+        "--cpp-model",
+        "ggml-tiny.bin",
+        "--language",
+        "en",
+    ])
+    .expect("valid cpp-only args");
+    let Command::Score(s) = cpp_only.command else {
+        panic!("expected Score");
+    };
+    assert_eq!(s.cpp_bin.as_deref(), Some(Path::new("whisper-cli")));
+    assert_eq!(s.cpp_model.as_deref(), Some(Path::new("ggml-tiny.bin")));
+
+    // Dual-engine: both --model and --cpp-bin/--cpp-model together
+    let both = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        "list.tsv",
+        "--reference-kind",
+        "script",
+        "--model",
+        "tiny.apr",
+        "--cpp-bin",
+        "whisper-cli",
+        "--cpp-model",
+        "ggml-tiny.bin",
+        "--gpu",
+    ])
+    .expect("valid dual-engine args");
+    let Command::Score(s2) = both.command else {
+        panic!("expected Score");
+    };
+    assert!(s2.model.is_some() && s2.cpp_bin.is_some() && s2.cpp_model.is_some() && s2.gpu);
+
+    for bad in [
+        // --cpp-bin without --cpp-model
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--cpp-bin",
+            "whisper-cli",
+        ][..],
+        // --cpp-model without --cpp-bin
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--cpp-model",
+            "ggml-tiny.bin",
+        ][..],
+        // --cpp-bin without --set
+        &[
+            "whisper-apr",
+            "score",
+            "-f",
+            "a.srt",
+            "--cpp-bin",
+            "whisper-cli",
+            "--cpp-model",
+            "ggml-tiny.bin",
+        ][..],
+        // --cpp-bin with --expect-silent
+        &[
+            "whisper-apr",
+            "score",
+            "--set",
+            "list.tsv",
+            "--reference-kind",
+            "script",
+            "--cpp-bin",
+            "whisper-cli",
+            "--cpp-model",
+            "ggml-tiny.bin",
+            "--expect-silent",
+        ][..],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn whisper_cpp_transcriber_end_to_end_hashes_settings_and_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let wav_path = dir.path().join("clip.wav");
+    write_tiny_pcm_wav(&wav_path, 1.0);
+    write_file(
+        dir.path(),
+        "ref.srt",
+        "1\n00:00:00,000 --> 00:00:01,000\nhello world\n",
+    );
+    write_file(dir.path(), "list.tsv", "clip.wav\tref.srt\n");
+    let model_path = dir.path().join("ggml-tiny.bin");
+    fs::write(&model_path, b"mock-ggml-weights").expect("write model");
+
+    let args_log = dir.path().join("argv.log");
+    let mock_bin = dir.path().join("mock-whisper-cli");
+    let script = format!(
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nout_prefix=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then out_prefix=\"$2\"; shift 2; else shift; fi\ndone\nprintf '1\\n00:00:00,100 --> 00:00:01,100\\nhello world\\n' > \"${{out_prefix}}.srt\"\n",
+        args_log.display()
+    );
+    fs::write(&mock_bin, script).expect("write script");
+    fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let expected_bin_sha =
+        crate::timestamps::alignment::align_window::sha256_file_hex(&mock_bin).expect("bin sha");
+    let expected_model_sha =
+        crate::timestamps::alignment::align_window::sha256_file_hex(&model_path)
+            .expect("model sha");
+
+    let list_path = dir.path().join("list.tsv");
+    let args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_path.to_str().expect("utf8"),
+        "--reference-kind",
+        "human-checked",
+        "--cpp-bin",
+        mock_bin.to_str().expect("utf8"),
+        "--cpp-model",
+        model_path.to_str().expect("utf8"),
+    ])
+    .expect("parse");
+    let Command::Score(score) = &args.command else {
+        panic!("expected Score");
+    };
+    let mut out = Vec::new();
+    set::run_set_to(score, &args, &mut out).expect("cpp run");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(parsed["engine"]["name"], "whisper.cpp");
+    assert_eq!(parsed["engine"]["backend"], "whisper.cpp-cpu");
+    assert_eq!(parsed["engine"]["binary_sha256"], expected_bin_sha);
+    assert_eq!(parsed["engine"]["model_sha256"], expected_model_sha);
+    assert_eq!(parsed["engine"]["settings"]["strategy"], "greedy");
+    assert_eq!(parsed["engine"]["settings"]["beam_size"], 1);
+    assert_eq!(parsed["engine"]["settings"]["best_of"], 1);
+    assert_eq!(parsed["engine"]["settings"]["no_fallback"], true);
+    assert_eq!(parsed["engine"]["settings"]["language"], "en");
+    assert!(parsed["engine"]["peak_memory_bytes"].is_null());
+    assert_eq!(parsed["total"]["wer_percent"], 0.0);
+    assert!(
+        (parsed["total"]["timing"]["mean_abs_error_ms"]
+            .as_f64()
+            .expect("mae")
+            - 100.0)
+            .abs()
+            < 1e-6
+    );
+
+    let logged = fs::read_to_string(&args_log).expect("read argv");
+    for required_flag in ["-bs", "1", "-bo", "1", "-nf", "-osrt", "--no-gpu"] {
+        assert!(
+            logged.lines().any(|l| l == required_flag),
+            "missing {required_flag} in:\n{logged}"
+        );
+    }
+
+    // Non-zero exit fails closed
+    let fail_bin = dir.path().join("fail-whisper-cli");
+    fs::write(&fail_bin, "#!/bin/sh\necho 'boom' >&2\nexit 2\n").expect("write fail");
+    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o755)).expect("chmod fail");
+    let mut fail_engine =
+        cpp::WhisperCppTranscriber::open(&fail_bin, &model_path, false, None).expect("open fail");
+    assert!(fail_engine.transcribe_clip(&wav_path).is_err());
+
+    // Exit 0 without writing .srt fails closed (anti-vacuity)
+    let noop_bin = dir.path().join("noop-whisper-cli");
+    fs::write(&noop_bin, "#!/bin/sh\nexit 0\n").expect("write noop");
+    fs::set_permissions(&noop_bin, fs::Permissions::from_mode(0o755)).expect("chmod noop");
+    let mut noop_engine =
+        cpp::WhisperCppTranscriber::open(&noop_bin, &model_path, false, None).expect("open noop");
+    let err = noop_engine
+        .transcribe_clip(&wav_path)
+        .expect_err("missing srt must fail closed");
+    assert!(err.to_string().contains("no SRT file"), "{err}");
+
+    // Malformed SRT fails closed
+    let bad_srt_bin = dir.path().join("bad-srt-whisper-cli");
+    fs::write(
+        &bad_srt_bin,
+        "#!/bin/sh\nout_prefix=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then out_prefix=\"$2\"; shift 2; else shift; fi\ndone\nprintf '1\\nnot-a-timestamp\\nhello\\n' > \"${out_prefix}.srt\"\n",
+    )
+    .expect("write bad srt");
+    fs::set_permissions(&bad_srt_bin, fs::Permissions::from_mode(0o755)).expect("chmod bad srt");
+    let mut bad_srt_engine =
+        cpp::WhisperCppTranscriber::open(&bad_srt_bin, &model_path, false, None)
+            .expect("open bad srt");
+    assert!(bad_srt_engine.transcribe_clip(&wav_path).is_err());
+
+    // --gpu with CPU-only stderr fails closed (never falsely labels CPU fallback as GPU)
+    let mut gpu_fallback_engine =
+        cpp::WhisperCppTranscriber::open(&mock_bin, &model_path, true, None)
+            .expect("open gpu fallback");
+    let gpu_err = gpu_fallback_engine
+        .transcribe_clip(&wav_path)
+        .expect_err("gpu fallback without stderr confirmation must fail closed");
+    assert!(
+        gpu_err
+            .to_string()
+            .contains("did not confirm GPU execution"),
+        "{gpu_err}"
+    );
+
+    // --gpu with confirmed CUDA stderr succeeds and reports whisper.cpp-gpu
+    let gpu_ok_bin = dir.path().join("gpu-ok-whisper-cli");
+    fs::write(
+        &gpu_ok_bin,
+        "#!/bin/sh\necho 'whisper_init_with_params_no_state: use gpu = 1' >&2\necho 'ggml_cuda_init: found 1 CUDA devices' >&2\nout_prefix=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-of\" ]; then out_prefix=\"$2\"; shift 2; else shift; fi\ndone\nprintf '1\\n00:00:00,000 --> 00:00:01,000\\nhello world\\n' > \"${out_prefix}.srt\"\n",
+    )
+    .expect("write gpu ok");
+    fs::set_permissions(&gpu_ok_bin, fs::Permissions::from_mode(0o755)).expect("chmod gpu ok");
+    let mut gpu_ok_engine = cpp::WhisperCppTranscriber::open(&gpu_ok_bin, &model_path, true, None)
+        .expect("open gpu ok");
+    assert_eq!(gpu_ok_engine.backend(), "whisper.cpp-gpu");
+    let gpu_clip = gpu_ok_engine
+        .transcribe_clip(&wav_path)
+        .expect("confirmed gpu run should pass");
+    assert_eq!(gpu_clip.text, "hello world");
+
+    // TempDirGuard creates 0o700 dir and cleans up on drop
+    let created_path = {
+        let guard = cpp::TempDirGuard::create().expect("create temp dir");
+        let p = guard.path().to_path_buf();
+        assert!(p.is_dir());
+        let mode = fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        p
+    };
+    assert!(
+        !created_path.exists(),
+        "TempDirGuard must remove dir on drop"
+    );
+
+    // resolve_binary skips non-executable file and rejects missing binary/model
+    let non_exec = dir.path().join("non-exec-bin");
+    fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non_exec");
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    assert!(matches!(
+        cpp::resolve_binary(&non_exec),
+        Err(CliError::FileNotFound(_))
+    ));
+    assert!(matches!(
+        cpp::WhisperCppTranscriber::open(
+            &mock_bin,
+            Path::new("/nonexistent/ggml.bin"),
+            false,
+            None
+        ),
+        Err(CliError::FileNotFound(_))
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_init: use gpu    = 1\nggml_cuda_init: found 1 CUDA devices"
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_backend_init: using CUDA0 backend"
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_backend_init: using Metal backend"
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_backend_init: using Vulkan0 backend"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "whisper_init_with_params_no_state: use gpu    = 0\nggml_cuda_init: found 1 CUDA devices"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "ggml_cuda_init: found 0 CUDA devices"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "ggml_vulkan: no vulkan devices found"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "whisper_backend_init_gpu: failed to initialize CUDA backend\nwhisper_backend_init: using CPU backend"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "whisper_init_with_params_no_state: use gpu    = 1\n"
+    ));
+    assert!(!cpp::stderr_confirms_gpu("falling back to CPU"));
+    assert!(!cpp::stderr_confirms_gpu(""));
+}
+
+#[test]
+fn score_set_dual_engine_comparison_reports_both_engines_with_matching_settings() {
+    struct NamedMock {
+        engine: &'static str,
+        inner: MockTranscriber,
+        bin_sha: String,
+        model_sha: String,
+    }
+    impl transcribe::ClipTranscriber for NamedMock {
+        fn engine_name(&self) -> &'static str {
+            self.engine
+        }
+        fn model_label(&self) -> &str {
+            self.inner.model_label()
+        }
+        fn backend(&self) -> &str {
+            self.inner.backend()
+        }
+        fn model_load_ms(&self) -> f64 {
+            self.inner.model_load_ms()
+        }
+        fn binary_sha256(&self) -> Option<&str> {
+            Some(&self.bin_sha)
+        }
+        fn model_sha256(&self) -> Option<&str> {
+            Some(&self.model_sha)
+        }
+        fn transcribe_clip(&mut self, audio_path: &Path) -> CliResult<transcribe::TranscribedClip> {
+            self.inner.transcribe_clip(audio_path)
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "c1.wav", "dummy");
+    write_file(dir.path(), "r1.txt", "alpha beta");
+    write_file(dir.path(), "list.tsv", "c1.wav\tr1.txt\n");
+
+    let mut apr = NamedMock {
+        engine: "whisper-apr",
+        inner: MockTranscriber::new("cpu-simd-parallel").with_clip(
+            "c1.wav",
+            transcribe::TranscribedClip {
+                text: "alpha beta".to_owned(),
+                cues: Vec::new(),
+                wall_ms: 200.0,
+                audio_secs: 1.0,
+            },
+        ),
+        bin_sha: "a".repeat(64),
+        model_sha: "b".repeat(64),
+    };
+    let mut cpp_mock = NamedMock {
+        engine: "whisper.cpp",
+        inner: MockTranscriber::new("whisper.cpp-cpu").with_clip(
+            "c1.wav",
+            transcribe::TranscribedClip {
+                text: "alpha gamma".to_owned(),
+                cues: Vec::new(),
+                wall_ms: 300.0,
+                audio_secs: 1.0,
+            },
+        ),
+        bin_sha: "c".repeat(64),
+        model_sha: "d".repeat(64),
+    };
+
+    let list_path = dir.path().join("list.tsv");
+    let list_str = list_path.to_str().expect("utf8");
+
+    // JSON comparison
+    let json_args = parse(&[
+        "whisper-apr",
+        "--json",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse json");
+    let Command::Score(json_score) = &json_args.command else {
+        panic!("expected Score");
+    };
+    let mut json_out = Vec::new();
+    let mut engines: Vec<&mut dyn transcribe::ClipTranscriber> = vec![&mut apr, &mut cpp_mock];
+    set::run_set_with_engines(json_score, &json_args, &mut engines, &mut json_out)
+        .expect("compare json");
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out).expect("json");
+    let arr = parsed["engines"].as_array().expect("engines array");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["engine"]["name"], "whisper-apr");
+    assert_eq!(arr[1]["engine"]["name"], "whisper.cpp");
+    assert_eq!(arr[0]["engine"]["settings"], arr[1]["engine"]["settings"]);
+    assert_eq!(arr[0]["engine"]["binary_sha256"], "a".repeat(64));
+    assert_eq!(arr[1]["engine"]["binary_sha256"], "c".repeat(64));
+    assert_eq!(arr[0]["total"]["wer_percent"], 0.0);
+    assert_eq!(arr[1]["total"]["wer_percent"], 50.0);
+
+    // Text comparison
+    let text_args = parse(&[
+        "whisper-apr",
+        "score",
+        "--set",
+        list_str,
+        "--reference-kind",
+        "script",
+    ])
+    .expect("parse text");
+    let Command::Score(text_score) = &text_args.command else {
+        panic!("expected Score");
+    };
+    let mut text_out = Vec::new();
+    let mut engines2: Vec<&mut dyn transcribe::ClipTranscriber> = vec![&mut apr, &mut cpp_mock];
+    set::run_set_with_engines(text_score, &text_args, &mut engines2, &mut text_out)
+        .expect("compare text");
+    let text = String::from_utf8(text_out).expect("utf8");
+    assert!(text.contains("=== ENGINE: whisper-apr ==="), "{text}");
+    assert!(text.contains("=== ENGINE: whisper.cpp ==="), "{text}");
+    assert!(text.contains("bin_sha256=aaaaaaaaaaaa"), "{text}");
+    assert!(text.contains("bin_sha256=cccccccccccc"), "{text}");
+    assert!(
+        text.contains("settings=greedy(bs=1,bo=1,nf=true,lang=en)"),
+        "{text}"
+    );
 }

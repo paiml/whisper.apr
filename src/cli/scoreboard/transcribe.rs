@@ -48,15 +48,50 @@ impl RunMetrics {
     }
 }
 
+/// Matching greedy decode settings recorded by every engine (#95, #182).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct DecodeSettings {
+    /// Decoding strategy (`"greedy"`)
+    pub(super) strategy: &'static str,
+    /// Beam size (`1` for greedy)
+    pub(super) beam_size: u32,
+    /// Best-of candidates (`1` for greedy)
+    pub(super) best_of: u32,
+    /// Disable temperature fallback (`true` for deterministic greedy comparison)
+    pub(super) no_fallback: bool,
+    /// Language code (`"en"`, `"auto"`, etc.)
+    pub(super) language: String,
+}
+
+impl DecodeSettings {
+    /// Standard deterministic greedy settings shared by `whisper-apr` and `whisper.cpp`.
+    #[must_use]
+    pub(super) fn greedy(language: &str) -> Self {
+        Self {
+            strategy: "greedy",
+            beam_size: 1,
+            best_of: 1,
+            no_fallback: true,
+            language: language.to_owned(),
+        }
+    }
+}
+
 /// Set-level engine, backend, speed, and peak memory summary.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EngineRun {
-    /// Engine identifier (e.g., `"whisper-apr"`)
+    /// Engine identifier (e.g., `"whisper-apr"`, `"whisper.cpp"`)
     pub(super) name: String,
     /// Model path or identifier
     pub(super) model: String,
-    /// Actual compute backend used (e.g., `"cpu-simd-parallel"`, `"cuda:RTX 4090"`)
+    /// Actual compute backend used (e.g., `"cpu-simd-parallel"`, `"cuda:RTX 4090"`, `"whisper.cpp-cpu"`)
     pub(super) backend: String,
+    /// SHA-256 hex digest of the engine binary (64 lowercase hex chars), if readable
+    pub(super) binary_sha256: Option<String>,
+    /// SHA-256 hex digest of the model file (64 lowercase hex chars), if readable
+    pub(super) model_sha256: Option<String>,
+    /// Matching decode settings used by this engine
+    pub(super) settings: DecodeSettings,
     /// One-time model load (and optional GPU warmup) time in milliseconds
     pub(super) model_load_ms: f64,
     /// Total decode wall-clock time across all clips in milliseconds
@@ -65,12 +100,12 @@ pub(super) struct EngineRun {
     pub(super) audio_secs: f64,
     /// Pooled real-time factor (`total_wall_secs / total_audio_secs`)
     pub(super) rtf: Option<f64>,
-    /// Process peak resident set size (`VmHWM`) in bytes; `None` if unreadable
+    /// Process peak resident set size (`VmHWM`) in bytes; `None` if unreadable or external subprocess
     pub(super) peak_memory_bytes: Option<u64>,
 }
 
 impl EngineRun {
-    /// Formats a single-line human-readable summary of engine, backend, speed, and memory.
+    /// Formats a single-line human-readable summary of engine, backend, hashes, settings, speed, and memory.
     #[must_use]
     pub(super) fn format_summary_line(&self) -> String {
         let rtf_str = self
@@ -80,8 +115,16 @@ impl EngineRun {
             || "not_measured".to_owned(),
             |b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
         );
+        let bin_hash: String = self.binary_sha256.as_deref().map_or_else(
+            || "not_measured".to_owned(),
+            |h| h.chars().take(12).collect(),
+        );
+        let model_hash: String = self.model_sha256.as_deref().map_or_else(
+            || "not_measured".to_owned(),
+            |h| h.chars().take(12).collect(),
+        );
         format!(
-            "ENGINE {} | model={} | backend={} | wall={:.0}ms | audio={:.2}s | RTF={} | peak_mem={} | model_load={:.0}ms",
+            "ENGINE {} | model={} | backend={} | wall={:.0}ms | audio={:.2}s | RTF={} | peak_mem={} | model_load={:.0}ms | bin_sha256={} | model_sha256={} | settings={}(bs={},bo={},nf={},lang={})",
             self.name,
             self.model,
             self.backend,
@@ -89,7 +132,14 @@ impl EngineRun {
             self.audio_secs,
             rtf_str,
             mem_str,
-            self.model_load_ms
+            self.model_load_ms,
+            bin_hash,
+            model_hash,
+            self.settings.strategy,
+            self.settings.beam_size,
+            self.settings.best_of,
+            self.settings.no_fallback,
+            self.settings.language
         )
     }
 }
@@ -122,6 +172,26 @@ pub(super) trait ClipTranscriber {
 
     /// One-time model load time in milliseconds
     fn model_load_ms(&self) -> f64;
+
+    /// SHA-256 hex digest of the engine binary, if available
+    fn binary_sha256(&self) -> Option<&str> {
+        None
+    }
+
+    /// SHA-256 hex digest of the model file, if available
+    fn model_sha256(&self) -> Option<&str> {
+        None
+    }
+
+    /// Matching decode settings used by this engine
+    fn settings(&self) -> DecodeSettings {
+        DecodeSettings::greedy("en")
+    }
+
+    /// Peak RSS memory in bytes for this engine, or `None` when not measurable
+    fn peak_memory_bytes(&self) -> Option<u64> {
+        read_peak_memory_bytes()
+    }
 
     /// Transcribe a single audio file and return text, timed cues, and timing metrics
     fn transcribe_clip(&mut self, audio_path: &Path) -> CliResult<TranscribedClip>;
@@ -184,6 +254,9 @@ pub(super) struct WhisperAprTranscriber {
     engine: LoadedEngine,
     model_label: String,
     backend: String,
+    binary_sha256: Option<String>,
+    model_sha256: Option<String>,
+    settings: DecodeSettings,
     model_load_ms: f64,
     language: Option<String>,
 }
@@ -210,6 +283,13 @@ impl WhisperAprTranscriber {
             ));
         }
 
+        let binary_sha256 = std::env::current_exe()
+            .ok()
+            .and_then(|p| crate::timestamps::alignment::align_window::sha256_file_hex(&p).ok());
+        let model_sha256 = Some(crate::timestamps::alignment::align_window::sha256_file_hex(
+            model_path,
+        )?);
+
         let load_start = Instant::now();
         let whisper = crate::cli::model_loader::load_model_from_path(model_path)
             .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
@@ -217,7 +297,8 @@ impl WhisperAprTranscriber {
         let (engine, backend) = init_backend(whisper, use_gpu, global)?;
         let model_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
-        let resolved_lang = match language.unwrap_or("en") {
+        let lang_str = language.unwrap_or("en");
+        let resolved_lang = match lang_str {
             "auto" => None,
             other => Some(other.to_owned()),
         };
@@ -226,6 +307,9 @@ impl WhisperAprTranscriber {
             engine,
             model_label: model_path.display().to_string(),
             backend,
+            binary_sha256,
+            model_sha256,
+            settings: DecodeSettings::greedy(lang_str),
             model_load_ms,
             language: resolved_lang,
         })
@@ -297,6 +381,18 @@ impl ClipTranscriber for WhisperAprTranscriber {
 
     fn model_load_ms(&self) -> f64 {
         self.model_load_ms
+    }
+
+    fn binary_sha256(&self) -> Option<&str> {
+        self.binary_sha256.as_deref()
+    }
+
+    fn model_sha256(&self) -> Option<&str> {
+        self.model_sha256.as_deref()
+    }
+
+    fn settings(&self) -> DecodeSettings {
+        self.settings.clone()
     }
 
     fn transcribe_clip(&mut self, audio_path: &Path) -> CliResult<TranscribedClip> {

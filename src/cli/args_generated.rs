@@ -1219,6 +1219,11 @@ pub enum ValidateOutputFormat {
 
 /// Arguments for score command (SRT transcript quality scoring)
 #[derive(Parser, Debug, Clone)]
+#[command(group(
+    clap::ArgGroup::new("score_engine")
+        .args(["model", "cpp_bin"])
+        .multiple(true)
+))]
 pub struct ScoreArgs {
     /// Input SRT file to score (the hypothesis when --reference or --set is given)
     #[arg(short = 'f', long = "file", required_unless_present = "set")]
@@ -1282,7 +1287,7 @@ pub struct ScoreArgs {
     /// Expect a silent or tone-only clip: hypothesis must produce zero words after the word rules
     #[arg(
         long,
-        conflicts_with_all = ["reference", "reference_kind", "set", "terms", "baseline", "min_score", "duration", "model"]
+        conflicts_with_all = ["reference", "reference_kind", "set", "terms", "baseline", "min_score", "duration", "model", "cpp_bin", "cpp_model"]
     )]
     pub expect_silent: bool,
 
@@ -1294,12 +1299,28 @@ pub struct ScoreArgs {
     )]
     pub model: Option<PathBuf>,
 
-    /// Run `--set --model` transcription on CUDA GPU (fails closed if GPU decoding is unavailable)
-    #[arg(long, requires = "model")]
+    /// Path to `whisper.cpp` CLI binary (`whisper-cli`) to run as a comparator engine on `--set`
+    #[arg(
+        long,
+        requires_all = ["set", "cpp_model"],
+        conflicts_with_all = ["input", "reference", "expect_silent"]
+    )]
+    pub cpp_bin: Option<PathBuf>,
+
+    /// Path to GGML model file for `whisper.cpp` on `--set`
+    #[arg(
+        long,
+        requires_all = ["set", "cpp_bin"],
+        conflicts_with_all = ["input", "reference", "expect_silent"]
+    )]
+    pub cpp_model: Option<PathBuf>,
+
+    /// Run `--set --model` / `--cpp-bin` transcription on GPU (fails closed if GPU decoding is unavailable)
+    #[arg(long, requires = "score_engine")]
     pub gpu: bool,
 
-    /// Language code for `--set --model` transcription (default: en; use "auto" to auto-detect)
-    #[arg(long, requires = "model")]
+    /// Language code for `--set` live transcription (default: en; use "auto" to auto-detect)
+    #[arg(long, requires = "score_engine")]
     pub language: Option<String>,
 }
 

@@ -260,6 +260,73 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     h.finalize_hex()
 }
 
+/// Streams a regular file in 64 KiB heap chunks and returns its 64-char lowercase SHA-256 hex digest.
+///
+/// Fails closed on non-regular files (directories, FIFOs, character devices such as `/dev/zero`),
+/// uses `O_NONBLOCK` on Linux/macOS to prevent blocking on a TOCTOU FIFO swap, validates the opened
+/// file descriptor via `fstat`, and retries reads interrupted by `EINTR`.
+#[cfg(feature = "cli")]
+pub(crate) fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let pre_meta = std::fs::metadata(path)?;
+    if !pre_meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{}: not a regular file", path.display()),
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "powerpc64",
+            target_arch = "s390x"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK is 0o4000 (0x800) on these Linux architectures.
+        opts.custom_flags(0o4000);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK is 0x0004 on macOS.
+        opts.custom_flags(0x0004);
+    }
+
+    let mut file = opts.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "{}: opened descriptor is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 65_536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hasher.finalize_hex())
+}
+
 fn hash_layer_norm(h: &mut Sha256, ln: &LayerNorm) {
     h.update_f32s(&ln.weight);
     h.update_f32s(&ln.bias);

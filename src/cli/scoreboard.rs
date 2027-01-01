@@ -356,6 +356,7 @@ pub fn run_expect_silent(args: &ScoreArgs, global: &Args) -> CliResult<CommandRe
 }
 
 mod baseline;
+mod cpp;
 mod report;
 mod set;
 mod terms;

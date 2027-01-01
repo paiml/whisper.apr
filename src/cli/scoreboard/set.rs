@@ -7,9 +7,9 @@ use crate::cli::args::{Args, ScoreArgs};
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 
 use super::baseline::{check_baseline, BaselineKind};
+use super::cpp::WhisperCppTranscriber;
 use super::transcribe::{
-    compute_rtf, read_peak_memory_bytes, ClipTranscriber, EngineRun, RunMetrics,
-    WhisperAprTranscriber,
+    compute_rtf, ClipTranscriber, EngineRun, RunMetrics, WhisperAprTranscriber,
 };
 use super::{
     count_word_errors, matched_word_timing_errors_ms, normalize_words, read_words_and_cues,
@@ -51,7 +51,14 @@ pub(super) fn run_set_to(
     global: &Args,
     out: &mut dyn Write,
 ) -> CliResult<CommandResult> {
-    if let Some(model_path) = args.model.as_deref() {
+    if args.cpp_bin.is_some() != args.cpp_model.is_some() {
+        return Err(CliError::InvalidArgument(
+            "--cpp-bin and --cpp-model must be provided together".into(),
+        ));
+    }
+    let has_apr = args.model.is_some();
+    let has_cpp = args.cpp_bin.is_some();
+    if has_apr || has_cpp {
         let list = args
             .set
             .as_deref()
@@ -59,13 +66,117 @@ pub(super) fn run_set_to(
         let _ = args
             .reference_kind
             .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
-        // Validate every list row and file before spending time loading the model.
+        // Validate every list row, reference, and audio file before opening any engine.
         let _ = validate_transcribe_entries(list)?;
-        let mut engine =
-            WhisperAprTranscriber::open(model_path, args.gpu, args.language.as_deref(), global)?;
-        return run_set_with_transcriber(args, global, Some(&mut engine), out);
+        let mut owned: Vec<Box<dyn ClipTranscriber>> = Vec::new();
+        if let Some(model_path) = args.model.as_deref() {
+            owned.push(Box::new(WhisperAprTranscriber::open(
+                model_path,
+                args.gpu,
+                args.language.as_deref(),
+                global,
+            )?));
+        }
+        if let (Some(cpp_bin), Some(cpp_model)) =
+            (args.cpp_bin.as_deref(), args.cpp_model.as_deref())
+        {
+            owned.push(Box::new(WhisperCppTranscriber::open(
+                cpp_bin,
+                cpp_model,
+                args.gpu,
+                args.language.as_deref(),
+            )?));
+        }
+        let result = {
+            let mut refs: Vec<&mut dyn ClipTranscriber> =
+                owned.iter_mut().map(Box::as_mut).collect();
+            run_set_with_engines(args, global, &mut refs, out)
+        };
+        return result;
     }
     run_set_with_transcriber(args, global, None, out)
+}
+
+/// `run_set` with 0, 1, or 2+ injected transcribers (single-engine or side-by-side comparison).
+pub(super) fn run_set_with_engines<'obj>(
+    args: &ScoreArgs,
+    global: &Args,
+    engines: &mut [&mut (dyn ClipTranscriber + 'obj)],
+    out: &mut dyn Write,
+) -> CliResult<CommandResult> {
+    match engines {
+        [] => run_set_with_transcriber(args, global, None, out),
+        [single] => run_set_with_transcriber(args, global, Some(*single), out),
+        many => run_compare_set(args, global, many, out),
+    }
+}
+
+/// Runs multiple engines on the exact same validated set and emits a unified comparison report.
+fn run_compare_set<'obj>(
+    args: &ScoreArgs,
+    global: &Args,
+    engines: &mut [&mut (dyn ClipTranscriber + 'obj)],
+    out: &mut dyn Write,
+) -> CliResult<CommandResult> {
+    let list = args
+        .set
+        .as_deref()
+        .ok_or_else(|| CliError::InvalidArgument("--set is required".into()))?;
+    let kind = args
+        .reference_kind
+        .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
+
+    let mut runs: Vec<(Vec<Scored>, EngineRun)> = Vec::with_capacity(engines.len());
+    for engine in engines.iter_mut() {
+        runs.push(score_transcribed_list(list, *engine)?);
+    }
+
+    let first_wer = {
+        let (errors, words) = pooled(&runs[0].0);
+        wer_percent(errors.total(), words)
+    };
+
+    if global.json {
+        let report = report::compare_set_report(kind, &runs)?;
+        writeln!(out, "{report}")?;
+        if let Some(base) = args.baseline.as_deref() {
+            check_baseline(base, BaselineKind::Set, kind, first_wer)?;
+        }
+        return Ok(CommandResult::success(report));
+    }
+
+    let mut first_line = String::new();
+    for (idx, (rows, eng)) in runs.iter().enumerate() {
+        writeln!(out, "=== ENGINE: {} ===", eng.name)?;
+        let (errors, words) = pooled(rows);
+        let run_in = run_file(rows, errors.longest_lost_run)
+            .map_or_else(String::new, |name| format!(" in {name}"));
+        for row in rows {
+            let mut row_line = summary_line(kind, row.errors, row.words);
+            if let Some(tm) = row.timing {
+                row_line.push_str(&tm.format_suffix());
+            }
+            if let Some(rm) = row.run {
+                row_line.push_str(&rm.format_suffix());
+            }
+            writeln!(out, "{}: {row_line}", row.name)?;
+        }
+        let range = range_text(rows);
+        let mut line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
+        if let Some(tm) = pooled_timing(rows) {
+            line.push_str(&tm.format_suffix());
+        }
+        writeln!(out, "{line}")?;
+        writeln!(out, "{}", eng.format_summary_line())?;
+        if idx == 0 {
+            first_line = line;
+        }
+    }
+
+    if let Some(base) = args.baseline.as_deref() {
+        check_baseline(base, BaselineKind::Set, kind, first_wer)?;
+    }
+    Ok(CommandResult::success(first_line))
 }
 
 /// `run_set` with an optional injected transcriber (used by `--model` and unit tests).
@@ -261,11 +372,14 @@ fn score_transcribed_list(
         name: engine.engine_name().to_owned(),
         model: engine.model_label().to_owned(),
         backend: engine.backend().to_owned(),
+        binary_sha256: engine.binary_sha256().map(str::to_owned),
+        model_sha256: engine.model_sha256().map(str::to_owned),
+        settings: engine.settings(),
         model_load_ms: engine.model_load_ms(),
         wall_ms: total_wall_ms,
         audio_secs: total_audio_secs,
         rtf: compute_rtf(total_wall_ms, total_audio_secs),
-        peak_memory_bytes: read_peak_memory_bytes(),
+        peak_memory_bytes: engine.peak_memory_bytes(),
     };
     Ok((rows, engine_run))
 }
