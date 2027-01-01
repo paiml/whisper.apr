@@ -7,8 +7,12 @@ use crate::cli::args::{Args, ScoreArgs};
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 
 use super::baseline::{check_baseline, BaselineKind};
+use super::transcribe::{
+    compute_rtf, read_peak_memory_bytes, ClipTranscriber, EngineRun, RunMetrics,
+    WhisperAprTranscriber,
+};
 use super::{
-    count_word_errors, matched_word_timing_errors_ms, read_words_and_cues,
+    count_word_errors, matched_word_timing_errors_ms, normalize_words, read_words_and_cues,
     reference_file_words_and_cues, report, summary_line, summary_with_range, wer_percent,
     TimingMetrics, WordErrors,
 };
@@ -29,6 +33,7 @@ pub(super) struct Scored {
     pub(super) words: usize,
     pub(super) timing: Option<TimingMetrics>,
     pub(super) timing_errors_ms: Vec<f64>,
+    pub(super) run: Option<RunMetrics>,
 }
 
 /// Entry point of `score --set`.
@@ -46,6 +51,30 @@ pub(super) fn run_set_to(
     global: &Args,
     out: &mut dyn Write,
 ) -> CliResult<CommandResult> {
+    if let Some(model_path) = args.model.as_deref() {
+        let list = args
+            .set
+            .as_deref()
+            .ok_or_else(|| CliError::InvalidArgument("--set is required".into()))?;
+        let _ = args
+            .reference_kind
+            .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
+        // Validate every list row and file before spending time loading the model.
+        let _ = validate_transcribe_entries(list)?;
+        let mut engine =
+            WhisperAprTranscriber::open(model_path, args.gpu, args.language.as_deref(), global)?;
+        return run_set_with_transcriber(args, global, Some(&mut engine), out);
+    }
+    run_set_with_transcriber(args, global, None, out)
+}
+
+/// `run_set` with an optional injected transcriber (used by `--model` and unit tests).
+pub(super) fn run_set_with_transcriber(
+    args: &ScoreArgs,
+    global: &Args,
+    transcriber: Option<&mut dyn ClipTranscriber>,
+    out: &mut dyn Write,
+) -> CliResult<CommandResult> {
     let list = args
         .set
         .as_deref()
@@ -53,11 +82,17 @@ pub(super) fn run_set_to(
     let kind = args
         .reference_kind
         .ok_or_else(|| CliError::InvalidArgument("--set needs --reference-kind".into()))?;
-    let rows = score_list(list)?;
+    let (rows, engine_run) = match transcriber {
+        Some(engine) => {
+            let (rows, run) = score_transcribed_list(list, engine)?;
+            (rows, Some(run))
+        }
+        None => (score_list(list)?, None),
+    };
     let (errors, words) = pooled(&rows);
     let current_wer = wer_percent(errors.total(), words);
     if global.json {
-        let report = report::set_report(kind, &rows)?;
+        let report = report::set_report(kind, &rows, engine_run.as_ref())?;
         writeln!(out, "{report}")?;
         if let Some(base) = args.baseline.as_deref() {
             check_baseline(base, BaselineKind::Set, kind, current_wer)?;
@@ -71,6 +106,9 @@ pub(super) fn run_set_to(
         if let Some(tm) = row.timing {
             row_line.push_str(&tm.format_suffix());
         }
+        if let Some(rm) = row.run {
+            row_line.push_str(&rm.format_suffix());
+        }
         writeln!(out, "{}: {row_line}", row.name)?;
     }
     let range = range_text(&rows);
@@ -79,6 +117,9 @@ pub(super) fn run_set_to(
         line.push_str(&tm.format_suffix());
     }
     writeln!(out, "{line}")?;
+    if let Some(eng) = &engine_run {
+        writeln!(out, "{}", eng.format_summary_line())?;
+    }
     if let Some(base) = args.baseline.as_deref() {
         check_baseline(base, BaselineKind::Set, kind, current_wer)?;
     }
@@ -109,13 +150,12 @@ pub(super) fn run_file(rows: &[Scored], run: usize) -> Option<&str> {
         .map(|r| r.name.as_str())
 }
 
-/// Scores every row of the list, in order. Any error stops the run before a line is printed.
-pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
+/// Parses a `--set` TSV list into `(col1, col2, row_label)` entries.
+fn parse_list_entries(list: &Path) -> CliResult<Vec<(String, String, String)>> {
     if !list.exists() {
         return Err(CliError::FileNotFound(list.display().to_string()));
     }
-    let dir = list.parent().unwrap_or_else(|| Path::new(""));
-    let mut rows = Vec::new();
+    let mut entries = Vec::new();
     let text = std::fs::read_to_string(list)
         .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", list.display())))?;
     // Some editors start a UTF-8 file with a byte order mark; it is not part of row 1
@@ -124,7 +164,7 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let (scored, reference) = two_columns(line).ok_or_else(|| {
+        let (col1, col2) = two_columns(line).ok_or_else(|| {
             CliError::InvalidArgument(format!(
                 "{} line {}: expected <scored path><TAB><reference path>",
                 list.display(),
@@ -132,13 +172,111 @@ pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
             ))
         })?;
         let row = format!("{} line {}", list.display(), number + 1);
-        rows.push(score_pair(dir, scored, reference, &row)?);
+        entries.push((col1.to_owned(), col2.to_owned(), row));
     }
-    if rows.is_empty() {
+    if entries.is_empty() {
         return Err(CliError::InvalidArgument(format!(
             "list {} has no files",
             list.display()
         )));
+    }
+    Ok(entries)
+}
+
+/// Validated row for `--set --model` before model load or transcription starts.
+struct ValidatedAudioRow {
+    name: String,
+    audio_path: std::path::PathBuf,
+    reference_words: Vec<String>,
+    ref_cues: Option<Vec<super::TimedCue>>,
+    row: String,
+}
+
+/// Validates every row, reference file, and audio file path before transcribing any clip.
+fn validate_transcribe_entries(list: &Path) -> CliResult<Vec<ValidatedAudioRow>> {
+    let entries = parse_list_entries(list)?;
+    let dir = list.parent().unwrap_or_else(|| Path::new(""));
+    let mut validated = Vec::with_capacity(entries.len());
+    for (audio, reference, row) in entries {
+        let ref_path = dir.join(&reference);
+        let (reference_words, ref_cues) =
+            in_row(reference_file_words_and_cues(&ref_path), &ref_path, &row)?;
+        let audio_path = dir.join(&audio);
+        if !audio_path.exists() {
+            return Err(CliError::FileNotFound(format!(
+                "{} ({row})",
+                audio_path.display()
+            )));
+        }
+        validated.push(ValidatedAudioRow {
+            name: audio,
+            audio_path,
+            reference_words,
+            ref_cues,
+            row,
+        });
+    }
+    Ok(validated)
+}
+
+/// Transcribes and scores every row of a `--set --model` list, failing closed on any error.
+fn score_transcribed_list(
+    list: &Path,
+    engine: &mut dyn ClipTranscriber,
+) -> CliResult<(Vec<Scored>, EngineRun)> {
+    let validated = validate_transcribe_entries(list)?;
+    let mut rows = Vec::with_capacity(validated.len());
+    let mut total_wall_ms = 0.0_f64;
+    let mut total_audio_secs = 0.0_f64;
+
+    for item in validated {
+        let clip = in_row(
+            engine.transcribe_clip(&item.audio_path),
+            &item.audio_path,
+            &item.row,
+        )?;
+        let hypothesis = normalize_words(&clip.text);
+        let timing_errors_ms = match &item.ref_cues {
+            Some(ref_cues) if !clip.cues.is_empty() => {
+                matched_word_timing_errors_ms(ref_cues, &clip.cues)
+            }
+            _ => Vec::new(),
+        };
+        let mut sorted_errors = timing_errors_ms.clone();
+        let timing = TimingMetrics::from_errors_ms(&mut sorted_errors);
+        let run = RunMetrics::new(clip.wall_ms, clip.audio_secs);
+        total_wall_ms += clip.wall_ms;
+        total_audio_secs += clip.audio_secs;
+        rows.push(Scored {
+            name: item.name,
+            errors: count_word_errors(&item.reference_words, &hypothesis),
+            words: item.reference_words.len(),
+            timing,
+            timing_errors_ms,
+            run: Some(run),
+        });
+    }
+
+    let engine_run = EngineRun {
+        name: engine.engine_name().to_owned(),
+        model: engine.model_label().to_owned(),
+        backend: engine.backend().to_owned(),
+        model_load_ms: engine.model_load_ms(),
+        wall_ms: total_wall_ms,
+        audio_secs: total_audio_secs,
+        rtf: compute_rtf(total_wall_ms, total_audio_secs),
+        peak_memory_bytes: read_peak_memory_bytes(),
+    };
+    Ok((rows, engine_run))
+}
+
+/// Scores every row of the list, in order. Any error stops the run before a line is printed.
+pub(super) fn score_list(list: &Path) -> CliResult<Vec<Scored>> {
+    let entries = parse_list_entries(list)?;
+    let dir = list.parent().unwrap_or_else(|| Path::new(""));
+    let mut rows = Vec::with_capacity(entries.len());
+    for (scored, reference, row) in entries {
+        rows.push(score_pair(dir, &scored, &reference, &row)?);
     }
     Ok(rows)
 }
@@ -187,6 +325,7 @@ fn score_pair(dir: &Path, scored: &str, reference: &str, row: &str) -> CliResult
         words: reference_words.len(),
         timing,
         timing_errors_ms,
+        run: None,
     })
 }
 

@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::cli::commands::{CliError, CliResult};
 
 use super::set::{pooled, pooled_range, pooled_timing, run_file, Scored};
+use super::transcribe::{EngineRun, RunMetrics};
 use super::{kind_name, wer_percent, ReferenceKind, TermErrors, TimingMetrics, WordErrors};
 
 /// The word rules, written in every report
@@ -94,12 +95,58 @@ struct FileReport {
 }
 
 #[derive(Serialize)]
+struct RunReport {
+    wall_ms: f64,
+    audio_secs: f64,
+    rtf: Option<f64>,
+}
+
+impl From<RunMetrics> for RunReport {
+    fn from(m: RunMetrics) -> Self {
+        Self {
+            wall_ms: m.wall_ms,
+            audio_secs: m.audio_secs,
+            rtf: m.rtf,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct EngineReport<'a> {
+    name: &'a str,
+    model: &'a str,
+    backend: &'a str,
+    model_load_ms: f64,
+    wall_ms: f64,
+    audio_secs: f64,
+    rtf: Option<f64>,
+    peak_memory_bytes: Option<u64>,
+}
+
+impl<'a> From<&'a EngineRun> for EngineReport<'a> {
+    fn from(e: &'a EngineRun) -> Self {
+        Self {
+            name: &e.name,
+            model: &e.model,
+            backend: &e.backend,
+            model_load_ms: e.model_load_ms,
+            wall_ms: e.wall_ms,
+            audio_secs: e.audio_secs,
+            rtf: e.rtf,
+            peak_memory_bytes: e.peak_memory_bytes,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Row<'a> {
     file: &'a str,
     #[serde(flatten)]
     counts: Counts,
     #[serde(skip_serializing_if = "Option::is_none")]
     timing: Option<TimingReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<RunReport>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +177,8 @@ struct Range {
 struct SetReport<'a> {
     #[serde(flatten)]
     head: Head,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<EngineReport<'a>>,
     rows: Vec<Row<'a>>,
     total: Total<'a>,
     range_95: Option<Range>,
@@ -161,16 +210,22 @@ pub(super) fn file_report(
 }
 
 /// The report of a set: every row, the pooled total and the range
-pub(super) fn set_report(kind: ReferenceKind, rows: &[Scored]) -> CliResult<String> {
+pub(super) fn set_report(
+    kind: ReferenceKind,
+    rows: &[Scored],
+    engine: Option<&EngineRun>,
+) -> CliResult<String> {
     let (errors, words) = pooled(rows);
     to_text(&SetReport {
         head: Head::new(kind),
+        engine: engine.map(EngineReport::from),
         rows: rows
             .iter()
             .map(|r| Row {
                 file: &r.name,
                 counts: Counts::new(r.errors, r.words),
                 timing: r.timing.map(TimingReport::from),
+                run: r.run.map(RunReport::from),
             })
             .collect(),
         total: Total {

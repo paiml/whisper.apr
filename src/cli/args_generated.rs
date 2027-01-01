@@ -1282,9 +1282,25 @@ pub struct ScoreArgs {
     /// Expect a silent or tone-only clip: hypothesis must produce zero words after the word rules
     #[arg(
         long,
-        conflicts_with_all = ["reference", "reference_kind", "set", "terms", "baseline", "min_score", "duration"]
+        conflicts_with_all = ["reference", "reference_kind", "set", "terms", "baseline", "min_score", "duration", "model"]
     )]
     pub expect_silent: bool,
+
+    /// Model file (.apr or .gguf) to transcribe each audio file listed in `--set` (column 1 = audio path)
+    #[arg(
+        long,
+        requires = "set",
+        conflicts_with_all = ["input", "reference", "expect_silent"]
+    )]
+    pub model: Option<PathBuf>,
+
+    /// Run `--set --model` transcription on CUDA GPU (fails closed if GPU decoding is unavailable)
+    #[arg(long, requires = "model")]
+    pub gpu: bool,
+
+    /// Language code for `--set --model` transcription (default: en; use "auto" to auto-detect)
+    #[arg(long, requires = "model")]
+    pub language: Option<String>,
 }
 
 /// Arguments for diagnose command
