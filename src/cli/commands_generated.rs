@@ -186,6 +186,7 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Export(e) => run_export(e.clone(), &args),
         Command::Apr(a) => crate::cli::apr_commands::run_apr(a, &args),
         Command::Selftest(s) => run_selftest(s.clone(), &args),
+        Command::Score(s) if s.expect_silent => crate::cli::scoreboard::run_expect_silent(s, &args),
         Command::Score(s) if s.set.is_some() => crate::cli::scoreboard::run_set(s, &args),
         Command::Score(s) if s.reference.is_some() => {
             crate::cli::scoreboard::run_reference(s, &args)

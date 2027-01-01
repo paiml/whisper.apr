@@ -8,8 +8,9 @@ use crate::cli::commands::{CliError, CliResult, CommandResult};
 
 use super::baseline::{check_baseline, BaselineKind};
 use super::{
-    count_word_errors, read_words, reference_file_words, report, summary_line, summary_with_range,
-    wer_percent, WordErrors,
+    count_word_errors, matched_word_timing_errors_ms, read_words_and_cues,
+    reference_file_words_and_cues, report, summary_line, summary_with_range, wer_percent,
+    TimingMetrics, WordErrors,
 };
 
 /// Resamples drawn for the 95% range
@@ -26,6 +27,8 @@ pub(super) struct Scored {
     pub(super) name: String,
     pub(super) errors: WordErrors,
     pub(super) words: usize,
+    pub(super) timing: Option<TimingMetrics>,
+    pub(super) timing_errors_ms: Vec<f64>,
 }
 
 /// Entry point of `score --set`.
@@ -64,15 +67,17 @@ pub(super) fn run_set_to(
     let run_in = run_file(&rows, errors.longest_lost_run)
         .map_or_else(String::new, |name| format!(" in {name}"));
     for row in &rows {
-        writeln!(
-            out,
-            "{}: {}",
-            row.name,
-            summary_line(kind, row.errors, row.words)
-        )?;
+        let mut row_line = summary_line(kind, row.errors, row.words);
+        if let Some(tm) = row.timing {
+            row_line.push_str(&tm.format_suffix());
+        }
+        writeln!(out, "{}: {row_line}", row.name)?;
     }
     let range = range_text(&rows);
-    let line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
+    let mut line = summary_with_range("TOTAL WER", &range, kind, errors, words, &run_in);
+    if let Some(tm) = pooled_timing(&rows) {
+        line.push_str(&tm.format_suffix());
+    }
     writeln!(out, "{line}")?;
     if let Some(base) = args.baseline.as_deref() {
         check_baseline(base, BaselineKind::Set, kind, current_wer)?;
@@ -86,6 +91,15 @@ pub(super) fn pooled(rows: &[Scored]) -> (WordErrors, usize) {
         .iter()
         .fold(WordErrors::default(), |sum, r| sum + r.errors);
     (errors, rows.iter().map(|r| r.words).sum())
+}
+
+/// Pooled timing metrics across all matched SRT words in the set
+pub(super) fn pooled_timing(rows: &[Scored]) -> Option<TimingMetrics> {
+    let mut all: Vec<f64> = rows
+        .iter()
+        .flat_map(|r| r.timing_errors_ms.iter().copied())
+        .collect();
+    TimingMetrics::from_errors_ms(&mut all)
 }
 
 /// The first file with the longest lost run; None when no word was lost
@@ -158,13 +172,21 @@ fn in_row<T>(result: CliResult<T>, path: &Path, row: &str) -> CliResult<T> {
 /// folder; the row name is the scored path exactly as the list wrote it.
 fn score_pair(dir: &Path, scored: &str, reference: &str, row: &str) -> CliResult<Scored> {
     let path = dir.join(reference);
-    let reference_words = in_row(reference_file_words(&path), &path, row)?;
+    let (reference_words, ref_cues) = in_row(reference_file_words_and_cues(&path), &path, row)?;
     let path = dir.join(scored);
-    let hypothesis = in_row(read_words(&path), &path, row)?;
+    let (hypothesis, hyp_cues) = in_row(read_words_and_cues(&path), &path, row)?;
+    let timing_errors_ms = match (&ref_cues, &hyp_cues) {
+        (Some(r), Some(h)) => matched_word_timing_errors_ms(r, h),
+        _ => Vec::new(),
+    };
+    let mut sorted_errors = timing_errors_ms.clone();
+    let timing = TimingMetrics::from_errors_ms(&mut sorted_errors);
     Ok(Scored {
         name: scored.to_owned(),
         errors: count_word_errors(&reference_words, &hypothesis),
         words: reference_words.len(),
+        timing,
+        timing_errors_ms,
     })
 }
 
