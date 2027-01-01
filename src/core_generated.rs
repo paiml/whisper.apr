@@ -1046,27 +1046,6 @@ impl WhisperApr {
         }
     }
 
-    /// Transcribe audio of any length, one encoder window at a time, for
-    /// `WhisperApr::transcribe` and `WhisperCuda::transcribe_gpu`. `decode_window`
-    /// transcribes one window and returns its segments
-    /// in window-local seconds.
-    ///
-    /// The CPU and the CUDA pipeline each used to have their own loop. The CPU copy
-    /// was fixed for issues #84 and #105 and the CUDA copy was not: it kept a
-    /// constant 30 s stride and lost the speech between the last closed segment
-    /// and the window edge. There is one loop now, so there is one advance rule.
-    ///
-    /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
-    /// the encoder accepts at most 1500 frames (30 s).
-    ///
-    /// When the final window ends with one closing time mark and under 1.0 s
-    /// (`SINGLE_TIMESTAMP_TAIL_SAMPLES`) remains after it, no further window is
-    /// decoded (#224). Every other case advances as before.
-    ///
-    /// Contract `timeline_coverage`, FALSIFY-CHUNKGAP-007..012.
-    ///
-    /// # Errors
-    /// Returns the first error of `decode_window`; no partial transcript.
     /// Sums speech units across a slice of segments (`#204`).
     fn total_speech_units(segments: &[Segment]) -> usize {
         segments
@@ -1246,6 +1225,27 @@ impl WhisperApr {
         Ok(decoded)
     }
 
+    /// Transcribe audio of any length, one encoder window at a time, for
+    /// `WhisperApr::transcribe` and `WhisperCuda::transcribe_gpu`. `decode_window`
+    /// transcribes one window and returns its segments
+    /// in window-local seconds.
+    ///
+    /// The CPU and the CUDA pipeline each used to have their own loop. The CPU copy
+    /// was fixed for issues #84 and #105 and the CUDA copy was not: it kept a
+    /// constant 30 s stride and lost the speech between the last closed segment
+    /// and the window edge. There is one loop now, so there is one advance rule.
+    ///
+    /// The window is `CHUNK_SAMPLES` and not `CHUNK_SAMPLES + OVERLAP_SAMPLES`:
+    /// the encoder accepts at most 1500 frames (30 s).
+    ///
+    /// When the final window ends with one closing time mark and under 1.0 s
+    /// (`SINGLE_TIMESTAMP_TAIL_SAMPLES`) remains after it, no further window is
+    /// decoded (#224). Every other case advances as before.
+    ///
+    /// Contract `timeline_coverage`, FALSIFY-CHUNKGAP-007..012.
+    ///
+    /// # Errors
+    /// Returns the first error of `decode_window`; no partial transcript.
     #[provable_contracts_macros::contract(
         "whisper-chunk-advance-v1",
         equation = "timeline_coverage"
