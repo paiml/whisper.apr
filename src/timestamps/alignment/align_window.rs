@@ -279,10 +279,20 @@ pub(crate) fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String>
 
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "powerpc64",
+            target_arch = "s390x"
+        )
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK is 0o4000 (0x800) on both x86_64 and aarch64 Linux.
+        // O_NONBLOCK is 0o4000 (0x800) on these Linux architectures.
         opts.custom_flags(0o4000);
     }
     #[cfg(target_os = "macos")]

@@ -1772,16 +1772,17 @@ fn sha256_file_hex_matches_fips_vectors() {
     #[cfg(unix)]
     {
         let dev_null = Path::new("/dev/null");
-        if dev_null.exists() {
-            let err = sha256_file_hex(dev_null).expect_err("/dev/null must be rejected");
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        }
+        let err = sha256_file_hex(dev_null).expect_err("/dev/null must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
         let fifo = dir.path().join("test.fifo");
-        let status = std::process::Command::new("mkfifo").arg(&fifo).status();
-        if status.is_ok_and(|s| s.success()) {
-            let err = sha256_file_hex(&fifo).expect_err("FIFO must be rejected without blocking");
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        }
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must execute");
+        assert!(status.success(), "mkfifo must succeed");
+        let err = sha256_file_hex(&fifo).expect_err("FIFO must be rejected without blocking");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
 
@@ -2106,9 +2107,35 @@ fn whisper_cpp_transcriber_end_to_end_hashes_settings_and_fail_closed() {
         Err(CliError::FileNotFound(_))
     ));
     assert!(cpp::stderr_confirms_gpu(
-        "whisper_init: use gpu = 1\nggml_cuda_init: ok"
+        "whisper_init: use gpu    = 1\nggml_cuda_init: found 1 CUDA devices"
     ));
-    assert!(!cpp::stderr_confirms_gpu("whisper_init: use gpu = 0\n"));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_backend_init: using CUDA0 backend"
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_backend_init: using Metal backend"
+    ));
+    assert!(cpp::stderr_confirms_gpu(
+        "whisper_backend_init: using Vulkan0 backend"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "whisper_init_with_params_no_state: use gpu    = 0\nggml_cuda_init: found 1 CUDA devices"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "ggml_cuda_init: found 0 CUDA devices"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "ggml_vulkan: no vulkan devices found"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "whisper_backend_init_gpu: failed to initialize CUDA backend\nwhisper_backend_init: using CPU backend"
+    ));
+    assert!(!cpp::stderr_confirms_gpu(
+        "whisper_init_with_params_no_state: use gpu    = 1\n"
+    ));
     assert!(!cpp::stderr_confirms_gpu("falling back to CPU"));
     assert!(!cpp::stderr_confirms_gpu(""));
 }

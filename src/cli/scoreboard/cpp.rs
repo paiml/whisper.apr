@@ -115,29 +115,63 @@ pub(super) fn resolve_binary(bin: &Path) -> CliResult<PathBuf> {
     Err(CliError::FileNotFound(bin.display().to_string()))
 }
 
-/// Checks whether `whisper.cpp` stderr confirms actual GPU execution (fail-closed for `--gpu`).
+const GPU_BACKEND_PREFIXES: &[&str] = &["cuda", "metal", "vulkan", "rocm", "hip", "sycl", "gpu"];
+
+const GPU_NEGATIVE_MARKERS: &[&str] = &[
+    "use gpu = 0",
+    "use_gpu = 0",
+    "no gpu",
+    "falling back to cpu",
+    "failed to initialize",
+    "found 0 ",
+    "no cuda",
+    "no vulkan",
+    "no metal",
+    "no hip",
+    "no rocm",
+    "no sycl",
+    "using cpu",
+];
+
+const GPU_POSITIVE_MARKERS: &[&str] = &[
+    "using cuda",
+    "using metal",
+    "using vulkan",
+    "using rocm",
+    "using hip",
+    "using sycl",
+    "using gpu",
+];
+
+/// Returns true if `norm` (lowercased, single-space-normalized) contains
+/// `found <N>` with a positive integer `<N> >= 1` followed by a GPU backend token.
+fn has_positive_gpu_device_count(norm: &str) -> bool {
+    let tokens: Vec<&str> = norm.split(' ').collect();
+    tokens.windows(3).any(|w| {
+        w[0] == "found"
+            && w[1].parse::<u32>().is_ok_and(|n| n >= 1)
+            && GPU_BACKEND_PREFIXES.iter().any(|p| w[2].starts_with(p))
+    })
+}
+
+/// Checks whether `whisper.cpp` stderr confirms actual GPU backend activation (fail-closed for `--gpu`).
 ///
-/// Rejects explicit CPU-fallback markers (`use gpu = 0`, `no gpu`, `falling back to cpu`) and
-/// requires positive GPU initialization evidence (`use gpu = 1`, `ggml_cuda`, `ggml_metal`,
-/// `ggml_vulkan`, `ggml_hip`, `ggml_sycl`, or `cuda0`).
+/// Normalizes whitespace so upstream aligned logs like `use gpu    = 0` are caught,
+/// rejects explicit CPU-fallback or GPU-init-failure lines, and requires positive GPU
+/// backend activation (`using cuda`/`metal`/`vulkan`/`rocm`/`hip`/`sycl`/`gpu` or
+/// `found <N>=1+ <gpu-backend>`) rather than bare `ggml_*` prefixes or `use gpu = 1` alone.
 #[must_use]
 pub(super) fn stderr_confirms_gpu(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("use gpu = 0")
-        || lower.contains("use_gpu = 0")
-        || lower.contains("no gpu")
-        || lower.contains("falling back to cpu")
-    {
+    let norm: String = stderr
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    if GPU_NEGATIVE_MARKERS.iter().any(|m| norm.contains(m)) {
         return false;
     }
-    lower.contains("use gpu = 1")
-        || lower.contains("use_gpu = 1")
-        || lower.contains("ggml_cuda")
-        || lower.contains("ggml_metal")
-        || lower.contains("ggml_vulkan")
-        || lower.contains("ggml_hip")
-        || lower.contains("ggml_sycl")
-        || lower.contains("cuda0")
+    GPU_POSITIVE_MARKERS.iter().any(|m| norm.contains(m)) || has_positive_gpu_device_count(&norm)
 }
 
 /// Builds the exact deterministic greedy CLI arguments matching `whisper-apr` (#95).
