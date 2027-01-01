@@ -203,10 +203,12 @@ impl FastConformerCuda {
                     self.run_subsampling_linear(ctx, idx, inp)
                 })?;
 
+        let rel_pos = super::block::rel_pos_sinusoidal(out_frames, cfg.d_model);
         for (layer_idx, block) in encoder.layers().iter().enumerate() {
-            hidden = block.forward_with_linear(&hidden, out_frames, |proj_idx, inp| {
-                self.run_layer_linear(ctx, layer_idx, proj_idx, inp)
-            })?;
+            hidden =
+                block.forward_with_linear(&hidden, out_frames, &rel_pos, |proj_idx, inp| {
+                    self.run_layer_linear(ctx, layer_idx, proj_idx, inp)
+                })?;
         }
 
         let out = match encoder.final_norm() {
@@ -351,6 +353,16 @@ fn convert_f32_slice_to_f16(src: &[f32], dst: &mut [u16]) {
 }
 
 fn add_bias_rows(out: &mut [f32], bias: &[f32], out_dim: usize) {
+    #[cfg(feature = "parallel")]
+    if out.len() >= 16_384 {
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(out_dim).for_each(|row| {
+            for (dst, &b) in row.iter_mut().zip(bias.iter()) {
+                *dst += b;
+            }
+        });
+        return;
+    }
     for row in out.chunks_exact_mut(out_dim) {
         for (dst, &b) in row.iter_mut().zip(bias.iter()) {
             *dst += b;
