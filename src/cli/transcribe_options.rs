@@ -5,7 +5,9 @@
 //! what was run. Every option therefore either has its effect or is refused before any
 //! model is loaded.
 
-use super::args::{Args, OutputFormatArg, SummarizeFormat, TranscribeArgs};
+use super::args::{
+    Args, BatchArgs, OutputFormatArg, SummarizeFormat, TranscribeArgs, TranscribeFolderArgs,
+};
 use super::commands::{CliError, CliResult};
 use crate::format::ModelFamily;
 use crate::{TranscriptionResult, WhisperApr};
@@ -127,6 +129,64 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
     Err(CliError::InvalidArgument(format!(
         "{} not supported: transcribe has no effect for it yet (whisper-apr#154). \
          Remove the option(s); the transcript is the same without them.",
+        refused.join(", ")
+    )))
+}
+
+/// Refuse `batch` options that have no effect in this build before any I/O or model load (#185).
+///
+/// `--parallel 1` asks for single-worker serial execution, which already happens.
+/// `--cache-dir` is honoured by model loading.
+///
+/// # Errors
+/// `InvalidArgument` naming every unread option.
+pub(crate) fn reject_unread_batch_options(args: &BatchArgs) -> CliResult<()> {
+    if args.parallel == Some(0) {
+        return Err(CliError::InvalidArgument(
+            "--parallel must be at least 1, got 0".to_string(),
+        ));
+    }
+    let refused: Vec<&'static str> = [
+        ("--zram-optimized", args.zram_optimized),
+        (
+            "--parallel",
+            matches!(args.parallel, Some(workers) if workers > 1),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: batch has no effect for it yet (whisper-apr#185, #154). \
+         Remove the option(s); the batch run is the same without them.",
+        refused.join(", ")
+    )))
+}
+
+/// Refuse `transcribe-folder` options that have no effect in this build before any I/O or model load (#185).
+///
+/// `--cache-dir` is honoured by model loading.
+///
+/// # Errors
+/// `InvalidArgument` naming every unread option.
+pub(crate) fn reject_unread_folder_options(args: &TranscribeFolderArgs) -> CliResult<()> {
+    let refused: Vec<&'static str> = [
+        ("--zram-optimized", args.zram_optimized),
+        ("--gpu", args.gpu),
+        ("--trace-anomalies", args.trace_anomalies),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: transcribe-folder has no effect for it yet (whisper-apr#185, #154). \
+         Remove the option(s); the run is the same without them.",
         refused.join(", ")
     )))
 }

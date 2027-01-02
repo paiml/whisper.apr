@@ -260,3 +260,105 @@ fn moonshine_model_refuses_word_timestamps_in_library_api() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn clamp_helpers_never_panic_on_inverted_or_nan_bounds() {
+    let mut words = vec![
+        make_word("a", f32::NAN, 1.5, 0.9),
+        make_word("b", 2.0, f32::NAN, 0.8),
+    ];
+    shift_and_clamp_words(&mut words, 5.0, 2.0, f32::NAN);
+    assert!(words
+        .iter()
+        .all(|w| w.start.is_finite() && w.end.is_finite()));
+    assert!(words[0].start <= words[0].end && words[0].end <= words[1].start);
+
+    let mut dst = vec![make_word("first", f32::NAN, f32::NAN, 0.9)];
+    let src = vec![make_word("second", 3.0, 1.0, 0.8)];
+    merge_words_monotonic(&mut dst, src, 4.0, 1.0);
+    assert_eq!(dst.len(), 2);
+    assert!(dst[1].start.is_finite() && dst[1].end.is_finite() && dst[1].start <= dst[1].end);
+
+    let bad_word_seg = Segment {
+        start: 0.0,
+        end: 2.0,
+        text: "elephant".to_string(),
+        tokens: Vec::new(),
+        words: vec![
+            make_word("elephant", 2.0, 1.0, 0.9),
+            make_word("giraffe", f32::NAN, 1.5, 0.9),
+        ],
+    };
+    let split = split_segments_by_max_len(&[bad_word_seg], 4, false);
+    assert_eq!(split.len(), 4);
+    assert!(split
+        .iter()
+        .all(|s| s.start.is_finite() && s.end.is_finite() && s.start <= s.end));
+}
+
+#[test]
+fn split_segments_by_max_len_skips_empty_and_whitespace_words() {
+    let seg = Segment {
+        start: 0.0,
+        end: 2.0,
+        text: "hi ok".to_string(),
+        tokens: Vec::new(),
+        words: vec![
+            make_word("", 0.0, 0.1, 0.9),
+            make_word("hi", 0.1, 0.5, 0.9),
+            make_word("   ", 0.5, 0.6, 0.9),
+            make_word("ok", 0.6, 1.0, 0.9),
+            make_word("", 1.0, 1.1, 0.9),
+        ],
+    };
+    let split = split_segments_by_max_len(&[seg], 10, true);
+    assert_eq!(split.len(), 1);
+    assert_eq!(split[0].text, "hi ok");
+    assert_eq!(split[0].words.len(), 2);
+    validate_segment_words(&split).expect("empty words skipped cleanly");
+}
+
+#[test]
+fn split_long_segments_handles_cjk_no_whitespace_and_mismatched_words() {
+    // CJK punctuation splits without whitespace: single spanning word splits cleanly.
+    let cjk = Segment {
+        start: 0.0,
+        end: 10.0,
+        text: "你好。世界。".to_string(),
+        tokens: Vec::new(),
+        words: vec![make_word("你好。世界。", 0.0, 6.0, 0.9)],
+    };
+    let cjk_parts = crate::timestamps::split_long_segments(&[cjk], 5.0);
+    assert_eq!(cjk_parts.len(), 2);
+    assert_eq!(cjk_parts[0].text, "你好。");
+    assert_eq!(cjk_parts[0].words.len(), 1);
+    assert_eq!(cjk_parts[0].words[0].word, "你好。");
+    assert!((cjk_parts[0].start - 0.0).abs() < 1e-5);
+    assert!((cjk_parts[0].end - 3.0).abs() < 1e-5);
+    assert_eq!(cjk_parts[1].text, "世界。");
+    assert_eq!(cjk_parts[1].words.len(), 1);
+    assert_eq!(cjk_parts[1].words[0].word, "世界。");
+    assert!((cjk_parts[1].start - 3.0).abs() < 1e-5);
+    assert!((cjk_parts[1].end - 6.0).abs() < 1e-5);
+    validate_segment_words(&cjk_parts).expect("CJK partitioned words valid");
+
+    // Mismatched extra words: must NOT dump extra words into last sentence or drop words.
+    let mismatched = Segment {
+        start: 0.0,
+        end: 10.0,
+        text: "One. Two.".to_string(),
+        tokens: Vec::new(),
+        words: vec![
+            make_word("One.", 0.0, 2.0, 0.9),
+            make_word("Two.", 2.0, 4.0, 0.9),
+            make_word("Extra", 4.0, 6.0, 0.9),
+        ],
+    };
+    assert!(
+        partition_words_for_sentences(&mismatched, &["One.".to_string(), "Two.".to_string()])
+            .is_none()
+    );
+    let kept = crate::timestamps::split_long_segments(&[mismatched], 5.0);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].words.len(), 3);
+}

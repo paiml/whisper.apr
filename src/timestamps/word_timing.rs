@@ -19,6 +19,30 @@ const DTW_COST_SCALE: i64 = 10_000;
 /// Floating-point tolerance for invariant checks (0.1 ms).
 const TIME_EPS: f32 = 1e-4;
 
+/// Sanitize a `[lo, hi]` time bound so both endpoints are finite and `lo <= hi`.
+#[inline]
+fn sanitize_bounds(lo: f32, hi: f32) -> (f32, f32) {
+    let clean_lo = if lo.is_finite() { lo } else { 0.0 };
+    let clean_hi = if hi.is_finite() {
+        hi.max(clean_lo)
+    } else {
+        clean_lo
+    };
+    (clean_lo, clean_hi)
+}
+
+/// Clamp `val` into `[lo, hi]` without panicking on NaN or inverted bounds.
+/// Non-finite `val` falls back to the sanitized lower bound.
+#[inline]
+fn clamp_finite(val: f32, lo: f32, hi: f32) -> f32 {
+    let (clean_lo, clean_hi) = sanitize_bounds(lo, hi);
+    if val.is_finite() {
+        val.clamp(clean_lo, clean_hi)
+    } else {
+        clean_lo
+    }
+}
+
 fn validate_one_word(
     seg_idx: usize,
     seg: &Segment,
@@ -180,13 +204,19 @@ pub(crate) fn shift_and_clamp_words(
     seg_local_end: f32,
     time_offset: f32,
 ) {
-    let mut prev_end = seg_local_start;
+    let (lo, hi) = sanitize_bounds(seg_local_start, seg_local_end);
+    let offset = if time_offset.is_finite() {
+        time_offset
+    } else {
+        0.0
+    };
+    let mut prev_end = lo;
     for w in words {
-        let s = w.start.clamp(prev_end, seg_local_end);
-        let e = w.end.clamp(s, seg_local_end);
+        let s = clamp_finite(w.start, prev_end, hi);
+        let e = clamp_finite(w.end, s, hi);
         prev_end = e;
-        w.start = s + time_offset;
-        w.end = e + time_offset;
+        w.start = s + offset;
+        w.end = e + offset;
     }
 }
 
@@ -198,20 +228,85 @@ pub(crate) fn merge_words_monotonic(
     seg_start: f32,
     seg_end: f32,
 ) {
-    let mut prev_end = dst
-        .last()
-        .map_or(seg_start, |w| w.end)
-        .clamp(seg_start, seg_end);
+    let (lo, hi) = sanitize_bounds(seg_start, seg_end);
+    let mut prev_end = clamp_finite(dst.last().map_or(lo, |w| w.end), lo, hi);
     for mut w in src {
-        w.start = w.start.clamp(prev_end, seg_end);
-        w.end = w.end.clamp(w.start, seg_end);
+        w.start = clamp_finite(w.start, prev_end, hi);
+        w.end = clamp_finite(w.end, w.start, hi);
         prev_end = w.end;
         dst.push(w);
     }
 }
 
-/// Partition a segment's word timestamps across split sentences so real word
-/// boundaries are preserved instead of discarded.
+fn slice_word_piece(
+    w: &WordTimestamp,
+    chars: &[char],
+    char_offset: usize,
+    take: usize,
+) -> WordTimestamp {
+    let total_c = chars.len();
+    if char_offset == 0 && take == total_c {
+        return w.clone();
+    }
+    let piece: String = chars[char_offset..char_offset + take].iter().collect();
+    let (ws, we) = sanitize_bounds(w.start, w.end);
+    let dur = (we - ws).max(0.0);
+    let p_start = clamp_finite(ws + dur * (char_offset as f32 / total_c as f32), ws, we);
+    let p_end = if char_offset + take == total_c {
+        we.max(p_start)
+    } else {
+        clamp_finite(
+            ws + dur * ((char_offset + take) as f32 / total_c as f32),
+            p_start,
+            we,
+        )
+    };
+    WordTimestamp {
+        word: piece,
+        start: p_start,
+        end: p_end,
+        probability: w.probability,
+    }
+}
+
+fn consume_sentence_words(
+    words: &[WordTimestamp],
+    word_non_ws: &[Vec<char>],
+    word_idx: &mut usize,
+    char_offset: &mut usize,
+    mut need: usize,
+) -> Option<Vec<WordTimestamp>> {
+    if need == 0 {
+        return None;
+    }
+    let mut seg_words = Vec::new();
+    while need > 0 {
+        while *word_idx < word_non_ws.len() && *char_offset >= word_non_ws[*word_idx].len() {
+            *word_idx += 1;
+            *char_offset = 0;
+        }
+        let chars = word_non_ws.get(*word_idx)?;
+        let take = (chars.len() - *char_offset).min(need);
+        seg_words.push(slice_word_piece(
+            &words[*word_idx],
+            chars,
+            *char_offset,
+            take,
+        ));
+        *char_offset += take;
+        if *char_offset == chars.len() {
+            *word_idx += 1;
+            *char_offset = 0;
+        }
+        need -= take;
+    }
+    (!seg_words.is_empty()).then_some(seg_words)
+}
+
+/// Partition a segment's word timestamps across split sentences by aligning
+/// non-whitespace character streams so real word boundaries are preserved
+/// (and boundary-spanning words such as CJK sentences split cleanly without
+/// dropping or desynchronizing `segment.words`).
 pub(crate) fn partition_words_for_sentences(
     segment: &Segment,
     sentences: &[String],
@@ -219,32 +314,47 @@ pub(crate) fn partition_words_for_sentences(
     if segment.words.is_empty() || sentences.len() <= 1 {
         return None;
     }
-    let total_words = segment.words.len();
-    let mut cursor = 0usize;
+    let word_chars: String = segment
+        .words
+        .iter()
+        .flat_map(|w| w.word.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    let sent_chars: String = sentences
+        .iter()
+        .flat_map(|s| s.chars().filter(|c| !c.is_whitespace()))
+        .collect();
+    if word_chars.is_empty() || word_chars != sent_chars {
+        return None;
+    }
+
+    let word_non_ws: Vec<Vec<char>> = segment
+        .words
+        .iter()
+        .map(|w| w.word.chars().filter(|c| !c.is_whitespace()).collect())
+        .collect();
+
+    let mut word_idx = 0usize;
+    let mut char_offset = 0usize;
     let mut out = Vec::with_capacity(sentences.len());
 
-    for (idx, sentence) in sentences.iter().enumerate() {
-        let is_last = idx + 1 == sentences.len();
-        let wanted = sentence.split_whitespace().count();
-        let end_idx = if is_last {
-            total_words
-        } else {
-            (cursor + wanted).min(total_words)
-        };
-        if cursor >= end_idx {
-            return None;
-        }
-        let slice = segment.words[cursor..end_idx].to_vec();
-        let start = slice.first().map_or(segment.start, |w| w.start);
-        let end = slice.last().map_or(segment.end, |w| w.end);
+    for sentence in sentences {
+        let need = sentence.chars().filter(|c| !c.is_whitespace()).count();
+        let seg_words = consume_sentence_words(
+            &segment.words,
+            &word_non_ws,
+            &mut word_idx,
+            &mut char_offset,
+            need,
+        )?;
+        let start = seg_words.first().map_or(segment.start, |w| w.start);
+        let end = seg_words.last().map_or(segment.end, |w| w.end);
         out.push(Segment {
             start,
             end,
             text: sentence.clone(),
             tokens: Vec::new(),
-            words: slice,
+            words: seg_words,
         });
-        cursor = end_idx;
     }
     Some(out)
 }
@@ -304,17 +414,22 @@ fn split_overlong_word(word: &WordTimestamp, max_len: usize, out: &mut Vec<Segme
     if total == 0 {
         return;
     }
-    let duration = (word.end - word.start).max(0.0);
+    let (w_start, w_end) = sanitize_bounds(word.start, word.end);
+    let duration = (w_end - w_start).max(0.0);
     let mut offset = 0usize;
-    let mut prev_end = word.start;
+    let mut prev_end = w_start;
     while offset < total {
         let next = (offset + max_len).min(total);
         let piece: String = chars[offset..next].iter().collect();
         let c_start = prev_end;
         let c_end = if next == total {
-            word.end.max(c_start)
+            w_end.max(c_start)
         } else {
-            (word.start + duration * (next as f32 / total as f32)).clamp(c_start, word.end)
+            clamp_finite(
+                w_start + duration * (next as f32 / total as f32),
+                c_start,
+                w_end,
+            )
         };
         prev_end = c_end;
         let w = WordTimestamp {
@@ -344,6 +459,9 @@ fn split_one_segment_by_words(
     let mut cur_chars = 0usize;
 
     for word in &seg.words {
+        if word.word.trim().is_empty() {
+            continue;
+        }
         let w_chars = word.word.chars().count();
         if !split_on_word && w_chars > max_len {
             flush_word_cue(&mut cur_words, out);
@@ -372,7 +490,7 @@ fn split_one_segment_by_words(
 
 #[cfg(feature = "std")]
 mod std_align {
-    use super::{align_words_in_span, validate_segment_words};
+    use super::{align_words_in_span, clamp_finite, validate_segment_words};
     use crate::error::{WhisperError, WhisperResult};
     use crate::model::{Decoder, ModelConfig};
     use crate::timestamps::alignment::align_window::{
@@ -471,9 +589,19 @@ mod std_align {
     ) -> WhisperResult<Vec<WordTimestamp>> {
         let mut out = Vec::with_capacity(spans.len());
         let total_words = spans.len();
-        let duration = (seg_end - seg_start).max(0.0);
+        let seg_lo = if seg_start.is_finite() {
+            seg_start.max(0.0)
+        } else {
+            0.0
+        };
+        let seg_hi = if seg_end.is_finite() {
+            seg_end.max(seg_lo)
+        } else {
+            seg_lo
+        };
+        let duration = (seg_hi - seg_lo).max(0.0);
         let mut w_idx = 0usize;
-        let mut prev_end = seg_start;
+        let mut prev_end = seg_lo;
 
         while w_idx < total_words {
             let chunk_tok_start = spans[w_idx].token_start;
@@ -488,10 +616,13 @@ mod std_align {
                 let sub_toks = &tokens[chunk_tok_start..tok_end];
                 let (avg, lps) = run.eval_tokens(sub_toks)?;
                 let c_hi = if w_idx + 1 == total_words {
-                    seg_end
+                    seg_hi
                 } else {
-                    (seg_start + duration * ((w_idx + 1) as f32 / total_words as f32))
-                        .clamp(prev_end, seg_end)
+                    clamp_finite(
+                        seg_lo + duration * ((w_idx + 1) as f32 / total_words as f32),
+                        prev_end,
+                        seg_hi,
+                    )
                 };
                 let aligned = align_words_in_span(
                     &[spans[w_idx].word.as_str()],
@@ -503,7 +634,7 @@ mod std_align {
                     c_hi,
                 )?;
                 if let Some(last) = aligned.last() {
-                    prev_end = last.end;
+                    prev_end = clamp_finite(last.end, prev_end, seg_hi);
                 }
                 out.extend(aligned);
                 w_idx += 1;
@@ -526,10 +657,13 @@ mod std_align {
                 })
                 .collect();
             let c_hi = if w_end == total_words {
-                seg_end
+                seg_hi
             } else {
-                (seg_start + duration * (w_end as f32 / total_words as f32))
-                    .clamp(prev_end, seg_end)
+                clamp_finite(
+                    seg_lo + duration * (w_end as f32 / total_words as f32),
+                    prev_end,
+                    seg_hi,
+                )
             };
             let aligned = align_words_in_span(
                 &word_strs,
@@ -541,7 +675,7 @@ mod std_align {
                 c_hi,
             )?;
             if let Some(last) = aligned.last() {
-                prev_end = last.end;
+                prev_end = clamp_finite(last.end, prev_end, seg_hi);
             }
             out.extend(aligned);
             w_idx = w_end;
@@ -582,6 +716,28 @@ mod std_align {
             )?;
         }
         Ok(())
+    }
+
+    type TokenizedSegment = (usize, Vec<u32>, Vec<WordTokenSpan>);
+
+    fn tokenize_non_empty_segments(
+        bpe: &BpeTokenizer,
+        segments: &[Segment],
+    ) -> WhisperResult<(Vec<TokenizedSegment>, usize)> {
+        let mut tokenized = Vec::new();
+        let mut total_tokens = 0usize;
+        for (idx, seg) in segments.iter().enumerate() {
+            if seg.text.trim().is_empty() {
+                continue;
+            }
+            let (toks, spans) = tokenize_known_words(bpe, &seg.text)?;
+            if toks.is_empty() || spans.is_empty() {
+                continue;
+            }
+            total_tokens += toks.len();
+            tokenized.push((idx, toks, spans));
+        }
+        Ok((tokenized, total_tokens))
     }
 
     /// Populate word-level timestamps for all non-empty segments in one decoded
@@ -632,17 +788,8 @@ mod std_align {
             active_frames,
         };
 
-        let mut tokenized: Vec<(usize, Vec<u32>, Vec<WordTokenSpan>)> = Vec::new();
-        let mut total_tokens = 0usize;
-        for (idx, seg) in segments.iter().enumerate() {
-            if seg.text.trim().is_empty() {
-                continue;
-            }
-            let (toks, spans) = tokenize_known_words(bpe, &seg.text)?;
-            total_tokens += toks.len();
-            tokenized.push((idx, toks, spans));
-        }
-        if tokenized.is_empty() {
+        let (tokenized, total_tokens) = tokenize_non_empty_segments(bpe, segments)?;
+        if tokenized.is_empty() || total_tokens == 0 {
             return Ok(());
         }
 

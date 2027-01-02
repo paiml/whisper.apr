@@ -305,12 +305,16 @@ pub fn split_long_segments(segments: &[Segment], max_duration: f32) -> Vec<Segme
             // Split at sentence boundaries
             let sentences = split_sentences(&segment.text);
             if sentences.len() > 1 {
-                if let Some(partitioned) =
-                    crate::timestamps::word_timing::partition_words_for_sentences(
-                        segment, &sentences,
-                    )
-                {
-                    result.extend(partitioned);
+                if !segment.words.is_empty() {
+                    if let Some(partitioned) =
+                        crate::timestamps::word_timing::partition_words_for_sentences(
+                            segment, &sentences,
+                        )
+                    {
+                        result.extend(partitioned);
+                    } else {
+                        result.push(segment.clone());
+                    }
                     continue;
                 }
                 let total_duration = segment.end - segment.start;

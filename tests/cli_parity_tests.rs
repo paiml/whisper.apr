@@ -600,9 +600,9 @@ mod probar_output_format {
                     end: 8.96,
                     text: "The quick brown fox jumps over the lazy dog.".to_string(),
                     tokens: vec![
-                    words: Vec::new(),
                         50620, 440, 2068, 3699, 6756, 16553, 670, 264, 15509, 3000, 13, 50811,
                     ],
+                    words: Vec::new(),
                 },
             ],
         }
