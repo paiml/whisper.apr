@@ -69,6 +69,11 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ("--vad-overlap", args.vad_overlap.is_some()),
         ("--processors", args.processors != 1),
         ("--no-gpu with --gpu", args.no_gpu && args.gpu),
+        ("--word-thold", args.word_thold.is_some()),
+        (
+            "--split-on-word without --max-len",
+            args.split_on_word && args.max_len == 0,
+        ),
         ("--flash-attn", args.flash_attn),
         ("--print-special", args.print_special),
         ("--colors", args.colors),
@@ -138,6 +143,22 @@ fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ("--terms", args.terms.is_some()),
         ("--translate", args.translate),
         ("--language", other_language),
+        ("--word-timestamps", args.word_timestamps),
+        ("--max-len", args.max_len > 0),
+        ("--split-on-word", args.split_on_word),
+        ("-o wts", args.format == OutputFormatArg::Wts),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+fn parakeet_unread_word_options(args: &TranscribeArgs) -> Vec<&'static str> {
+    [
+        ("--word-timestamps", args.word_timestamps),
+        ("--max-len", args.max_len > 0),
+        ("--split-on-word", args.split_on_word),
+        ("-o wts", args.format == OutputFormatArg::Wts),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
@@ -216,6 +237,17 @@ pub(crate) fn reject_model_options(
         )));
     }
 
+    if model.is_parakeet() {
+        let refused = parakeet_unread_word_options(args);
+        if !refused.is_empty() {
+            return Err(CliError::InvalidArgument(format!(
+                "{} not supported on a Parakeet model: word-level cross-attention alignment \
+                 requires a Whisper model. Remove the option(s).",
+                refused.join(", ")
+            )));
+        }
+    }
+
     let has_prompt = !args.prompt.is_empty();
     let has_hotwords = args.hotwords.iter().any(|h| !h.trim().is_empty());
     let has_terms = !terms.is_empty();
@@ -278,6 +310,10 @@ pub(crate) fn transcribe_range(
     for segment in &mut result.segments {
         segment.start += shift;
         segment.end += shift;
+        for word in &mut segment.words {
+            word.start += shift;
+            word.end += shift;
+        }
     }
     Ok(result)
 }

@@ -244,12 +244,14 @@ fn test_merge_segments_close() {
             end: 1.0,
             text: "Hello".to_string(),
             tokens: vec![1, 2],
+            words: Vec::new(),
         },
         Segment {
             start: 1.1,
             end: 2.0,
             text: "World".to_string(),
             tokens: vec![3, 4],
+            words: Vec::new(),
         },
     ];
 
@@ -267,12 +269,14 @@ fn test_merge_segments_far() {
             end: 1.0,
             text: "Hello".to_string(),
             tokens: vec![1, 2],
+            words: Vec::new(),
         },
         Segment {
             start: 5.0,
             end: 6.0,
             text: "World".to_string(),
             tokens: vec![3, 4],
+            words: Vec::new(),
         },
     ];
 
@@ -313,6 +317,7 @@ fn test_split_long_segments() {
         end: 20.0,
         text: "Hello. World.".to_string(),
         tokens: vec![],
+        words: Vec::new(),
     }];
 
     let split = split_long_segments(&segments, 5.0);
@@ -326,6 +331,7 @@ fn test_split_long_segments_short_segment() {
         end: 2.0,
         text: "Hello".to_string(),
         tokens: vec![1],
+        words: Vec::new(),
     }];
 
     let split = split_long_segments(&segments, 5.0);
@@ -451,6 +457,7 @@ fn test_split_long_segments_single_sentence() {
         end: 20.0,
         text: "Hello world no punctuation here".to_string(),
         tokens: vec![1, 2, 3],
+        words: Vec::new(),
     }];
 
     let split = split_long_segments(&segments, 5.0);
@@ -479,18 +486,21 @@ fn test_merge_segments_three_segments() {
             end: 1.0,
             text: "A".to_string(),
             tokens: vec![1],
+            words: Vec::new(),
         },
         Segment {
             start: 1.1,
             end: 2.0,
             text: "B".to_string(),
             tokens: vec![2],
+            words: Vec::new(),
         },
         Segment {
             start: 2.1,
             end: 3.0,
             text: "C".to_string(),
             tokens: vec![3],
+            words: Vec::new(),
         },
     ];
 
@@ -637,6 +647,7 @@ fn test_split_long_segments_multiple_sentences() {
         end: 30.0,
         text: "First sentence. Second sentence. Third sentence.".to_string(),
         tokens: vec![1, 2, 3, 4, 5],
+        words: Vec::new(),
     }];
 
     let split = split_long_segments(&segments, 5.0);
@@ -661,6 +672,7 @@ fn test_merge_segments_single() {
         end: 1.0,
         text: "Hello".to_string(),
         tokens: vec![1],
+        words: Vec::new(),
     }];
 
     let merged = merge_segments(&segments, 0.5);

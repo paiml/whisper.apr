@@ -3371,6 +3371,19 @@ impl WhisperCuda {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
+        if options.word_timestamps {
+            #[cfg(feature = "std")]
+            let is_parakeet = self.parakeet.is_some();
+            #[cfg(not(feature = "std"))]
+            let is_parakeet = false;
+            if is_parakeet || self.config.model_family != crate::format::ModelFamily::Whisper {
+                return Err(WhisperError::Config(
+                    "word_timestamps requires a Whisper model with BPE cross-attention alignment \
+                     (not supported on Moonshine or Parakeet)"
+                        .into(),
+                ));
+            }
+        }
         #[cfg(all(feature = "std", feature = "cuda"))]
         if self.parakeet.is_some() {
             let Self {
@@ -3506,7 +3519,36 @@ impl WhisperCuda {
             );
         }
 
-        let segments = Self::build_segments(generated, &specials, &self.tokenizer);
+        let mut segments = Self::build_segments(generated, &specials, &self.tokenizer);
+        if options.word_timestamps {
+            if segments.is_empty() && !text.trim().is_empty() {
+                segments.push(crate::Segment {
+                    start: 0.0,
+                    end: audio.len() as f32 / crate::audio::SAMPLE_RATE as f32,
+                    text: text.trim().to_string(),
+                    tokens: generated.to_vec(),
+                    words: Vec::new(),
+                });
+            }
+            #[cfg(feature = "std")]
+            if !segments.is_empty() {
+                crate::timestamps::word_timing::populate_window_word_timestamps(
+                    &self.decoder,
+                    &self.config,
+                    &self.tokenizer,
+                    &encoder_output,
+                    audio.len(),
+                    Some(&language),
+                    &mut segments,
+                )?;
+            }
+            #[cfg(not(feature = "std"))]
+            if !segments.is_empty() {
+                return Err(WhisperError::Config(
+                    "word_timestamps requires the std feature".into(),
+                ));
+            }
+        }
 
         let result = TranscriptionResult {
             text,

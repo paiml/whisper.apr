@@ -26,6 +26,7 @@ pub mod alignment;
 pub mod boundaries;
 pub mod interpolation;
 mod segment;
+pub mod word_timing;
 
 pub use alignment::{
     AlignmentConfig, CrossAttentionAlignment, TokenAlignment, WordAlignment, WordTimestampExtractor,

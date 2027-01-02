@@ -81,6 +81,7 @@ impl SegmentExtractor {
             end,
             text,
             tokens: self.current_tokens.clone(),
+            words: Vec::new(),
         })
     }
 
@@ -277,6 +278,12 @@ pub fn merge_segments(segments: &[Segment], max_gap: f32) -> Vec<Segment> {
             current.text.push(' ');
             current.text.push_str(&segment.text);
             current.tokens.extend_from_slice(&segment.tokens);
+            crate::timestamps::word_timing::merge_words_monotonic(
+                &mut current.words,
+                segment.words.clone(),
+                current.start,
+                current.end,
+            );
         } else {
             merged.push(current);
             current = segment.clone();
@@ -298,6 +305,14 @@ pub fn split_long_segments(segments: &[Segment], max_duration: f32) -> Vec<Segme
             // Split at sentence boundaries
             let sentences = split_sentences(&segment.text);
             if sentences.len() > 1 {
+                if let Some(partitioned) =
+                    crate::timestamps::word_timing::partition_words_for_sentences(
+                        segment, &sentences,
+                    )
+                {
+                    result.extend(partitioned);
+                    continue;
+                }
                 let total_duration = segment.end - segment.start;
                 let total_chars: usize = sentences.iter().map(|s| s.len()).sum();
 
@@ -310,6 +325,7 @@ pub fn split_long_segments(segments: &[Segment], max_duration: f32) -> Vec<Segme
                         end: current_time + sentence_duration,
                         text: sentence,
                         tokens: vec![], // Tokens not preserved in split
+                        words: vec![],
                     });
                     current_time += sentence_duration;
                 }

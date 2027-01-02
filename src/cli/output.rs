@@ -266,16 +266,55 @@ pub fn format_md(result: &TranscriptionResult) -> String {
     output
 }
 
-/// Format as extended JSON with token-level details
+/// Format as extended JSON with token-level and word-level details
 ///
 /// JSON-full format includes:
-/// - Token-level timing
-/// - Word-level timestamps
-/// - Per-token probabilities
+/// - Segment start/end in seconds and milliseconds
+/// - Word-level timestamps and probabilities (`words` always emitted per segment)
+/// - Token IDs
 #[must_use]
 pub fn format_json_full(result: &TranscriptionResult) -> String {
-    // For now, same as regular JSON - can be extended with token details
-    serde_json::to_string_pretty(result).unwrap_or_else(|_| "{}".to_string())
+    #[derive(serde::Serialize)]
+    struct FullSegment<'a> {
+        start: f32,
+        end: f32,
+        start_ms: u64,
+        end_ms: u64,
+        text: &'a str,
+        tokens: &'a [u32],
+        words: &'a [crate::WordTimestamp],
+    }
+
+    #[derive(serde::Serialize)]
+    struct FullResult<'a> {
+        text: &'a str,
+        language: &'a str,
+        segments: Vec<FullSegment<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profiling: Option<&'a crate::ProfilingStats>,
+    }
+
+    let segments = result
+        .segments
+        .iter()
+        .map(|s| FullSegment {
+            start: s.start,
+            end: s.end,
+            start_ms: (s.start.max(0.0) * 1000.0).round() as u64,
+            end_ms: (s.end.max(0.0) * 1000.0).round() as u64,
+            text: &s.text,
+            tokens: &s.tokens,
+            words: &s.words,
+        })
+        .collect();
+
+    let full = FullResult {
+        text: &result.text,
+        language: &result.language,
+        segments,
+        profiling: result.profiling.as_ref(),
+    };
+    serde_json::to_string_pretty(&full).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Format as LRC lyrics (§7.7)
@@ -316,24 +355,34 @@ pub fn format_timestamp_lrc(seconds: f32) -> String {
 
 /// Format as karaoke word timestamps script (WTS)
 ///
-/// WTS format shows word-level timing for karaoke display.
-/// Note: Word-level timestamps require word_timestamps option during transcription.
-/// Without word-level data, falls back to segment-level timing.
+/// WTS format shows word-level timing for karaoke display when `segment.words`
+/// is populated, falling back to segment-level timing otherwise.
 #[must_use]
 pub fn format_wts(result: &TranscriptionResult) -> String {
     let mut output = String::new();
 
     for segment in &result.segments {
-        // For now, use segment-level timing
-        // Word-level timestamps would require extending the Segment struct
-        writeln!(
-            output,
-            "{} --> {} | {}",
-            format_timestamp_vtt(segment.start),
-            format_timestamp_vtt(segment.end),
-            segment.text.trim()
-        )
-        .ok();
+        if segment.words.is_empty() {
+            writeln!(
+                output,
+                "{} --> {} | {}",
+                format_timestamp_vtt(segment.start),
+                format_timestamp_vtt(segment.end),
+                segment.text.trim()
+            )
+            .ok();
+        } else {
+            for word in &segment.words {
+                writeln!(
+                    output,
+                    "{} --> {} | {}",
+                    format_timestamp_vtt(word.start),
+                    format_timestamp_vtt(word.end),
+                    word.word.trim()
+                )
+                .ok();
+            }
+        }
     }
 
     output
@@ -683,5 +732,81 @@ mod tests {
 
         // MD has markdown header
         assert!(md.starts_with("# Transcription"));
+    }
+
+    #[test]
+    fn test_format_wts_json_and_json_full_emit_word_timestamps() {
+        let result = TranscriptionResult {
+            text: "Hello world".to_string(),
+            language: "en".to_string(),
+            segments: vec![Segment {
+                start: 0.5,
+                end: 1.5,
+                text: "Hello world".to_string(),
+                tokens: vec![1, 2],
+                words: vec![
+                    crate::WordTimestamp {
+                        word: "Hello".to_string(),
+                        start: 0.5,
+                        end: 0.9,
+                        probability: 0.95,
+                    },
+                    crate::WordTimestamp {
+                        word: "world".to_string(),
+                        start: 1.0,
+                        end: 1.5,
+                        probability: 0.90,
+                    },
+                ],
+            }],
+            profiling: None,
+        };
+
+        let wts = format_wts(&result);
+        assert!(
+            wts.contains("00:00:00.500 --> 00:00:00.900 | Hello"),
+            "{wts}"
+        );
+        assert!(
+            wts.contains("00:00:01.000 --> 00:00:01.500 | world"),
+            "{wts}"
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&format_json(&result)).expect("valid json");
+        let words = json["segments"][0]["words"]
+            .as_array()
+            .expect("json words array");
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0]["word"], "Hello");
+        assert_eq!(words[1]["word"], "world");
+
+        let json_full: serde_json::Value =
+            serde_json::from_str(&format_json_full(&result)).expect("valid json-full");
+        assert_eq!(json_full["segments"][0]["start_ms"], 500);
+        assert_eq!(json_full["segments"][0]["end_ms"], 1500);
+        assert_eq!(
+            json_full["segments"][0]["words"]
+                .as_array()
+                .expect("json-full words")
+                .len(),
+            2
+        );
+
+        // When words are empty, format_json omits "words" for backwards compatibility,
+        // while format_json_full still includes an explicit empty "words" array.
+        let no_words = test_result();
+        let plain_json: serde_json::Value =
+            serde_json::from_str(&format_json(&no_words)).expect("valid plain json");
+        assert!(plain_json["segments"][0].get("words").is_none());
+        let full_empty: serde_json::Value =
+            serde_json::from_str(&format_json_full(&no_words)).expect("valid full empty");
+        assert_eq!(
+            full_empty["segments"][0]["words"]
+                .as_array()
+                .expect("explicit empty words")
+                .len(),
+            0
+        );
     }
 }

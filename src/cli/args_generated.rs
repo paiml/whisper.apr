@@ -291,7 +291,7 @@ pub struct TranscribeArgs {
     #[arg(long = "split-on-word")]
     pub split_on_word: bool,
 
-    /// Word timestamp threshold (whisper.cpp: -wt). Unset by default; setting it is refused (#176).
+    /// Word timestamp threshold (whisper.cpp: -wt). Unset by default; setting it is refused (#154).
     #[arg(long = "word-thold")]
     pub word_thold: Option<f32>,
 

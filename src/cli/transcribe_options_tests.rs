@@ -25,6 +25,12 @@ fn hear(samples: &[f32]) -> CliResult<TranscriptionResult> {
         end: i as f32 + second.len() as f32 / SECOND as f32,
         text: format!("word{}", second[0]),
         tokens: Vec::new(),
+        words: vec![crate::WordTimestamp {
+            word: format!("word{}", second[0]),
+            start: i as f32,
+            end: i as f32 + second.len() as f32 / SECOND as f32,
+            probability: 1.0,
+        }],
     };
     let segments: Vec<Segment> = samples.chunks(SECOND).enumerate().map(cue).collect();
     let words: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
@@ -403,4 +409,27 @@ fn terms_file_guards_moonshine_bpe_merges_and_token_limit() {
         combo_msg.contains("--prompt/--terms") && combo_msg.contains("224"),
         "{combo_msg}"
     );
+}
+
+#[test]
+fn moonshine_refuses_word_timestamp_flags_and_transcribe_range_shifts_words() {
+    for extra in [
+        &["--word-timestamps"][..],
+        &["--max-len", "1", "--split-on-word"][..],
+        &["-o", "wts"][..],
+    ] {
+        let msg = model_refusal(ModelConfig::moonshine_tiny(), extra)
+            .unwrap_or_else(|| panic!("moonshine must refuse {extra:?}"));
+        assert!(
+            msg.contains("not supported on a Moonshine model"),
+            "unexpected message for {extra:?}: {msg}"
+        );
+    }
+
+    let shifted = transcribe_range(&counted_audio(10), 3_000, 2_000, hear).expect("shifted range");
+    assert_eq!(shifted.segments.len(), 2);
+    assert!((shifted.segments[0].words[0].start - 3.0).abs() < 1e-5);
+    assert!((shifted.segments[0].words[0].end - 4.0).abs() < 1e-5);
+    assert!((shifted.segments[1].words[0].start - 4.0).abs() < 1e-5);
+    assert!((shifted.segments[1].words[0].end - 5.0).abs() < 1e-5);
 }
