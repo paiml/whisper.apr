@@ -88,6 +88,9 @@ pub struct SurfaceFlag {
     pub help: String,
 }
 
+/// Sunset date for deprecated uniform-grammar command aliases (#161 UG-S6).
+pub const ALIAS_SUNSET_DATE: &str = "2027-01-31";
+
 /// Metadata for a concrete leaf CLI command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SurfaceCommand {
@@ -97,6 +100,12 @@ pub struct SurfaceCommand {
     pub command: String,
     /// Registered command aliases, sorted deterministically.
     pub aliases: Vec<String>,
+    /// Canonical replacement command if this entry is a deprecated alias (#161 UG-S6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_of: Option<String>,
+    /// Sunset date (`YYYY-MM-DD`) until which a deprecated alias is retained (#161 UG-S6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_until: Option<String>,
     /// Declared verb intent.
     pub intent: VerbIntent,
     /// Command summary description.
@@ -140,6 +149,7 @@ pub fn classify_command_intent(path: &str) -> Option<VerbIntent> {
         | "benchmark"
         | "parity"
         | "score"
+        | "transcript score"
         | "model list"
         | "model info"
         | "apr inspect"
@@ -261,6 +271,7 @@ pub fn known_intent_paths() -> Vec<&'static str> {
         "test",
         "transcribe",
         "transcribe-folder",
+        "transcript score",
         "translate",
         "tui",
         "validate",
@@ -371,12 +382,25 @@ fn collect_surface_commands(
             ))
         })?;
         let mut aliases: Vec<String> = cmd.get_all_aliases().map(ToString::to_string).collect();
+        if joined == "transcript score" {
+            aliases.push("score".to_string());
+        }
         aliases.sort();
         aliases.dedup();
+        let (alias_of, alias_until) = if joined == "score" {
+            (
+                Some(format!("{tool} transcript score")),
+                Some(ALIAS_SUNSET_DATE.to_string()),
+            )
+        } else {
+            (None, None)
+        };
         out.push(SurfaceCommand {
             path: prefix.clone(),
             command: format!("{tool} {joined}"),
             aliases,
+            alias_of,
+            alias_until,
             intent,
             about: cmd.get_about().map(ToString::to_string).unwrap_or_default(),
             flags: extract_flags(cmd, false),
@@ -482,6 +506,119 @@ pub fn verify_surface_coverage(report: &SurfaceReport, root: &ClapCommand) -> Cl
         }
     }
 
+    Ok(())
+}
+
+/// Return the one-line deprecation notice for a renamed or aliased command (#161 UG-S6).
+#[must_use]
+pub fn alias_notice_line(invoked: &str) -> Option<String> {
+    let canonical = match invoked {
+        "score" => "whisper-apr transcript score",
+        "server" => "whisper-apr serve",
+        "folder" => "whisper-apr transcribe-folder",
+        "bench" => "whisper-apr benchmark",
+        "doctor" => "whisper-apr diagnose",
+        _ => return None,
+    };
+    Some(format!(
+        "Notice: 'whisper-apr {invoked}' is an alias for '{canonical}' (kept until {ALIAS_SUNSET_DATE})."
+    ))
+}
+
+fn is_global_standalone_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-v" | "--verbose" | "-q" | "--quiet" | "--json" | "--no-color"
+    ) || tok.starts_with("--trace=")
+}
+
+fn find_invoked_subcommand<S: AsRef<str>>(argv: &[S]) -> Option<&str> {
+    let mut iter = argv.iter().skip(1);
+    while let Some(raw) = iter.next() {
+        let tok = raw.as_ref();
+        if tok == "--trace" {
+            let _ = iter.next();
+        } else if !is_global_standalone_flag(tok) {
+            return (!tok.starts_with('-')).then_some(tok);
+        }
+    }
+    None
+}
+
+/// Detect whether raw CLI arguments invoked a clap-collapsed alias (`server`, `folder`,
+/// `bench`, `doctor`) and return its one-line notice (#161 UG-S6).
+///
+/// Intentionally skips `score` because `Command::Score` emits its notice during `run()`,
+/// ensuring both library and binary invocations emit exactly one line.
+#[must_use]
+pub fn detect_clap_alias_notice<S: AsRef<str>>(argv: &[S]) -> Option<String> {
+    match find_invoked_subcommand(argv)? {
+        tok @ ("server" | "folder" | "bench" | "doctor") => alias_notice_line(tok),
+        _ => None,
+    }
+}
+
+const RULE_BYPASS_PREFIXES: &[&str] = &[
+    "no-comply",
+    "no-check",
+    "no-validate",
+    "no-verify",
+    "skip-comply",
+    "skip-check",
+    "skip-verify",
+    "skip-validate",
+    "skip-rule",
+    "bypass",
+    "waive",
+    "ignore-comply",
+    "ignore-rule",
+    "disable-rule",
+    "disable-comply",
+    "force",
+];
+
+fn is_protected_uniform_command(cmd: &SurfaceCommand) -> bool {
+    cmd.intent == VerbIntent::Act
+        || matches!(
+            cmd.path.join(" ").as_str(),
+            "audio comply" | "audio score" | "transcript score" | "score"
+        )
+}
+
+fn is_rule_bypass_flag(flag: &SurfaceFlag) -> bool {
+    let long_norm = flag
+        .long
+        .as_deref()
+        .map(|s| s.trim_start_matches('-').to_ascii_lowercase());
+    let id_norm = flag.id.replace('_', "-").to_ascii_lowercase();
+    RULE_BYPASS_PREFIXES.iter().any(|pattern| {
+        long_norm
+            .as_deref()
+            .is_some_and(|l| l == *pattern || l.starts_with(&format!("{pattern}-")))
+            || id_norm == *pattern
+            || id_norm.starts_with(&format!("{pattern}-"))
+    })
+}
+
+/// Enforce UG-S6: no flag on `comply`, `score`, or any `act` verb may switch a rule off.
+///
+/// # Errors
+/// Returns `CliError::InvalidArgument` if any protected command exposes a rule-bypass flag.
+pub fn verify_no_rule_bypass_flags(report: &SurfaceReport) -> CliResult<()> {
+    for cmd in &report.commands {
+        if !is_protected_uniform_command(cmd) {
+            continue;
+        }
+        for flag in &cmd.flags {
+            if is_rule_bypass_flag(flag) {
+                let label = flag.long.as_deref().unwrap_or(flag.id.as_str());
+                return Err(CliError::InvalidArgument(format!(
+                    "UG-S6 violation: protected command '{}' exposes rule-bypass flag '{label}'",
+                    cmd.command
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
