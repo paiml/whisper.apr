@@ -33,6 +33,7 @@ pub mod model_loader;
 pub mod output;
 pub mod parity;
 pub mod scoreboard;
+pub mod surface;
 #[cfg(feature = "std")]
 pub mod tdt_cli;
 #[cfg(feature = "std")]
@@ -49,3 +50,4 @@ pub use output::OutputFormat;
 pub use parity::{
     calculate_wer, ParityBenchmark, ParityConfig, ParityError, ParityResult, ParityTest,
 };
+pub use surface::{SurfaceArgs, SurfaceFormat};
