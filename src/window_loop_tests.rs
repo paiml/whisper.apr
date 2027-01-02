@@ -54,6 +54,7 @@ fn closed_sentences(window: &[f32]) -> TranscriptionResult {
                 end: end - from,
                 text: text.to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             })
             .collect(),
     )
@@ -94,6 +95,7 @@ fn no_cue_ends_after_the_audio() {
                 end: 30.0,
                 text: format!("from {:.0}", window[0] / RATE),
                 tokens: vec![],
+                words: Vec::new(),
             }]))
         })
         .expect("the stand-in decoder never fails");
@@ -113,6 +115,7 @@ fn no_cue_ends_after_a_short_recording() {
         end,
         text: "a".to_string(),
         tokens: vec![],
+        words: Vec::new(),
     };
     let out = WhisperApr::transcribe_windows(&audio(2), &TranscribeOptions::default(), |_, _| {
         Ok(result(vec![cue(0.0, 30.0), cue(20.0, 30.0)]))
@@ -195,6 +198,7 @@ fn a_cue_kept_to_the_window_edge_is_said_once() {
                 end: window.len() as f32 / RATE,
                 text: words_in(window).join(" "),
                 tokens: vec![],
+                words: Vec::new(),
             }]))
         })
         .expect("the stand-in decoder never fails");
@@ -215,6 +219,7 @@ fn a_kept_cue_is_not_decoded_again() {
                     end: heard.len() as f32 / RATE,
                     text: words_in(heard).join(" "),
                     tokens: vec![],
+                    words: Vec::new(),
                 }]))
             })
             .expect("the stand-in decoder never fails");
@@ -231,6 +236,7 @@ fn every_window_moves_the_loop_forward() {
         end,
         text: "a".to_string(),
         tokens: vec![],
+        words: Vec::new(),
     };
     // (the cues of every window, the most windows 70 s may take)
     for (heard, most) in [
@@ -271,6 +277,7 @@ fn a_silent_short_tail_ends_the_loop() {
             end: 30.0,
             text: words_in(w).join(" "),
             tokens: vec![],
+            words: Vec::new(),
         }]))
     })
     .expect("the stand-in decoder never fails");
@@ -426,6 +433,7 @@ fn silent_middle_window_clears_timed_segments_and_invalid_thold_errors() {
             end: (w.len() as f32 / RATE).min(29.0),
             text: format!("w{from}"),
             tokens: vec![],
+            words: Vec::new(),
         };
         let prob = if from == 29 { 0.95 } else { 0.1 };
         Ok(DecodedWindow {
@@ -558,6 +566,7 @@ fn long_cjk_timed_recording_joins_without_spaces_and_english_keeps_spaces() {
         end,
         text: text.to_string(),
         tokens: vec![],
+        words: Vec::new(),
     };
     let options = TranscribeOptions::default();
     let mut call = 0usize;
@@ -602,6 +611,7 @@ fn timed_window(end: f32, text: &str, single: bool) -> DecodedWindow {
         end,
         text: text.to_string(),
         tokens: vec![],
+        words: Vec::new(),
     }]));
     w.single_timestamp_ending = single;
     w
@@ -733,6 +743,7 @@ fn sparse_window_is_retried_and_recovers_passage() {
                 end: 29.98,
                 text: "The letter ran as follows.".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             }]));
         }
         if calls.len() == 2 {
@@ -745,6 +756,7 @@ fn sparse_window_is_retried_and_recovers_passage() {
                     text: "The letter ran as follows and continued with many spoken words here."
                         .to_string(),
                     tokens: vec![],
+                    words: Vec::new(),
                 },
                 Segment {
                     start: 9.0,
@@ -752,6 +764,7 @@ fn sparse_window_is_retried_and_recovers_passage() {
                     text: "Every sentence in the passage was recovered cleanly without loss."
                         .to_string(),
                     tokens: vec![],
+                    words: Vec::new(),
                 },
             ]));
         }
@@ -764,6 +777,7 @@ fn sparse_window_is_retried_and_recovers_passage() {
             end: secs,
             text: words.join(" "),
             tokens: vec![],
+            words: Vec::new(),
         }]))
     })
     .expect("stand-in decoder never fails");
@@ -799,6 +813,7 @@ fn normal_window_is_not_retried() {
             end: secs,
             text: words.join(" "),
             tokens: vec![],
+            words: Vec::new(),
         }]))
     })
     .expect("stand-in decoder never fails");
@@ -821,6 +836,7 @@ fn second_sparse_answer_ends_retry() {
             end: secs,
             text: "The letter ran as follows.".to_string(),
             tokens: vec![],
+            words: Vec::new(),
         }]))
     })
     .expect("stand-in decoder never fails");
@@ -856,6 +872,7 @@ fn sparse_window_with_mostly_silence_is_not_retried() {
             end: secs,
             text: "The letter ran as follows.".to_string(),
             tokens: vec![],
+            words: Vec::new(),
         }]))
     })
     .expect("stand-in decoder never fails");
@@ -877,6 +894,7 @@ fn standalone_30s_sparse_window_recovers_passage() {
                 end: 29.98,
                 text: "The letter ran as follows.".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             }])),
             2 => Ok(result(vec![Segment {
                 start: 0.0,
@@ -884,12 +902,14 @@ fn standalone_30s_sparse_window_recovers_passage() {
                 text: "The letter ran as follows and continued across the first eighteen seconds."
                     .to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             }])),
             _ => Ok(result(vec![Segment {
                 start: 0.0,
                 end: w.len() as f32 / RATE,
                 text: "Then the speaker finished the rest of the passage.".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             }])),
         }
     })

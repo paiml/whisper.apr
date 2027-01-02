@@ -255,32 +255,6 @@ fn resolve_gpu_backend(requested: bool, global: &Args) -> CliResult<bool> {
     }
 }
 
-/// Word-level times are not produced yet (#176). These flags were accepted and ignored,
-/// so they now fail closed before any model is loaded.
-fn reject_unbuilt_word_flags(args: &TranscribeArgs) -> CliResult<()> {
-    let mut refused = Vec::new();
-    if args.word_timestamps {
-        refused.push("--word-timestamps");
-    }
-    if args.max_len > 0 {
-        refused.push("--max-len");
-    }
-    if args.split_on_word {
-        refused.push("--split-on-word");
-    }
-    if args.word_thold.is_some() {
-        refused.push("--word-thold");
-    }
-    if refused.is_empty() {
-        return Ok(());
-    }
-    Err(CliError::InvalidArgument(format!(
-        "{} not supported: word-level timestamps are not produced yet (whisper-apr#176). \
-         Remove the flag(s); segment timestamps are always written.",
-        refused.join(", ")
-    )))
-}
-
 /// Build transcription options from CLI arguments
 fn build_transcribe_options(
     args: &TranscribeArgs,
@@ -308,11 +282,13 @@ fn build_transcribe_options(
     };
     let merged_prompt = crate::cli::terms_file::merge_terms_into_prompt(&args.prompt, terms);
     let merged_hotwords = crate::cli::terms_file::merge_terms_into_hotwords(&args.hotwords, terms);
+    let word_timestamps =
+        args.word_timestamps || args.max_len > 0 || args.format == OutputFormatArg::Wts;
     TranscribeOptions {
         language,
         task,
         strategy,
-        word_timestamps: args.word_timestamps,
+        word_timestamps,
         profile: args.profile,
         prompt: if merged_prompt.is_empty() {
             None
@@ -731,7 +707,6 @@ pub(crate) fn dispatch_transcribe_backend(
 
 /// Run transcribe command
 pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandResult> {
-    reject_unbuilt_word_flags(&args)?;
     reject_unread_options(&args)?;
     let terms_entries = args
         .terms
@@ -794,10 +769,22 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
             translate: args.translate,
         });
 
+    let want_word_timestamps = options.word_timestamps;
     let decode = |samples: &[f32]| -> CliResult<crate::TranscriptionResult> {
         dispatch_transcribe_backend(whisper, samples, options, gpu_selection, global)
     };
-    let result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
+    let mut result = transcribe_range(&audio.samples, args.offset_t, args.duration, decode)?;
+    if args.max_len > 0 {
+        result.segments = crate::timestamps::word_timing::split_segments_by_max_len(
+            &result.segments,
+            args.max_len as usize,
+            args.split_on_word,
+        );
+    }
+    if want_word_timestamps {
+        crate::timestamps::word_timing::validate_segment_words(&result.segments)
+            .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    }
 
     timings.decode_ms = transcribe_start.elapsed().as_secs_f64() * 1000.0;
     timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -2208,6 +2195,7 @@ fn format_folder_output(result: &FolderTranscribeResult, format: OutputFormatArg
             end: duration_secs,
             text: result.text.clone(),
             tokens: Vec::new(),
+            words: Vec::new(),
         }]
     } else {
         result.segments.clone()
@@ -6881,20 +6869,25 @@ mod word_flag_refusal_tests {
     }
 
     #[test]
-    fn word_timestamps_is_refused_and_names_the_issue() {
+    fn word_timestamps_and_max_len_with_sow_pass_option_gate() {
         let msg = error_text(&["--word-timestamps"]);
         assert!(
-            msg.contains("--word-timestamps") && msg.contains("#176"),
-            "unexpected message: {msg}"
+            !msg.contains("not supported"),
+            "word-timestamps should pass option gate: {msg}"
+        );
+        let msg2 = error_text(&["--max-len", "1", "--split-on-word"]);
+        assert!(
+            !msg2.contains("not supported"),
+            "max-len + split-on-word should pass option gate: {msg2}"
         );
     }
 
     #[test]
-    fn max_len_and_split_on_word_are_refused() {
-        let msg = error_text(&["--max-len", "1", "--split-on-word"]);
+    fn split_on_word_without_max_len_is_refused() {
+        let msg = error_text(&["--split-on-word"]);
         assert!(
-            msg.contains("--max-len") && msg.contains("--split-on-word"),
-            "{msg}"
+            msg.contains("--split-on-word without --max-len"),
+            "unexpected message: {msg}"
         );
     }
 
@@ -6902,7 +6895,7 @@ mod word_flag_refusal_tests {
     fn word_thold_is_refused_when_set_explicitly() {
         let msg = error_text(&["--word-thold", "0.5"]);
         assert!(
-            msg.contains("--word-thold") && msg.contains("#176"),
+            msg.contains("--word-thold") && msg.contains("not supported"),
             "unexpected message: {msg}"
         );
     }
@@ -6928,18 +6921,21 @@ mod folder_output_tests {
                     end: 29.5,
                     text: "Part one.".to_string(),
                     tokens: Vec::new(),
+                    words: Vec::new(),
                 },
                 crate::Segment {
                     start: 29.5,
                     end: 59.0,
                     text: "Part two.".to_string(),
                     tokens: Vec::new(),
+                    words: Vec::new(),
                 },
                 crate::Segment {
                     start: 59.0,
                     end: 74.19,
                     text: "Part three.".to_string(),
                     tokens: Vec::new(),
+                    words: Vec::new(),
                 },
             ],
             audio_duration_secs: 74.19,

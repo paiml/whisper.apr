@@ -11,6 +11,7 @@ fn seg(start: f32, end: f32, text: &str) -> Segment {
         end,
         text: text.to_string(),
         tokens: vec![],
+        words: Vec::new(),
     }
 }
 

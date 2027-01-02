@@ -566,6 +566,7 @@ fn flush_segment(
             end,
             text,
             tokens: ids,
+            words: Vec::new(),
         });
     }
     buf.clear();

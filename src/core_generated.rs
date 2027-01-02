@@ -118,6 +118,20 @@ pub struct TranscribeOptions {
     pub no_speech_thold: Option<f32>,
 }
 
+/// A single word with start/end timestamps (seconds) and alignment probability (#176).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "cli", derive(serde::Serialize, serde::Deserialize))]
+pub struct WordTimestamp {
+    /// Word text (trimmed of surrounding whitespace)
+    pub word: String,
+    /// Start time in seconds
+    pub start: f32,
+    /// End time in seconds (`start <= end`)
+    pub end: f32,
+    /// Alignment probability in `[0.0, 1.0]`
+    pub probability: f32,
+}
+
 /// A timestamped segment of transcription
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "cli", derive(serde::Serialize, serde::Deserialize))]
@@ -130,6 +144,9 @@ pub struct Segment {
     pub text: String,
     /// Token IDs
     pub tokens: Vec<u32>,
+    /// Word-level timestamps, populated when `TranscribeOptions::word_timestamps` is true (#176)
+    #[cfg_attr(feature = "cli", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pub words: Vec<WordTimestamp>,
 }
 
 /// Performance profiling statistics (WAPR-PERF-004)
@@ -488,6 +505,22 @@ impl WhisperApr {
         audio: &[f32],
         options: TranscribeOptions,
     ) -> WhisperResult<TranscriptionResult> {
+        if options.word_timestamps {
+            #[cfg(feature = "std")]
+            let is_parakeet = self.parakeet.is_some();
+            #[cfg(not(feature = "std"))]
+            let is_parakeet = false;
+            if is_parakeet
+                || self.config.model_family != format::ModelFamily::Whisper
+                || !matches!(self.tokenizer, tokenizer::Tokenizer::Bpe(_))
+            {
+                return Err(WhisperError::Config(
+                    "word_timestamps requires a Whisper model with BPE cross-attention alignment \
+                     (not supported on Moonshine or Parakeet)"
+                        .into(),
+                ));
+            }
+        }
         #[cfg(feature = "std")]
         if let Some(ref parakeet) = self.parakeet {
             return Self::transcribe_parakeet_with(parakeet, audio, options, |pcm, bias| {
@@ -586,6 +619,55 @@ impl WhisperApr {
         Self::segments_from_tokens(tokens, &specials, |ts| {
             self.tokenizer.decode_with_eot(ts, eot).ok()
         })
+    }
+
+    fn attach_word_timestamps(
+        &self,
+        enabled: bool,
+        audio: &[f32],
+        audio_features: &[f32],
+        generated: &[u32],
+        text: &str,
+        language: &str,
+        segments: &mut Vec<Segment>,
+    ) -> WhisperResult<()> {
+        if !enabled {
+            return Ok(());
+        }
+        if segments.is_empty() && !text.trim().is_empty() {
+            segments.push(Segment {
+                start: 0.0,
+                end: audio.len() as f32 / audio::SAMPLE_RATE as f32,
+                text: text.trim().to_string(),
+                tokens: generated.to_vec(),
+                words: Vec::new(),
+            });
+        }
+        #[cfg(feature = "std")]
+        if !segments.is_empty() {
+            let tokenizer::Tokenizer::Bpe(bpe) = self.raw_tokenizer() else {
+                return Err(WhisperError::Config(
+                    "word_timestamps requires a Whisper BPE tokenizer".into(),
+                ));
+            };
+            timestamps::word_timing::populate_window_word_timestamps(
+                &self.decoder,
+                &self.config,
+                bpe,
+                audio_features,
+                audio.len(),
+                Some(language),
+                segments,
+            )?;
+        }
+        #[cfg(not(feature = "std"))]
+        if !segments.is_empty() {
+            let _ = (audio_features, language);
+            return Err(WhisperError::Config(
+                "word_timestamps requires the std feature".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn transcribe_single_chunk(
@@ -713,7 +795,16 @@ impl WhisperApr {
             .decode_with_eot(generated, self.eot_token())?;
 
         // 7. Extract segments with timestamps from generated tokens only
-        let segments = self.segments_from_decode(generated);
+        let mut segments = self.segments_from_decode(generated);
+        self.attach_word_timestamps(
+            options.word_timestamps,
+            audio,
+            &audio_features,
+            generated,
+            &text,
+            &language,
+            &mut segments,
+        )?;
         let single_timestamp_ending =
             crate::decode_stats::single_timestamp_ending(generated, self.config.n_vocab as usize);
 
@@ -979,6 +1070,12 @@ impl WhisperApr {
             .filter(|seg| seg.start < window_secs)
             .map(|mut seg| {
                 seg.end = seg.end.min(window_secs);
+                timestamps::word_timing::shift_and_clamp_words(
+                    &mut seg.words,
+                    seg.start,
+                    seg.end,
+                    time_offset,
+                );
                 seg.start += time_offset;
                 seg.end += time_offset;
                 seg
@@ -1389,6 +1486,7 @@ impl WhisperApr {
             end: time_offset + window_secs,
             text: text.to_string(),
             tokens: vec![],
+            words: vec![],
         };
         timestamps::split_long_segments(&[whole], Self::MAX_SUBTITLE_SECS)
     }
@@ -1461,6 +1559,12 @@ impl WhisperApr {
                     current.text.push_str(&seg.text);
                 }
                 current.tokens.extend(seg.tokens);
+                timestamps::word_timing::merge_words_monotonic(
+                    &mut current.words,
+                    seg.words,
+                    current.start,
+                    current.end,
+                );
             } else {
                 // No overlap: push current and start new
                 merged.push(current);
@@ -4680,6 +4784,7 @@ mod tests {
             end: 2.5,
             text: "Hello world".to_string(),
             tokens: vec![1, 2, 3],
+            words: Vec::new(),
         };
 
         assert!((segment.start - 0.0).abs() < f32::EPSILON);
@@ -5266,6 +5371,7 @@ mod tests {
             end: 3.25,
             text: "This is a test".to_string(),
             tokens: vec![1, 2, 3, 4],
+            words: Vec::new(),
         };
 
         // Duration calculation
@@ -5438,6 +5544,7 @@ mod tests {
             end: 2.0,
             text: "test".to_string(),
             tokens: vec![1, 2],
+            words: Vec::new(),
         };
 
         let cloned = segment.clone();
@@ -5452,6 +5559,7 @@ mod tests {
             end: 1.0,
             text: "hello".to_string(),
             tokens: vec![],
+            words: Vec::new(),
         };
 
         let debug_str = format!("{segment:?}");
@@ -5468,6 +5576,7 @@ mod tests {
                 end: 1.0,
                 text: "hello".to_string(),
                 tokens: vec![1],
+                words: Vec::new(),
             }],
             profiling: None,
         };
@@ -6243,6 +6352,7 @@ mod tests {
             start: 0.0,
             end: 1.0,
             tokens: vec![1, 2, 3, 4, 5],
+            words: Vec::new(),
         };
 
         assert_eq!(segment.tokens.len(), 5);
@@ -6856,6 +6966,7 @@ mod tests {
             end: secs,
             text: "x".to_string(),
             tokens: vec![],
+            words: Vec::new(),
         }]
     }
 
@@ -7011,18 +7122,21 @@ mod tests {
                 end: 1.0,
                 text: "inside".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             },
             Segment {
                 start: 1.0,
                 end: 3.0,
                 text: "straddles".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             },
             Segment {
                 start: 1.9,
                 end: 3.0,
                 text: "outside".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             },
         ];
         let placed = WhisperApr::place_window_segments(segs, 1.38, 51.2);
@@ -7098,6 +7212,7 @@ mod tests {
             end: 5.0,
             text: "Hello".to_string(),
             tokens: vec![1, 2, 3],
+            words: Vec::new(),
         }];
         let merged = WhisperApr::stitch_segments(segments);
         assert_eq!(merged.len(), 1);
@@ -7112,12 +7227,14 @@ mod tests {
                 end: 5.0,
                 text: "Hello".to_string(),
                 tokens: vec![1],
+                words: Vec::new(),
             },
             Segment {
                 start: 10.0,
                 end: 15.0,
                 text: "World".to_string(),
                 tokens: vec![2],
+                words: Vec::new(),
             },
         ];
         let merged = WhisperApr::stitch_segments(segments);
@@ -7134,12 +7251,14 @@ mod tests {
                 end: 5.0,
                 text: "Hello".to_string(),
                 tokens: vec![1],
+                words: Vec::new(),
             },
             Segment {
                 start: 4.9, // Overlaps with previous (within 0.1s tolerance)
                 end: 10.0,
                 text: "World".to_string(),
                 tokens: vec![2],
+                words: Vec::new(),
             },
         ];
         let merged = WhisperApr::stitch_segments(segments);
@@ -7158,24 +7277,28 @@ mod tests {
                 end: 5.0,
                 text: "A".to_string(),
                 tokens: vec![1],
+                words: Vec::new(),
             },
             Segment {
                 start: 4.95,
                 end: 10.0,
                 text: "B".to_string(),
                 tokens: vec![2],
+                words: Vec::new(),
             },
             Segment {
                 start: 9.95,
                 end: 15.0,
                 text: "C".to_string(),
                 tokens: vec![3],
+                words: Vec::new(),
             },
             Segment {
                 start: 20.0, // Gap - no overlap
                 end: 25.0,
                 text: "D".to_string(),
                 tokens: vec![4],
+                words: Vec::new(),
             },
         ];
         let merged = WhisperApr::stitch_segments(segments);
@@ -7192,6 +7315,7 @@ mod tests {
             end,
             text: text.to_string(),
             tokens: vec![],
+            words: Vec::new(),
         }
     }
 
@@ -8068,6 +8192,7 @@ mod parakeet_hotwords_wiring_tests {
             end: 2.0,
             text: "Run R M dash R on café.".to_string(),
             tokens: vec![1, 2],
+            words: Vec::new(),
         }];
         WhisperApr::apply_parakeet_pronunciations(&mut text, &mut segments, &pronunciations);
         assert_eq!(text, "Run rm -r on café.");

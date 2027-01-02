@@ -277,12 +277,14 @@ mod output_format {
                     end: 5.12,
                     text: "Hello, world.".to_string(),
                     tokens: vec![50364, 2425, 11, 1002, 13, 50620],
+                    words: Vec::new(),
                 },
                 Segment {
                     start: 5.12,
                     end: 8.96,
                     text: "This is a test.".to_string(),
                     tokens: vec![50620, 1212, 307, 257, 1500, 13, 50811],
+                    words: Vec::new(),
                 },
             ],
         }
@@ -584,12 +586,14 @@ mod probar_output_format {
                     end: 2.5,
                     text: "Hello, world.".to_string(),
                     tokens: vec![50364, 2425, 11, 1002, 13, 50489],
+                    words: Vec::new(),
                 },
                 Segment {
                     start: 2.5,
                     end: 5.12,
                     text: "This is a test.".to_string(),
                     tokens: vec![50489, 1212, 307, 257, 1500, 13, 50620],
+                    words: Vec::new(),
                 },
                 Segment {
                     start: 5.12,
@@ -598,6 +602,7 @@ mod probar_output_format {
                     tokens: vec![
                         50620, 440, 2068, 3699, 6756, 16553, 670, 264, 15509, 3000, 13, 50811,
                     ],
+                    words: Vec::new(),
                 },
             ],
         }
@@ -769,6 +774,7 @@ mod probar_output_format {
                 end: 2.0,
                 text: r#"He said "hello""#.to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             }],
         };
         let csv = format_csv(&result);
@@ -3106,6 +3112,7 @@ mod section_c_output_formats {
                 end: 5.12,
                 text: "Hello, world.".to_string(),
                 tokens: vec![50364, 2425, 11, 1002, 13, 50620],
+                words: Vec::new(),
             }],
         }
     }
@@ -3164,6 +3171,7 @@ mod section_c_output_formats {
                 end: 1.0,
                 text: "日本語テスト 中文测试 Привет".to_string(),
                 tokens: vec![],
+                words: Vec::new(),
             }],
         };
 
