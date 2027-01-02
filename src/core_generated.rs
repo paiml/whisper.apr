@@ -1892,31 +1892,6 @@ impl WhisperApr {
         let n_vocab = config.n_vocab as usize;
         let max_tokens = config.n_text_ctx as usize;
 
-        enum DecodeCacheState {
-            Single {
-                cache: model::DecoderKVCache,
-                processed: usize,
-            },
-            Beam(inference::PrefixKvCache<model::DecoderKVCache>),
-        }
-
-        // Create KV cache for incremental decoding (O(n) instead of O(n²))
-        // Uses decoder's create_kv_cache() which dispatches GQA vs MHA automatically.
-        // For beam search (beam_size > 1), each hypothesis gets its own prefix KV cache (#197)
-        // without allocating an unused single-hypothesis cache.
-        let use_beam_cache = matches!(
-            options.strategy,
-            DecodingStrategy::BeamSearch { beam_size, .. } if beam_size > 1
-        );
-        let cache_state = RefCell::new(if use_beam_cache {
-            DecodeCacheState::Beam(inference::PrefixKvCache::new())
-        } else {
-            DecodeCacheState::Single {
-                cache: model_decoder.create_kv_cache(),
-                processed: 0,
-            }
-        });
-
         // Create Whisper token suppressor using realizar's LogitProcessor architecture
         // This provides composable, reusable pre-sampling transforms
         let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
@@ -1941,11 +1916,7 @@ impl WhisperApr {
             None
         };
 
-        // Pre-allocate decoder scratch buffers (PMAT-014 O1)
-        let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
-
         // No-speech probability and average log probability (#187).
-        let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
         let recorder = RefCell::new(StatsRecorder::new(n_vocab));
 
         let apply_post_processors = |tokens: &[u32], logits: &mut [f32]| {
@@ -1973,6 +1944,29 @@ impl WhisperApr {
             Self::suppress_repetitions(logits, tokens, eot, n_vocab, options.repetition_penalty);
         };
 
+        if let DecodingStrategy::BeamSearch {
+            beam_size,
+            temperature,
+            patience,
+        } = options.strategy
+        {
+            let mut recorder = recorder.into_inner();
+            let tokens = Self::decode_beam_with_state(
+                model_decoder,
+                audio_features,
+                initial_tokens,
+                eot,
+                n_vocab,
+                max_tokens,
+                beam_size,
+                temperature,
+                patience,
+                &mut recorder,
+                apply_post_processors,
+            )?;
+            return Ok((tokens, recorder.stats(true)));
+        }
+
         if matches!(options.strategy, DecodingStrategy::Greedy) {
             if let Some(draft_tokens) = options
                 .draft_text
@@ -1997,73 +1991,44 @@ impl WhisperApr {
             }
         }
 
+        // Single-hypothesis incremental KV cache (O(n) instead of O(n²))
+        let cache_state = RefCell::new((model_decoder.create_kv_cache(), 0usize));
+        // Pre-allocate decoder scratch buffers (PMAT-014 O1)
+        let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
+
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
-            let mut logits = match &mut *cache_state.borrow_mut() {
-                DecodeCacheState::Beam(beam_cache) => {
-                    if tokens.is_empty() {
-                        vec![f32::NEG_INFINITY; n_vocab]
-                    } else {
-                        beam_cache.eval(
-                            tokens,
-                            || model_decoder.create_kv_cache(),
-                            |hyp_cache, token| {
-                                model_decoder.forward_one_with_scratch(
-                                    token,
-                                    audio_features,
-                                    hyp_cache,
-                                    &mut scratch.borrow_mut(),
-                                )
-                            },
-                        )?
-                    }
-                }
-                DecodeCacheState::Single { cache, processed } => {
-                    let seq_len = tokens.len();
-                    let already_processed = *processed;
-                    recorder
-                        .borrow_mut()
-                        .chose_last(tokens, initial_tokens.len());
+            let (ref mut cache, ref mut processed) = *cache_state.borrow_mut();
+            let seq_len = tokens.len();
+            let already_processed = *processed;
+            recorder
+                .borrow_mut()
+                .chose_last(tokens, initial_tokens.len());
 
-                    // Process only the tokens we haven't seen yet
-                    let mut single_logits = vec![f32::NEG_INFINITY; n_vocab];
+            // Process only the tokens we haven't seen yet
+            let mut logits = vec![f32::NEG_INFINITY; n_vocab];
 
-                    for &token in tokens.iter().take(seq_len).skip(already_processed) {
-                        single_logits = model_decoder.forward_one_with_scratch(
-                            token,
-                            audio_features,
-                            cache,
-                            &mut scratch.borrow_mut(),
-                        )?;
-                        recorder.borrow_mut().fed(token, &single_logits);
-                    }
+            for &token in tokens.iter().take(seq_len).skip(already_processed) {
+                logits = model_decoder.forward_one_with_scratch(
+                    token,
+                    audio_features,
+                    cache,
+                    &mut scratch.borrow_mut(),
+                )?;
+                recorder.borrow_mut().fed(token, &logits);
+            }
 
-                    *processed = seq_len;
-                    single_logits
-                }
-            };
+            *processed = seq_len;
 
             apply_post_processors(tokens, &mut logits);
-            if !beam {
-                recorder.borrow_mut().offered(&logits, tokens.len());
-            }
+            recorder.borrow_mut().offered(&logits, tokens.len());
 
             Ok(logits)
         };
 
-        // Choose decoding strategy
+        // Choose single-hypothesis decoding strategy
         let tokens = match options.strategy {
-            DecodingStrategy::Greedy => {
+            DecodingStrategy::Greedy | DecodingStrategy::BeamSearch { .. } => {
                 let decoder = inference::GreedyDecoder::new(max_tokens);
-                decoder.decode(logits_fn, initial_tokens, eot)
-            }
-            DecodingStrategy::BeamSearch {
-                beam_size,
-                temperature,
-                patience,
-            } => {
-                let decoder = inference::BeamSearchDecoder::new(beam_size, max_tokens)
-                    .with_temperature(temperature)
-                    .with_patience(patience);
                 decoder.decode(logits_fn, initial_tokens, eot)
             }
             DecodingStrategy::Sampling { temperature, .. } => {
@@ -2076,8 +2041,65 @@ impl WhisperApr {
 
         let mut recorder = recorder.into_inner();
         recorder.chose_last(&tokens, initial_tokens.len());
-        let stats = recorder.stats(beam);
+        let stats = recorder.stats(false);
         Ok((tokens, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_beam_with_state<P>(
+        model_decoder: &model::Decoder,
+        audio_features: &[f32],
+        initial_tokens: &[u32],
+        eot: u32,
+        n_vocab: usize,
+        max_tokens: usize,
+        beam_size: usize,
+        temperature: f32,
+        patience: f32,
+        recorder: &mut StatsRecorder,
+        mut apply_post_processors: P,
+    ) -> WhisperResult<Vec<u32>>
+    where
+        P: FnMut(&[u32], &mut [f32]),
+    {
+        #[derive(Clone)]
+        struct BeamHypothesisState {
+            cache: model::DecoderKVCache,
+            processed: usize,
+        }
+
+        let initial_state = BeamHypothesisState {
+            cache: model_decoder.create_kv_cache(),
+            processed: 0,
+        };
+        let mut scratch = model_decoder.create_decoder_scratch();
+        let decoder = inference::BeamSearchDecoder::new(beam_size, max_tokens)
+            .with_temperature(temperature)
+            .with_patience(patience);
+
+        decoder.decode_with_state(
+            initial_state,
+            |tokens, state| {
+                if tokens.is_empty() {
+                    return Ok(vec![f32::NEG_INFINITY; n_vocab]);
+                }
+                let mut logits = vec![f32::NEG_INFINITY; n_vocab];
+                for &token in tokens.iter().skip(state.processed) {
+                    logits = model_decoder.forward_one_with_scratch(
+                        token,
+                        audio_features,
+                        &mut state.cache,
+                        &mut scratch,
+                    )?;
+                    recorder.fed(token, &logits);
+                }
+                state.processed = tokens.len();
+                apply_post_processors(tokens, &mut logits);
+                Ok(logits)
+            },
+            initial_tokens,
+            eot,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7767,7 +7789,12 @@ mod tests {
 
         let mut decoder = model::Decoder::new(&cfg);
         for (i, v) in decoder.token_embedding_mut().iter_mut().enumerate() {
-            *v = ((i % 13) as f32 - 6.0) * 0.08;
+            let tok = i / 8;
+            let dim = i % 8;
+            // Non-periodic per-token pattern so distinct tokens have well-separated
+            // logits after LayerNorm (avoiding constant-shift ties under f32 log_softmax).
+            let raw = ((tok.wrapping_mul(31) ^ dim.wrapping_mul(17)) % 53) as f32;
+            *v = (raw - 26.0) * 0.05;
         }
         for (i, v) in decoder.positional_embedding_mut().iter_mut().enumerate() {
             *v = ((i % 11) as f32 - 5.0) * 0.04;
@@ -7875,6 +7902,150 @@ mod tests {
             out.0.starts_with(&init) && out.0.len() > init.len(),
             "expected beam decode output starting with SOT prefix, got {:?}",
             out.0
+        );
+    }
+
+    fn make_tiny_nonzero_decoder() -> (model::ModelConfig, model::Decoder, Vec<f32>) {
+        let mut cfg = model::ModelConfig::tiny();
+        cfg.n_vocab = 51865;
+        cfg.n_audio_layer = 1;
+        cfg.n_text_layer = 1;
+        cfg.n_audio_state = 8;
+        cfg.n_text_state = 8;
+        cfg.n_audio_head = 1;
+        cfg.n_text_head = 1;
+        cfg.n_text_ctx = 8;
+
+        let mut decoder = model::Decoder::new(&cfg);
+        for (i, v) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            let tok = i / 8;
+            let dim = i % 8;
+            // Non-periodic per-token pattern so distinct tokens have well-separated
+            // logits after LayerNorm (avoiding constant-shift ties under f32 log_softmax).
+            let raw = ((tok.wrapping_mul(31) ^ dim.wrapping_mul(17)) % 53) as f32;
+            *v = (raw - 26.0) * 0.05;
+        }
+        for (i, v) in decoder.positional_embedding_mut().iter_mut().enumerate() {
+            *v = ((i % 11) as f32 - 5.0) * 0.04;
+        }
+        let make_mat = |seed: usize| -> Vec<f32> {
+            (0..64)
+                .map(|i| (((i * 7 + seed * 13) % 19) as f32 - 9.0) * 0.06)
+                .collect()
+        };
+        {
+            let attn = decoder.blocks_mut()[0].self_attn_mut();
+            attn.w_q_mut().set_weight(&make_mat(1));
+            attn.w_k_mut().set_weight(&make_mat(2));
+            attn.w_v_mut().set_weight(&make_mat(3));
+            attn.w_o_mut().set_weight(&make_mat(4));
+        }
+        decoder.finalize_weights();
+        let audio_features: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        (cfg, decoder, audio_features)
+    }
+
+    /// #197 — `WhisperApr::decode_features` routes `BeamSearch` through
+    /// `BeamSearchDecoder::decode_with_state` with bounded per-hypothesis KV
+    /// caches and records `no_speech_prob` from the initial SOT token.
+    #[test]
+    fn test_beam_decode_features_stateful_parity_and_no_speech_prob() {
+        let (cfg, decoder, audio_features) = make_tiny_nonzero_decoder();
+        let init = [
+            tokenizer::special_tokens::SOT,
+            tokenizer::special_tokens::LANG_BASE,
+            tokenizer::special_tokens::TRANSCRIBE,
+        ];
+        let opts = TranscribeOptions {
+            strategy: DecodingStrategy::BeamSearch {
+                beam_size: 2,
+                temperature: 0.0,
+                patience: 1.0,
+            },
+            ..Default::default()
+        };
+
+        let (tokens, stats) = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            tokenizer::special_tokens::EOT,
+            |_| None,
+            &audio_features,
+            &init,
+            &opts,
+        )
+        .expect("decode_features stateful beam search");
+
+        assert!(
+            tokens.starts_with(&init) && tokens.len() > init.len(),
+            "expected stateful beam decode to extend initial prefix, got {tokens:?}"
+        );
+        let nsp = stats
+            .no_speech_prob
+            .expect("beam search must record no_speech_prob from initial SOT token");
+        assert!(
+            nsp.is_finite() && (0.0..=1.0).contains(&nsp),
+            "no_speech_prob must be in [0, 1], got {nsp}"
+        );
+        assert!(
+            stats.avg_logprob.is_none(),
+            "beam search avg_logprob remains None per StatsRecorder contract"
+        );
+    }
+
+    /// #197 — `BeamSearch { beam_size: 1 }` through `decode_with_state` matches
+    /// `DecodingStrategy::Greedy` token-for-token and produces identical `no_speech_prob`.
+    #[test]
+    fn test_beam_size_one_matches_greedy_in_decode_features() {
+        let (cfg, decoder, audio_features) = make_tiny_nonzero_decoder();
+        let init = [
+            tokenizer::special_tokens::SOT,
+            tokenizer::special_tokens::LANG_BASE,
+            tokenizer::special_tokens::TRANSCRIBE,
+        ];
+
+        let greedy_opts = TranscribeOptions {
+            strategy: DecodingStrategy::Greedy,
+            ..Default::default()
+        };
+        let beam1_opts = TranscribeOptions {
+            strategy: DecodingStrategy::BeamSearch {
+                beam_size: 1,
+                temperature: 0.0,
+                patience: 1.0,
+            },
+            ..Default::default()
+        };
+
+        let (greedy_tokens, greedy_stats) = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            tokenizer::special_tokens::EOT,
+            |_| None,
+            &audio_features,
+            &init,
+            &greedy_opts,
+        )
+        .expect("greedy decode_features");
+
+        let (beam1_tokens, beam1_stats) = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            tokenizer::special_tokens::EOT,
+            |_| None,
+            &audio_features,
+            &init,
+            &beam1_opts,
+        )
+        .expect("beam_size=1 decode_features");
+
+        assert_eq!(
+            beam1_tokens, greedy_tokens,
+            "beam_size=1 must match greedy decoding token-for-token"
+        );
+        assert_eq!(
+            beam1_stats.no_speech_prob, greedy_stats.no_speech_prob,
+            "beam_size=1 and greedy must record identical no_speech_prob"
         );
     }
 
