@@ -561,3 +561,208 @@ fn audio_comply_accepts_valid_directory_and_parakeet_apr() {
         pk_rep.violations
     );
 }
+
+fn build_whisper_fixture_with_ln_means(
+    enc_ln_mean: f32,
+    dec_ln_mean: f32,
+    use_hf_names: bool,
+    vocab_rows: usize,
+    extra_f16_bits: Option<&[u16]>,
+) -> Vec<u8> {
+    let mut meta = AprV2Metadata::new("speech-recognition");
+    meta.architecture = Some("whisper".to_string());
+    meta.vocab_size = Some(16);
+    meta.hidden_size = Some(8);
+    meta.num_layers = Some(0);
+    meta.num_heads = Some(2);
+    meta.custom.insert("n_audio_state".into(), json!(8));
+    meta.custom.insert("n_audio_layer".into(), json!(0));
+    meta.custom.insert("n_audio_head".into(), json!(2));
+    meta.custom.insert("n_audio_ctx".into(), json!(1500));
+    meta.custom.insert("n_text_ctx".into(), json!(448));
+    meta.custom.insert("n_mels".into(), json!(80));
+    meta.custom.insert("model_family".into(), json!("whisper"));
+
+    let mut writer = AprV2Writer::new(meta);
+    let tok_name = if use_hf_names {
+        "decoder.embed_tokens.weight"
+    } else {
+        "decoder.token_embedding"
+    };
+    let enc_pos_name = if use_hf_names {
+        "encoder.embed_positions.weight"
+    } else {
+        "encoder.positional_embedding"
+    };
+    let dec_pos_name = if use_hf_names {
+        "decoder.embed_positions.weight"
+    } else {
+        "decoder.positional_embedding"
+    };
+
+    writer.add_f32_tensor(
+        tok_name,
+        vec![vocab_rows, 8],
+        &vec![0.05_f32; vocab_rows * 8],
+    );
+    writer.add_f32_tensor(enc_pos_name, vec![1500, 8], &vec![0.02_f32; 1500 * 8]);
+    writer.add_f32_tensor(dec_pos_name, vec![448, 8], &vec![0.02_f32; 448 * 8]);
+    writer.add_f32_tensor(
+        "encoder.conv1.weight",
+        vec![8, 80, 3],
+        &vec![0.03_f32; 8 * 80 * 3],
+    );
+    writer.add_f32_tensor("encoder.conv1.bias", vec![8], &[0.01_f32; 8]);
+    writer.add_f32_tensor(
+        "encoder.conv2.weight",
+        vec![8, 8, 3],
+        &vec![0.03_f32; 8 * 8 * 3],
+    );
+    writer.add_f32_tensor("encoder.conv2.bias", vec![8], &[0.01_f32; 8]);
+    writer.add_f32_tensor("encoder.layer_norm.weight", vec![8], &[enc_ln_mean; 8]);
+    writer.add_f32_tensor("encoder.layer_norm.bias", vec![8], &[0.01_f32; 8]);
+    writer.add_f32_tensor("decoder.layer_norm.weight", vec![8], &[dec_ln_mean; 8]);
+    writer.add_f32_tensor("decoder.layer_norm.bias", vec![8], &[0.01_f32; 8]);
+    writer.add_tensor("__vocab__", TensorDType::U8, vec![4], vec![1, 2, 3, 4]);
+
+    if let Some(bits) = extra_f16_bits {
+        let mut raw = Vec::with_capacity(bits.len() * 2);
+        for &b in bits {
+            raw.extend_from_slice(&b.to_le_bytes());
+        }
+        writer.add_tensor(
+            "decoder.extra_f16.weight",
+            TensorDType::F16,
+            vec![bits.len()],
+            raw,
+        );
+    }
+
+    writer.write().expect("serialize fixture")
+}
+
+#[test]
+fn real_whisper_ln_means_and_hf_names_pass_comply() {
+    let dir = TempDir::new().expect("tempdir");
+    let wav_path = dir.path().join("ok.wav");
+    std::fs::write(&wav_path, build_self_test_valid_wav()).expect("write wav");
+
+    // Mirrors real OpenAI Whisper distributions: encoder LN mean=0.40 (large-v3-turbo),
+    // decoder LN mean=11.1 (tiny), HF tensor names, __vocab__ U8 tensor, and valid F16 weights (1.0 = 0x3C00).
+    let apr_bytes = build_whisper_fixture_with_ln_means(
+        0.40,
+        11.1,
+        true,
+        16,
+        Some(&[0x3C00, 0x3800, 0xBC00, 0x4000]),
+    );
+    let apr_path = dir.path().join("real-dist.apr");
+    std::fs::write(&apr_path, &apr_bytes).expect("write apr");
+
+    let rep = evaluate_comply(
+        &AudioComplyArgs {
+            target: Some(wav_path),
+            model: Some(apr_path),
+            output: None,
+            output_format: "txt".to_string(),
+            gpu: false,
+            format: SurfaceFormat::Json,
+            self_test: false,
+        },
+        ComplyEnv {
+            available_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+        },
+    );
+    assert_eq!(
+        rep.verdict,
+        ComplyVerdict::Pass,
+        "real Whisper LN means (0.40 / 11.1) must pass comply: {:?}",
+        rep.violations
+    );
+    assert_eq!(rep.exit_code, 0);
+}
+
+#[test]
+fn corrupt_crc32_nan_inf_all_zero_and_bad_shape_fail_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let wav_path = dir.path().join("ok.wav");
+    std::fs::write(&wav_path, build_self_test_valid_wav()).expect("write wav");
+    let env = ComplyEnv {
+        available_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+    };
+
+    let run_case = |label: &str, bytes: Vec<u8>, needle: &str| {
+        let path = dir.path().join(format!("{label}.apr"));
+        std::fs::write(&path, bytes).expect("write case apr");
+        let rep = evaluate_comply(
+            &AudioComplyArgs {
+                target: Some(wav_path.clone()),
+                model: Some(path),
+                output: None,
+                output_format: "txt".to_string(),
+                gpu: false,
+                format: SurfaceFormat::Json,
+                self_test: false,
+            },
+            env,
+        );
+        assert_eq!(rep.verdict, ComplyVerdict::Fail, "{label} must fail");
+        assert_eq!(rep.exit_code, 1, "{label} must exit 1");
+        let msg = rep
+            .violations
+            .iter()
+            .find(|v| v.rule_id == "model_contract")
+            .map(|v| v.message.as_str())
+            .unwrap_or("");
+        assert!(
+            msg.contains(needle),
+            "{label}: expected '{needle}' in violation, got: {msg}"
+        );
+    };
+
+    // 1. Corrupt CRC32 trailer
+    let mut bad_crc = build_whisper_fixture_with_ln_means(0.40, 11.1, true, 16, None);
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    run_case("corrupt_crc32", bad_crc, "precheck");
+
+    // 2. F32 NaN
+    run_case(
+        "f32_nan",
+        build_whisper_fixture_with_ln_means(f32::NAN, 11.1, true, 16, None),
+        "NaN",
+    );
+
+    // 3. F32 Inf
+    run_case(
+        "f32_inf",
+        build_whisper_fixture_with_ln_means(0.40, f32::INFINITY, true, 16, None),
+        "Inf",
+    );
+
+    // 4. F16 NaN (0x7E00) and F16 Inf (0x7C00)
+    run_case(
+        "f16_nan",
+        build_whisper_fixture_with_ln_means(0.40, 11.1, true, 16, Some(&[0x3C00, 0x7E00])),
+        "NaN",
+    );
+    run_case(
+        "f16_inf",
+        build_whisper_fixture_with_ln_means(0.40, 11.1, true, 16, Some(&[0x3C00, 0x7C00])),
+        "Inf",
+    );
+
+    // 5. All-zero tensor
+    run_case(
+        "all_zero",
+        build_whisper_fixture_with_ln_means(0.0, 11.1, true, 16, None),
+        "all zeros",
+    );
+
+    // 6. Wrong token embedding vocab shape ([15, 8] vs vocab_size=16)
+    run_case(
+        "bad_vocab_shape",
+        build_whisper_fixture_with_ln_means(0.40, 11.1, true, 15, None),
+        "token embedding",
+    );
+}
