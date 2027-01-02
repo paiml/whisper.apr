@@ -76,6 +76,19 @@ use trueno_gpu::memory::resident::{
     TransferStats,
 };
 
+/// RAII guard that synchronizes a CUDA stream on scope exit, ensuring early
+/// error returns never drop a stream while async GPU kernels writing into
+/// `WhisperCuda`'s resident KV caches are still in flight.
+#[cfg(feature = "cuda")]
+struct StreamSyncGuard<'a>(&'a trueno_gpu::driver::CudaStream);
+
+#[cfg(feature = "cuda")]
+impl Drop for StreamSyncGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.synchronize();
+    }
+}
+
 /// GELU activation function.
 #[inline]
 fn gelu(x: f32) -> f32 {
@@ -2090,7 +2103,7 @@ impl WhisperCuda {
         // Step 2: Run encoder to compile kernels - match actual transcribe_gpu path
         // WAPR-PERF-020: Check which encoder path will be used in transcribe_gpu
         let use_gpu_encoder = std::env::var("WHISPER_GPU_ENCODER").is_ok();
-        let use_gpu_decoder = std::env::var("WHISPER_GPU_DECODER_OFFLOAD").is_ok();
+        let use_gpu_decoder = self.default_gpu_decoder_supported();
 
         let n_mels = self.config.n_mels as usize;
         let n_frames = 3000; // Whisper expects exactly 3000 frames for 30s audio
@@ -3139,7 +3152,8 @@ impl WhisperCuda {
         let enc_seq_len = encoder_output.len() / d_model;
 
         // Debug: print encoder output stats on first token
-        if pos == 0 {
+        let debug_gpu = std::env::var("WHISPER_DEBUG_GPU").is_ok();
+        if pos == 0 && debug_gpu {
             eprintln!(
                 "[DEBUG-GPU-DEC] enc_output: len={} seq_len={} d_model={}",
                 encoder_output.len(),
@@ -3162,7 +3176,9 @@ impl WhisperCuda {
         // 3. Populate cross K/V on first token (pos=0) - encoder output changes per transcription
         // Cross K/V caches are pre-allocated with zeros but need actual encoder projections
         if pos == 0 {
-            eprintln!("[DEBUG-GPU-DEC] Populating cross K/V caches (pos=0)...");
+            if debug_gpu {
+                eprintln!("[DEBUG-GPU-DEC] Populating cross K/V caches (pos=0)...");
+            }
             let ctx = self.executor.context();
             let stream = CudaStream::new(ctx)
                 .map_err(|e| WhisperError::Inference(format!("stream: {e}")))?;
@@ -3172,7 +3188,9 @@ impl WhisperCuda {
             stream
                 .synchronize()
                 .map_err(|e| WhisperError::Inference(format!("cross kv sync: {e}")))?;
-            eprintln!("[DEBUG-GPU-DEC] Cross K/V populated successfully");
+            if debug_gpu {
+                eprintln!("[DEBUG-GPU-DEC] Cross K/V populated successfully");
+            }
         }
 
         // 4. Create single stream for all decoder operations (WAPR-PERF-023)
@@ -3236,6 +3254,161 @@ impl WhisperCuda {
 
         // 9. Output projection on GPU
         self.project_to_vocab_gpu(&hidden)
+    }
+
+    /// Parse an optional `WHISPER_CPU_DECODER` environment value.
+    ///
+    /// Returns `true` only when explicitly enabled (non-empty and not `"0"`,
+    /// `"false"`, or `"no"`).
+    pub(crate) fn parse_cpu_decoder_override(val: Option<&str>) -> bool {
+        matches!(
+            val.map(str::trim),
+            Some(v) if !v.is_empty() && !matches!(v, "0" | "false" | "FALSE" | "no" | "NO")
+        )
+    }
+
+    /// Whether default GPU-resident Whisper decoding is supported for this model
+    /// and environment (shared by `warmup()` and `transcribe_gpu_single_chunk()`).
+    fn default_gpu_decoder_supported(&self) -> bool {
+        cfg!(feature = "cuda")
+            && self.config.model_family == crate::format::ModelFamily::Whisper
+            && !Self::parse_cpu_decoder_override(
+                std::env::var("WHISPER_CPU_DECODER").ok().as_deref(),
+            )
+    }
+
+    /// Prepare GPU decoder state and cross-attention K/V caches for a single 30s chunk.
+    ///
+    /// Lazily uploads decoder block weights and allocates head-first KV caches on first call,
+    /// resets `gpu_decoder_pos` to 0 for the new chunk, and projects `encoder_output` into
+    /// GPU cross-attention K/V caches on `stream`.
+    #[cfg(feature = "cuda")]
+    fn prepare_gpu_decoder_for_chunk(
+        &mut self,
+        encoder_output: &[f32],
+        stream: &trueno_gpu::driver::CudaStream,
+    ) -> WhisperResult<usize> {
+        let d_model = self.config.n_text_state as usize;
+        if d_model == 0 || encoder_output.is_empty() || encoder_output.len() % d_model != 0 {
+            return Err(WhisperError::Inference(format!(
+                "invalid encoder_output length {} for d_model {}",
+                encoder_output.len(),
+                d_model
+            )));
+        }
+        let enc_seq_len = encoder_output.len() / d_model;
+        let max_audio_ctx = self.config.n_audio_ctx as usize;
+        if enc_seq_len > max_audio_ctx {
+            return Err(WhisperError::Inference(format!(
+                "encoder_output seq_len {enc_seq_len} exceeds n_audio_ctx {max_audio_ctx}"
+            )));
+        }
+
+        if self.gpu_decoder_weights.is_none() {
+            self.upload_decoder_weights_to_gpu()?;
+        }
+        if self.gpu_self_k_head_first.is_none() {
+            self.init_gpu_decoder_kv_cache_head_first()?;
+        }
+        self.gpu_decoder_pos = 0;
+
+        let ctx = self.executor.context();
+        let enc_gpu = GpuResidentTensor::from_host(ctx, encoder_output)
+            .map_err(|e| WhisperError::Inference(format!("enc upload: {e}")))?;
+        // Declared after `enc_gpu` so LIFO drop order synchronizes `stream` before
+        // `enc_gpu` is freed if `populate_cross_kv_caches_gpu` returns an error.
+        let _sync_guard = StreamSyncGuard(stream);
+        self.populate_cross_kv_caches_gpu(&enc_gpu, stream)?;
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("cross kv sync: {e}")))?;
+
+        Ok(enc_seq_len)
+    }
+
+    /// Step the full GPU decoder by one token on a reused chunk `stream`.
+    ///
+    /// Always synchronizes `stream` before dropping `hidden_gpu` so GPU writes
+    /// finish before buffer deallocation or the next step. When `need_logits` is
+    /// false (intermediate prompt/prefill tokens), skips D2H hidden download,
+    /// `ln_post`, and the `n_vocab × d_model` vocabulary projection.
+    #[cfg(feature = "cuda")]
+    fn step_gpu_decoder_total_offload(
+        &mut self,
+        token: u32,
+        enc_seq_len: usize,
+        need_logits: bool,
+        stream: &trueno_gpu::driver::CudaStream,
+    ) -> WhisperResult<Option<Vec<f32>>> {
+        let d_model = self.config.n_text_state as usize;
+        let n_vocab = self.config.n_vocab as usize;
+        let max_len = self.config.n_text_ctx as usize;
+        let pos = self.gpu_decoder_pos;
+
+        if token as usize >= n_vocab {
+            return Err(WhisperError::Inference(format!(
+                "token {} out of vocabulary range {}",
+                token, n_vocab
+            )));
+        }
+        if pos >= max_len {
+            return Err(WhisperError::Inference(format!(
+                "position {} exceeds max {}",
+                pos, max_len
+            )));
+        }
+
+        let token_row = self.decoder.token_embedding_row(token as usize)?;
+        if token_row.len() != d_model {
+            return Err(WhisperError::Inference(format!(
+                "token embedding row length {} does not match d_model {}",
+                token_row.len(),
+                d_model
+            )));
+        }
+        let pos_emb = self.decoder.positional_embedding();
+        let pos_start = pos.checked_mul(d_model).ok_or_else(|| {
+            WhisperError::Inference("positional embedding offset overflow".into())
+        })?;
+        let pos_end = pos_start
+            .checked_add(d_model)
+            .ok_or_else(|| WhisperError::Inference("positional embedding end overflow".into()))?;
+        let pos_slice = pos_emb.get(pos_start..pos_end).ok_or_else(|| {
+            WhisperError::Inference(format!(
+                "positional embedding out of bounds: {}..{} exceeds {}",
+                pos_start,
+                pos_end,
+                pos_emb.len()
+            ))
+        })?;
+        let token_embedding: Vec<f32> = token_row
+            .iter()
+            .zip(pos_slice.iter())
+            .map(|(t, p)| t + p)
+            .collect();
+
+        let mut hidden_gpu = self.forward_decoder_token_gpu_stream(
+            &token_embedding,
+            pos,
+            stream,
+            Some(enc_seq_len),
+        )?;
+        self.gpu_decoder_pos += 1;
+
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("stream sync: {e}")))?;
+
+        if !need_logits {
+            return Ok(None);
+        }
+
+        let x = hidden_gpu
+            .to_host()
+            .map_err(|e| WhisperError::Inference(format!("hidden download: {e}")))?;
+        let hidden = self.decoder.ln_post().forward(&x)?;
+        let logits = self.project_to_vocab_gpu(&hidden)?;
+        Ok(Some(logits))
     }
 
     /// WAPR-PERF-014: Executor-based single token forward pass
@@ -3368,10 +3541,13 @@ impl WhisperCuda {
         Ok(output)
     }
 
-    /// Transcribe with the encoder on the GPU.
+    /// Transcribe with the encoder and decoder on the GPU.
     ///
-    /// The encoder runs on the GPU. Token generation is the same CPU loop the CPU
-    /// pipeline uses (`WHISPER_GPU_DECODER_OFFLOAD` is a separate, experimental path).
+    /// For Whisper models with single-hypothesis decoding (`Greedy` / `Sampling`,
+    /// no script-as-draft), both the encoder and incremental decoder run on the GPU
+    /// through the shared [`crate::WhisperApr::decode_features_with_stepper`] loop
+    /// (`#103`, `#206`). Beam search, script-as-draft, Moonshine, or explicit
+    /// `WHISPER_CPU_DECODER=1` use the CPU decoder loop.
     ///
     /// # APR-Style Tracing
     ///
@@ -3472,15 +3648,18 @@ impl WhisperCuda {
             .mel_filters
             .compute(&padded)
             .map_err(|e| WhisperError::Audio(e.to_string()))?;
+        let mel_ms = transcribe_start.elapsed().as_secs_f64() * 1000.0;
 
         // Trace mel computation (token_count=N_FRAMES, hidden_dim=N_MELS)
         self.tracer.trace_embed(N_FRAMES, N_MELS, Some(&mel));
 
         // === TRACE: Encoder forward pass (mapped to TRANSFORMER_BLOCK) ===
         self.tracer.start_step(TraceStep::TransformerBlock);
+        let enc_start = std::time::Instant::now();
 
         // Select and run encoder path
         let encoder_output = self.run_encoder(&mel)?;
+        let enc_ms = enc_start.elapsed().as_secs_f64() * 1000.0;
 
         // Trace encoder output (layer_idx=0 for encoder, iteration=0 for prefill)
         let d_model = self.config.n_text_state as usize;
@@ -3500,9 +3679,56 @@ impl WhisperCuda {
         );
         let n_vocab = self.config.n_vocab as usize;
 
-        // The encoder ran on the GPU; token generation is the same loop the CPU
-        // pipeline uses (whisper.apr#103).
+        // Token generation shares the single WhisperApr::decode_features_with_stepper loop
+        // (#103, #206) so suppression, timestamp grammar, hotwords, repetition penalty, and
+        // WindowStats stay identical across CPU and GPU decoding.
         self.tracer.start_step(TraceStep::LmHead);
+        let dec_start = std::time::Instant::now();
+        let has_draft_tokens = crate::WhisperApr::resolve_draft_tokens(options, |word| {
+            self.tokenizer.encode(word).ok()
+        })
+        .is_some();
+        let use_gpu_decoder = self.default_gpu_decoder_supported()
+            && matches!(
+                options.strategy,
+                crate::DecodingStrategy::Greedy | crate::DecodingStrategy::Sampling { .. }
+            )
+            && !has_draft_tokens;
+        let active_mode = if use_gpu_decoder { "gpu" } else { "cpu" };
+
+        #[cfg(feature = "cuda")]
+        let (tokens, stats) = if use_gpu_decoder {
+            let hotword_booster =
+                crate::WhisperApr::build_hotword_booster(&options.hotwords, |word| {
+                    self.tokenizer.encode(word).ok()
+                });
+            let config = self.config.clone();
+            let stream = trueno_gpu::driver::CudaStream::new(self.executor.context())
+                .map_err(|e| WhisperError::Inference(format!("decoder stream: {e}")))?;
+            let _sync_guard = StreamSyncGuard(&stream);
+            let chunk_enc_len = self.prepare_gpu_decoder_for_chunk(&encoder_output, &stream)?;
+            crate::WhisperApr::decode_features_with_stepper(
+                &config,
+                specials.eot,
+                hotword_booster.as_ref(),
+                &initial_tokens,
+                options,
+                |token, need_logits| {
+                    self.step_gpu_decoder_total_offload(token, chunk_enc_len, need_logits, &stream)
+                },
+            )?
+        } else {
+            crate::WhisperApr::decode_features(
+                &self.decoder,
+                &self.config,
+                specials.eot,
+                |word| self.tokenizer.encode(word).ok(),
+                &encoder_output,
+                &initial_tokens,
+                options,
+            )?
+        };
+        #[cfg(not(feature = "cuda"))]
         let (tokens, stats) = crate::WhisperApr::decode_features(
             &self.decoder,
             &self.config,
@@ -3512,6 +3738,7 @@ impl WhisperCuda {
             &initial_tokens,
             options,
         )?;
+        let dec_ms = dec_start.elapsed().as_secs_f64() * 1000.0;
 
         // === TRACE: DECODE (detokenization, excluding prompt prefix #213) ===
         self.tracer.start_step(TraceStep::Decode);
@@ -3529,8 +3756,13 @@ impl WhisperCuda {
 
         if profile_all {
             eprintln!(
-                "[PROFILE-TRANSCRIBE] Total transcribe_gpu: {:.1}ms",
-                transcribe_start.elapsed().as_millis()
+                "[PROFILE-TRANSCRIBE] mode={} mel={:.1}ms enc={:.1}ms dec={:.1}ms tokens={} total={:.1}ms",
+                active_mode,
+                mel_ms,
+                enc_ms,
+                dec_ms,
+                generated.len(),
+                transcribe_start.elapsed().as_secs_f64() * 1000.0
             );
         }
 

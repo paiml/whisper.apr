@@ -5541,3 +5541,18 @@ fn test_wmma_multiple_consecutive_calls() {
 
     eprintln!("✓ All calls PASSED - bias_add stream race condition FIXED");
 }
+
+#[test]
+fn test_parse_cpu_decoder_override() {
+    assert!(!WhisperCuda::parse_cpu_decoder_override(None));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("")));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("   ")));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("0")));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("false")));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("FALSE")));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("no")));
+    assert!(!WhisperCuda::parse_cpu_decoder_override(Some("NO")));
+    assert!(WhisperCuda::parse_cpu_decoder_override(Some("1")));
+    assert!(WhisperCuda::parse_cpu_decoder_override(Some("true")));
+    assert!(WhisperCuda::parse_cpu_decoder_override(Some("yes")));
+}

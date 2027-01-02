@@ -1877,6 +1877,157 @@ impl WhisperApr {
         )
     }
 
+    /// Build a hotword booster from text hotwords (WAPR-170, #213).
+    pub(crate) fn build_hotword_booster(
+        hotwords: &[String],
+        encode_word: impl Fn(&str) -> Option<Vec<u32>>,
+    ) -> Option<crate::vocabulary::HotwordBooster> {
+        if hotwords.is_empty() {
+            return None;
+        }
+        let mut booster = crate::vocabulary::HotwordBooster::new();
+        for word in hotwords {
+            Self::register_hotword_variants(&mut booster, word, &encode_word);
+        }
+        (!booster.is_empty()).then_some(booster)
+    }
+
+    /// Resolve script-as-draft tokens using the exact predicate shared by CPU
+    /// (`decode_features`) and CUDA (`transcribe_gpu_single_chunk`) paths.
+    pub(crate) fn resolve_draft_tokens(
+        options: &TranscribeOptions,
+        encode_word: impl Fn(&str) -> Option<Vec<u32>>,
+    ) -> Option<Vec<u32>> {
+        if !matches!(options.strategy, DecodingStrategy::Greedy) {
+            return None;
+        }
+        options
+            .draft_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(encode_word)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Build a single shared logit post-processor closure for suppression,
+    /// Whisper timestamp grammar (#106/#188), hotword biasing (#213), and
+    /// n-gram repetition penalty across greedy, sampling, beam, and draft paths.
+    fn make_logit_post_processor<'a>(
+        config: &model::ModelConfig,
+        eot: u32,
+        hotword_booster: Option<&'a crate::vocabulary::HotwordBooster>,
+        initial_len: usize,
+        repetition_penalty: bool,
+    ) -> impl Fn(&[u32], &mut [f32]) + 'a {
+        let n_vocab = config.n_vocab as usize;
+        let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
+            .then(|| tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab))
+            .flatten();
+        let suppressor = inference::WhisperTokenSuppressor::new()
+            .with_timestamp_suppression(false)
+            .with_vocab_size(n_vocab);
+        move |tokens: &[u32], logits: &mut [f32]| {
+            suppressor.apply(logits);
+            if let Some(specials) = whisper_specials {
+                Self::apply_timestamp_rules_with_specials(logits, tokens, initial_len, &specials);
+            }
+            if let Some(booster) = hotword_booster {
+                let generated_ctx = Self::strip_initial_prefix(tokens, initial_len);
+                booster.apply_bias(logits, generated_ctx);
+            }
+            Self::suppress_repetitions(logits, tokens, eot, n_vocab, repetition_penalty);
+        }
+    }
+
+    /// Single-hypothesis incremental token-generation loop shared by CPU and CUDA
+    /// pipelines (whisper.apr#103, #206).
+    ///
+    /// `step_token(token, need_logits)` advances the decoder state by one token and
+    /// returns `Ok(Some(logits))` when `need_logits` is true, or `Ok(None)` when the
+    /// caller only needs the KV cache updated (intermediate prompt/prefill tokens).
+    pub(crate) fn decode_features_with_stepper<F>(
+        config: &model::ModelConfig,
+        eot: u32,
+        hotword_booster: Option<&crate::vocabulary::HotwordBooster>,
+        initial_tokens: &[u32],
+        options: &TranscribeOptions,
+        step_token: F,
+    ) -> WhisperResult<(Vec<u32>, WindowStats)>
+    where
+        F: FnMut(u32, bool) -> WhisperResult<Option<Vec<f32>>>,
+    {
+        use std::cell::RefCell;
+
+        let n_vocab = config.n_vocab as usize;
+        let max_tokens = config.n_text_ctx as usize;
+
+        let recorder = RefCell::new(StatsRecorder::new(n_vocab));
+        let processed = RefCell::new(0usize);
+        let stepper = RefCell::new(step_token);
+        let apply_post_processors = Self::make_logit_post_processor(
+            config,
+            eot,
+            hotword_booster,
+            initial_tokens.len(),
+            options.repetition_penalty,
+        );
+
+        let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
+            let seq_len = tokens.len();
+            let already_processed = *processed.borrow();
+            recorder
+                .borrow_mut()
+                .chose_last(tokens, initial_tokens.len());
+
+            // Process only the tokens we haven't seen yet; skip the expensive
+            // vocab projection for intermediate prompt tokens whose logits are unused.
+            let mut logits = vec![f32::NEG_INFINITY; n_vocab];
+            let end = seq_len.min(tokens.len());
+            let start = already_processed.min(end);
+            let pending = &tokens[start..end];
+            let pending_len = pending.len();
+
+            for (idx, &token) in pending.iter().enumerate() {
+                let need_logits =
+                    idx + 1 == pending_len || recorder.borrow().needs_raw_logits(token);
+                let maybe_logits = (stepper.borrow_mut())(token, need_logits)?;
+                if need_logits {
+                    logits = maybe_logits.ok_or_else(|| {
+                        WhisperError::Inference(
+                            "decoder stepper returned None when logits were requested".into(),
+                        )
+                    })?;
+                    recorder.borrow_mut().fed(token, &logits);
+                }
+            }
+
+            *processed.borrow_mut() = seq_len;
+
+            apply_post_processors(tokens, &mut logits);
+            recorder.borrow_mut().offered(&logits, tokens.len());
+
+            Ok(logits)
+        };
+
+        let tokens = match options.strategy {
+            DecodingStrategy::Greedy | DecodingStrategy::BeamSearch { .. } => {
+                let decoder = inference::GreedyDecoder::new(max_tokens);
+                decoder.decode(logits_fn, initial_tokens, eot)
+            }
+            DecodingStrategy::Sampling { temperature, .. } => {
+                let decoder =
+                    inference::GreedyDecoder::new(max_tokens).with_temperature(temperature);
+                decoder.decode(logits_fn, initial_tokens, eot)
+            }
+        }?;
+
+        let mut recorder = recorder.into_inner();
+        recorder.chose_last(&tokens, initial_tokens.len());
+        let stats = recorder.stats(false);
+        Ok((tokens, stats))
+    }
+
     /// The one token-generation loop, shared by the CPU and CUDA pipelines
     /// (whisper.apr#103: a second loop in the CUDA path returned empty text).
     pub(crate) fn decode_features(
@@ -1888,62 +2039,11 @@ impl WhisperApr {
         initial_tokens: &[u32],
         options: &TranscribeOptions,
     ) -> WhisperResult<(Vec<u32>, WindowStats)> {
-        use std::cell::RefCell;
-
         let n_vocab = config.n_vocab as usize;
         let max_tokens = config.n_text_ctx as usize;
 
-        // Create Whisper token suppressor using realizar's LogitProcessor architecture
-        // This provides composable, reusable pre-sampling transforms
-        let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
-            .then(|| tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab))
-            .flatten();
-        let suppressor = inference::WhisperTokenSuppressor::new()
-            .with_timestamp_suppression(false)
-            .with_vocab_size(n_vocab);
-
         // Build hotword booster from text hotwords (WAPR-170, #213)
-        let hotword_booster = if !options.hotwords.is_empty() {
-            let mut booster = crate::vocabulary::HotwordBooster::new();
-            for word in &options.hotwords {
-                Self::register_hotword_variants(&mut booster, word, &encode_word);
-            }
-            if booster.is_empty() {
-                None
-            } else {
-                Some(booster)
-            }
-        } else {
-            None
-        };
-
-        // No-speech probability and average log probability (#187).
-        let recorder = RefCell::new(StatsRecorder::new(n_vocab));
-
-        let apply_post_processors = |tokens: &[u32], logits: &mut [f32]| {
-            // Apply Whisper-specific token suppression via LogitProcessor
-            // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
-            suppressor.apply(logits);
-
-            // Whisper timestamp grammar (#106, #188); Moonshine has no timestamps.
-            if let Some(specials) = whisper_specials {
-                Self::apply_timestamp_rules_with_specials(
-                    logits,
-                    tokens,
-                    initial_tokens.len(),
-                    &specials,
-                );
-            }
-
-            // Apply hotword biasing (WAPR-170, #213) on generated tokens only
-            if let Some(ref booster) = hotword_booster {
-                let generated_ctx = Self::strip_initial_prefix(tokens, initial_tokens.len());
-                booster.apply_bias(logits, generated_ctx);
-            }
-
-            // N-gram repetition suppression (prevents hallucinated loops)
-            Self::suppress_repetitions(logits, tokens, eot, n_vocab, options.repetition_penalty);
-        };
+        let hotword_booster = Self::build_hotword_booster(&options.hotwords, &encode_word);
 
         if let DecodingStrategy::BeamSearch {
             beam_size,
@@ -1951,7 +2051,14 @@ impl WhisperApr {
             patience,
         } = options.strategy
         {
-            let mut recorder = recorder.into_inner();
+            let apply_post_processors = Self::make_logit_post_processor(
+                config,
+                eot,
+                hotword_booster.as_ref(),
+                initial_tokens.len(),
+                options.repetition_penalty,
+            );
+            let mut recorder = StatsRecorder::new(n_vocab);
             let outcome = Self::decode_beam_with_state(
                 model_decoder,
                 audio_features,
@@ -1971,98 +2078,59 @@ impl WhisperApr {
             ));
         }
 
-        if matches!(options.strategy, DecodingStrategy::Greedy) {
-            if let Some(draft_tokens) = options
-                .draft_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(&encode_word)
-                .filter(|v| !v.is_empty())
-            {
-                let mut recorder = recorder.into_inner();
-                let tokens = Self::decode_greedy_with_script_draft(
-                    model_decoder,
-                    audio_features,
-                    initial_tokens,
-                    &draft_tokens,
-                    eot,
-                    max_tokens,
-                    &mut recorder,
-                    apply_post_processors,
-                )?;
-                return Ok((tokens, recorder.stats(false)));
-            }
+        if let Some(draft_tokens) = Self::resolve_draft_tokens(options, &encode_word) {
+            let apply_post_processors = Self::make_logit_post_processor(
+                config,
+                eot,
+                hotword_booster.as_ref(),
+                initial_tokens.len(),
+                options.repetition_penalty,
+            );
+            let mut recorder = StatsRecorder::new(n_vocab);
+            let tokens = Self::decode_greedy_with_script_draft(
+                model_decoder,
+                audio_features,
+                initial_tokens,
+                &draft_tokens,
+                eot,
+                max_tokens,
+                &mut recorder,
+                apply_post_processors,
+            )?;
+            return Ok((tokens, recorder.stats(false)));
         }
 
         // Single-hypothesis incremental KV cache (O(n) instead of O(n²))
-        let cache_state = RefCell::new((model_decoder.create_kv_cache(), 0usize));
+        let mut cache = model_decoder.create_kv_cache();
         // Pre-allocate decoder scratch buffers (PMAT-014 O1)
-        let scratch = std::cell::RefCell::new(model_decoder.create_decoder_scratch());
+        let mut scratch = model_decoder.create_decoder_scratch();
 
-        let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
-            let (ref mut cache, ref mut processed) = *cache_state.borrow_mut();
-            let seq_len = tokens.len();
-            let already_processed = *processed;
-            recorder
-                .borrow_mut()
-                .chose_last(tokens, initial_tokens.len());
-
-            // Process only the tokens we haven't seen yet; skip the expensive
-            // vocab projection for intermediate prompt tokens whose logits are unused.
-            let mut logits = vec![f32::NEG_INFINITY; n_vocab];
-            let end = seq_len.min(tokens.len());
-            let start = already_processed.min(end);
-            let pending = &tokens[start..end];
-            let pending_len = pending.len();
-
-            for (idx, &token) in pending.iter().enumerate() {
-                let need_logits =
-                    idx + 1 == pending_len || recorder.borrow().needs_raw_logits(token);
+        Self::decode_features_with_stepper(
+            config,
+            eot,
+            hotword_booster.as_ref(),
+            initial_tokens,
+            options,
+            |token, need_logits| {
                 if need_logits {
-                    logits = model_decoder.forward_one_with_scratch(
+                    let logits = model_decoder.forward_one_with_scratch(
                         token,
                         audio_features,
-                        cache,
-                        &mut scratch.borrow_mut(),
+                        &mut cache,
+                        &mut scratch,
                     )?;
-                    recorder.borrow_mut().fed(token, &logits);
+                    Ok(Some(logits))
                 } else {
                     model_decoder.forward_one_cache_only(
                         token,
                         audio_features,
-                        cache,
-                        &mut scratch.borrow_mut(),
+                        &mut cache,
+                        &mut scratch,
                     )?;
+                    Ok(None)
                 }
-            }
-
-            *processed = seq_len;
-
-            apply_post_processors(tokens, &mut logits);
-            recorder.borrow_mut().offered(&logits, tokens.len());
-
-            Ok(logits)
-        };
-
-        // Choose single-hypothesis decoding strategy
-        let tokens = match options.strategy {
-            DecodingStrategy::Greedy | DecodingStrategy::BeamSearch { .. } => {
-                let decoder = inference::GreedyDecoder::new(max_tokens);
-                decoder.decode(logits_fn, initial_tokens, eot)
-            }
-            DecodingStrategy::Sampling { temperature, .. } => {
-                // Use greedy with temperature for sampling
-                let decoder =
-                    inference::GreedyDecoder::new(max_tokens).with_temperature(temperature);
-                decoder.decode(logits_fn, initial_tokens, eot)
-            }
-        }?;
-
-        let mut recorder = recorder.into_inner();
-        recorder.chose_last(&tokens, initial_tokens.len());
-        let stats = recorder.stats(false);
-        Ok((tokens, stats))
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9121,5 +9189,125 @@ mod parakeet_hotwords_wiring_tests {
                 "avg_logprob diverged on {label}"
             );
         }
+    }
+
+    #[test]
+    fn decode_features_with_stepper_matches_decode_features_and_skips_intermediate_prompt_logits() {
+        let cfg = model::ModelConfig {
+            n_vocab: 51865,
+            n_audio_ctx: 4,
+            n_audio_state: 8,
+            n_audio_head: 2,
+            n_audio_layer: 1,
+            n_text_ctx: 20,
+            n_text_state: 8,
+            n_text_head: 2,
+            n_text_layer: 1,
+            ..model::ModelConfig::tiny()
+        };
+
+        let mut decoder = model::Decoder::new(&cfg);
+        for (i, val) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *val = (((i * 19 + 5) % 23) as f32 - 11.0) * 0.05;
+        }
+        decoder.finalize_weights();
+
+        let audio_features: Vec<f32> = (0..4 * 8)
+            .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.04)
+            .collect();
+        let specials = tokenizer::special_tokens::SpecialTokens::for_vocab_size(51865);
+        let initial = [
+            specials.sot,
+            specials.lang_base,
+            specials.transcribe,
+            specials.no_timestamps,
+        ];
+        let eot = specials.eot;
+        let opts = TranscribeOptions::default();
+
+        let (expected_tokens, expected_stats) = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            eot,
+            |_| None,
+            &audio_features,
+            &initial,
+            &opts,
+        )
+        .expect("decode_features baseline");
+
+        let mut cache = decoder.create_kv_cache();
+        let mut scratch = decoder.create_decoder_scratch();
+        let mut calls: Vec<(u32, bool)> = Vec::new();
+        let (stepper_tokens, stepper_stats) = WhisperApr::decode_features_with_stepper(
+            &cfg,
+            eot,
+            None,
+            &initial,
+            &opts,
+            |token, need_logits| {
+                calls.push((token, need_logits));
+                if need_logits {
+                    let logits = decoder.forward_one_with_scratch(
+                        token,
+                        &audio_features,
+                        &mut cache,
+                        &mut scratch,
+                    )?;
+                    Ok(Some(logits))
+                } else {
+                    decoder.forward_one_cache_only(
+                        token,
+                        &audio_features,
+                        &mut cache,
+                        &mut scratch,
+                    )?;
+                    Ok(None)
+                }
+            },
+        )
+        .expect("decode_features_with_stepper");
+
+        assert_eq!(stepper_tokens, expected_tokens);
+        assert_eq!(stepper_stats.no_speech_prob, expected_stats.no_speech_prob);
+        assert_eq!(stepper_stats.avg_logprob, expected_stats.avg_logprob);
+        // SOT needs raw logits (StatsRecorder), intermediate lang/task tokens skip logits,
+        // final prompt token needs logits.
+        assert!(calls.len() >= initial.len());
+        assert_eq!(calls[0], (specials.sot, true));
+        assert_eq!(calls[1], (specials.lang_base, false));
+        assert_eq!(calls[2], (specials.transcribe, false));
+        assert_eq!(calls[3], (specials.no_timestamps, true));
+    }
+
+    #[test]
+    fn decode_features_with_stepper_errors_when_stepper_returns_none_for_needed_logits() {
+        let cfg = model::ModelConfig {
+            n_vocab: 51865,
+            n_audio_ctx: 4,
+            n_audio_state: 8,
+            n_audio_head: 2,
+            n_audio_layer: 1,
+            n_text_ctx: 12,
+            n_text_state: 8,
+            n_text_head: 2,
+            n_text_layer: 1,
+            ..model::ModelConfig::tiny()
+        };
+        let specials = tokenizer::special_tokens::SpecialTokens::for_vocab_size(51865);
+        let initial = [specials.sot, specials.no_timestamps];
+        let err = WhisperApr::decode_features_with_stepper(
+            &cfg,
+            specials.eot,
+            None,
+            &initial,
+            &TranscribeOptions::default(),
+            |_token, _need_logits| Ok(None),
+        )
+        .expect_err("must fail closed when stepper returns None for needed logits");
+        assert!(
+            err.to_string().contains("returned None"),
+            "unexpected error: {err}"
+        );
     }
 }

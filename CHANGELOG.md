@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- Wired GPU-resident Whisper decoding into `WhisperCuda::transcribe_gpu` through the shared `decode_features_with_stepper` loop (`5.89x` faster steady-state decoding on `whisper-large-v3-turbo` with bit-identical SRT parity across single- and multi-window clips), enabled FP16 token embeddings in `Decoder::forward_one_with_scratch`, and removed the stale hybrid CPU→GPU warning (#206, #90).
+
 ### Fixed
 - `test`, `parity`, `record`, `diagnose`, and `export` no longer silently ignore unread CLI options: `test` refuses `--demo` and `--pipeline`, `parity` validates `--max-wer` in `[0.0, 1.0]` and refuses `--include-hf` / non-default `--timestamp-tolerance`, `record` refuses `--sample-rate 0` and capture flags combined with `--list-devices`, `diagnose` refuses `--full` without `--model`, and `export` honors subcommand `-v/--verbose` (#185, #154).
 

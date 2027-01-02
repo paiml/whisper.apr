@@ -276,8 +276,6 @@ fn resolve_gpu_backend(requested: bool, global: &Args) -> CliResult<bool> {
                 let num_devices = CudaExecutor::num_devices();
                 if !global.quiet {
                     eprintln!("[INFO] GPU enabled: {} CUDA device(s)", num_devices);
-                    eprintln!("[WARN] Hybrid CPU→GPU path may be slower than CPU due to PCI-E transfer overhead");
-                    eprintln!("[WARN] Full GPU-resident implementation pending (WAPR-PERF-005)");
                 }
                 return Ok(true);
             }

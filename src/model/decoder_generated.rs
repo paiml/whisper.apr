@@ -26,11 +26,11 @@
 //! - Radford et al. (2023): "Robust Speech Recognition via Large-Scale Weak Supervision"
 //! - Hansen et al. (2024): "Moonshine: Speech Recognition for Live Transcription and Voice Commands"
 
-#[cfg(all(not(feature = "std"), any(test, feature = "realizar-gpu")))]
+#[cfg(not(feature = "std"))]
 use alloc::borrow::Cow;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
-#[cfg(all(feature = "std", any(test, feature = "realizar-gpu")))]
+#[cfg(feature = "std")]
 use std::borrow::Cow;
 #[cfg(feature = "std")]
 use std::sync::Arc;
@@ -2922,9 +2922,6 @@ impl Decoder {
     ///
     /// Borrows directly from `token_embedding` when f32 weights are resident; in fp16-only
     /// mode, dequantizes only the requested `d_model` slice instead of the full `[n_vocab * d_model]` table.
-    ///
-    /// Feature gate: matches `dense_token_embedding()` (`pub mod cuda` is gated on `realizar-gpu`).
-    #[cfg(any(test, feature = "realizar-gpu"))]
     pub(crate) fn token_embedding_row(&self, token: usize) -> WhisperResult<Cow<'_, [f32]>> {
         let start = token
             .checked_mul(self.d_model)
@@ -3441,9 +3438,8 @@ impl Decoder {
             )));
         }
 
-        // Embed the new token (single allocation — unavoidable, becomes `x`)
-        let emb_start = (token as usize) * self.d_model;
-        let mut x: Vec<f32> = self.token_embedding[emb_start..emb_start + self.d_model].to_vec();
+        // Embed the new token (supports both fp32 and fp16 token embeddings)
+        let mut x: Vec<f32> = self.token_embedding_row(token as usize)?.into_owned();
 
         // Add positional embedding
         let pos_start = pos * self.d_model;
@@ -8178,5 +8174,90 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(f16_diff < 1e-3, "f16 [N,K] parity diff={f16_diff}");
+    }
+
+    #[test]
+    fn test_forward_one_with_scratch_fp16_embeddings_matches_f32() {
+        let config = ModelConfig {
+            n_vocab: 64,
+            n_audio_ctx: 4,
+            n_audio_state: 8,
+            n_audio_head: 2,
+            n_audio_layer: 1,
+            n_text_ctx: 16,
+            n_text_state: 8,
+            n_text_head: 2,
+            n_text_layer: 1,
+            ..ModelConfig::tiny()
+        };
+
+        let mut f32_dec = Decoder::new(&config);
+        for (i, val) in f32_dec.token_embedding_mut().iter_mut().enumerate() {
+            // Non-dyadic step (0.037) exercises FP16 rounding rather than exact dyadic fractions.
+            *val = (((i * 13 + 7) % 31) as f32 - 15.0) * 0.037;
+        }
+        let emb_copy = f32_dec.token_embedding().to_vec();
+        f32_dec.finalize_weights();
+
+        let mut f16_dec = Decoder::new(&config);
+        f16_dec.finalize_weights();
+        f16_dec.token_embedding.clear();
+        f16_dec.set_token_embedding_f16_owned(crate::simd::quant_f32_to_f16(&emb_copy));
+
+        let enc_out: Vec<f32> = (0..4 * 8)
+            .map(|i| (((i * 5 + 1) % 19) as f32 - 9.0) * 0.05)
+            .collect();
+
+        let mut f32_cache = f32_dec.create_kv_cache();
+        let mut f32_scratch = f32_dec.create_decoder_scratch();
+        let mut f16_cache = f16_dec.create_kv_cache();
+        let mut f16_scratch = f16_dec.create_decoder_scratch();
+
+        f32_dec
+            .forward_one_cache_only(3, &enc_out, &mut f32_cache, &mut f32_scratch)
+            .expect("f32 cache_only");
+        f16_dec
+            .forward_one_cache_only(3, &enc_out, &mut f16_cache, &mut f16_scratch)
+            .expect("f16 cache_only");
+
+        let f32_logits = f32_dec
+            .forward_one_with_scratch(17, &enc_out, &mut f32_cache, &mut f32_scratch)
+            .expect("f32 forward_one_with_scratch");
+        let f16_logits = f16_dec
+            .forward_one_with_scratch(17, &enc_out, &mut f16_cache, &mut f16_scratch)
+            .expect("f16 forward_one_with_scratch");
+
+        assert_eq!(f32_logits.len(), config.n_vocab as usize);
+        assert_eq!(f16_logits.len(), f32_logits.len());
+        assert!(
+            f32_logits.iter().all(|v| v.is_finite()),
+            "f32_logits must be finite"
+        );
+        assert!(
+            f16_logits.iter().all(|v| v.is_finite()),
+            "f16_logits must be finite"
+        );
+
+        let max_diff = f32_logits
+            .iter()
+            .zip(f16_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-2,
+            "fp16 forward_one_with_scratch diverged from f32: max_diff={max_diff}"
+        );
+
+        assert!(
+            f16_dec
+                .forward_one_with_scratch(
+                    config.n_vocab,
+                    &enc_out,
+                    &mut f16_cache,
+                    &mut f16_scratch
+                )
+                .is_err(),
+            "out-of-bounds token must fail closed in fp16 mode"
+        );
     }
 }
