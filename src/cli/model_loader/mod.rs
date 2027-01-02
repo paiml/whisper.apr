@@ -215,6 +215,12 @@ pub(crate) fn load_model_from_cache_dir(
     }
 }
 
+/// Download and convert a model from HuggingFace Hub into the local `.apr` cache.
+#[cfg(feature = "converter")]
+pub(crate) fn download_model(size: ModelSize, verbose: bool) -> ModelLoaderResult<PathBuf> {
+    download::download_model(size, verbose)
+}
+
 /// Load a model, downloading from HuggingFace if not cached
 ///
 /// # Arguments

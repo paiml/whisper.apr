@@ -144,6 +144,8 @@ pub(super) fn convert_safetensors_to_apr(
     let apr_data = writer
         .write()
         .map_err(|e| ModelLoaderError::Download(format!("Failed to write APR: {e}")))?;
+    crate::format::precheck_apr_bytes(&apr_data)
+        .map_err(|e| ModelLoaderError::Download(format!("Generated APR failed validation: {e}")))?;
     crate::cli::fs_io::write_bytes(apr_path, apr_data)?;
 
     if verbose {
@@ -202,6 +204,8 @@ pub(super) fn convert_moonshine_safetensors_to_apr(
     let apr_data = writer
         .write()
         .map_err(|e| ModelLoaderError::Download(format!("Failed to write APR: {e}")))?;
+    crate::format::precheck_apr_bytes(&apr_data)
+        .map_err(|e| ModelLoaderError::Download(format!("Generated APR failed validation: {e}")))?;
     crate::cli::fs_io::write_bytes(apr_path, apr_data)?;
 
     if verbose {
