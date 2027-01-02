@@ -76,6 +76,16 @@ impl Encoder {
     /// - Moonshine: no ConvFrontend (ConvStem is external), no sinusoidal PE (RoPE per-block)
     #[must_use]
     pub fn new(config: &ModelConfig) -> Self {
+        Self::new_inner(config, false)
+    }
+
+    /// Create an encoder with deferred Whisper linear weight buffers for `.apr` loading.
+    #[must_use]
+    pub fn new_unloaded(config: &ModelConfig) -> Self {
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(config: &ModelConfig, unloaded: bool) -> Self {
         let n_layers = config.n_audio_layer as usize;
         let d_model = config.n_audio_state as usize;
         let n_heads = config.n_audio_head as usize;
@@ -94,7 +104,13 @@ impl Encoder {
             AttentionType::Mha => {
                 // Whisper: standard MHA + GELU blocks
                 let whisper_blocks: Vec<EncoderBlock> = (0..n_layers)
-                    .map(|_| EncoderBlock::new(d_model, n_heads, d_ff))
+                    .map(|_| {
+                        if unloaded {
+                            EncoderBlock::new_unloaded(d_model, n_heads, d_ff)
+                        } else {
+                            EncoderBlock::new(d_model, n_heads, d_ff)
+                        }
+                    })
                     .collect();
                 (whisper_blocks, Vec::new(), None)
             }

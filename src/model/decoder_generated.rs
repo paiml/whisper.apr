@@ -1719,6 +1719,26 @@ impl DecoderBlock {
         }
     }
 
+    /// Create decoder block with deferred linear weight buffers
+    #[must_use]
+    pub fn new_unloaded(d_model: usize, n_heads: usize, d_ff: usize) -> Self {
+        Self {
+            self_attn: MultiHeadAttention::new_unloaded(n_heads, d_model),
+            ln1: LayerNorm::new(d_model),
+            cross_attn: MultiHeadAttention::new_unloaded(n_heads, d_model),
+            ln2: LayerNorm::new(d_model),
+            ffn: FeedForward::new_unloaded(d_model, d_ff),
+            ln3: LayerNorm::new(d_model),
+        }
+    }
+
+    /// Ensure all linear layers in this block have fallback f32 buffers if unloaded
+    pub fn ensure_weights_allocated(&mut self) {
+        self.self_attn.ensure_weights_allocated();
+        self.cross_attn.ensure_weights_allocated();
+        self.ffn.ensure_weights_allocated();
+    }
+
     /// Forward pass through decoder block
     ///
     /// # Arguments
@@ -1988,6 +2008,20 @@ impl Decoder {
     /// - **Moonshine**: Rotary PE (applied in attention), GQA, SwiGLU FFN
     #[must_use]
     pub fn new(config: &ModelConfig) -> Self {
+        Self::new_inner(config, false)
+    }
+
+    /// Create a decoder with deferred weight and embedding buffers for `.apr` loading.
+    ///
+    /// Skips allocating zero-filled linear weights, `token_embedding`, and the
+    /// initial transposed embedding matrix; `finalize_weights()` builds the
+    /// transposed embedding matrix once after weights are loaded.
+    #[must_use]
+    pub fn new_unloaded(config: &ModelConfig) -> Self {
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(config: &ModelConfig, unloaded: bool) -> Self {
         let n_layers = config.n_text_layer as usize;
         let d_model = config.n_text_state as usize;
         let n_heads = config.n_text_head as usize;
@@ -2000,7 +2034,13 @@ impl Decoder {
             AttentionType::Mha => {
                 // Whisper: standard MHA decoder blocks
                 let blocks: Vec<DecoderBlock> = (0..n_layers)
-                    .map(|_| DecoderBlock::new(d_model, n_heads, d_ff))
+                    .map(|_| {
+                        if unloaded {
+                            DecoderBlock::new_unloaded(d_model, n_heads, d_ff)
+                        } else {
+                            DecoderBlock::new(d_model, n_heads, d_ff)
+                        }
+                    })
                     .collect();
                 (blocks, Vec::new(), None, None)
             }
@@ -2018,14 +2058,19 @@ impl Decoder {
         // For Moonshine (RoPE), these remain zero — RoPE is applied inside attention layers
         let positional_embedding = vec![0.0_f32; max_len * d_model];
 
-        // Create token embeddings (initialized to zeros, will be loaded)
-        let token_embedding = vec![0.0_f32; n_vocab * d_model];
+        let (token_embedding, token_embedding_transposed) = if unloaded {
+            (Vec::new(), Matrix::zeros(0, 0))
+        } else {
+            // Create token embeddings (initialized to zeros, will be loaded)
+            let token_embedding = vec![0.0_f32; n_vocab * d_model];
 
-        // Pre-compute transposed embeddings for fast projection
-        // Store as trueno::Matrix for zero-copy SIMD matmul (avoids 80MB copy per call)
-        let transposed_data = crate::simd::transpose(&token_embedding, n_vocab, d_model);
-        let token_embedding_transposed = Matrix::from_vec(d_model, n_vocab, transposed_data)
-            .unwrap_or_else(|_| Matrix::zeros(d_model, n_vocab));
+            // Pre-compute transposed embeddings for fast projection
+            // Store as trueno::Matrix for zero-copy SIMD matmul (avoids 80MB copy per call)
+            let transposed_data = crate::simd::transpose(&token_embedding, n_vocab, d_model);
+            let token_embedding_transposed = Matrix::from_vec(d_model, n_vocab, transposed_data)
+                .unwrap_or_else(|_| Matrix::zeros(d_model, n_vocab));
+            (token_embedding, token_embedding_transposed)
+        };
 
         Self {
             n_layers,
@@ -2077,8 +2122,36 @@ impl Decoder {
         }
     }
 
+    /// Ensure `token_embedding` has length `n_vocab * d_model` (zero-filled fallback).
+    pub fn ensure_token_embedding_allocated(&mut self) {
+        let expected = self.n_vocab * self.d_model;
+        if self.token_embedding.len() != expected {
+            self.token_embedding.resize(expected, 0.0);
+        }
+    }
+
+    /// Set `token_embedding` from an owned f32 buffer without copying when dimensions match.
+    pub fn set_token_embedding_owned(&mut self, values: Vec<f32>) {
+        let expected = self.n_vocab * self.d_model;
+        if values.len() == expected {
+            self.token_embedding = values;
+        } else {
+            self.ensure_token_embedding_allocated();
+            let len = values.len().min(expected);
+            self.token_embedding[..len].copy_from_slice(&values[..len]);
+        }
+    }
+
+    /// Set `token_embedding_f16` from an owned fp16 buffer when dimensions match.
+    pub fn set_token_embedding_f16_owned(&mut self, values: Vec<u16>) {
+        if values.len() == self.n_vocab * self.d_model {
+            self.token_embedding_f16 = Some(values);
+        }
+    }
+
     /// Recompute cached transposed embedding after token_embedding is modified
     fn update_embedding_transpose(&mut self) {
+        self.ensure_token_embedding_allocated();
         let transposed_data =
             crate::simd::transpose(&self.token_embedding, self.n_vocab, self.d_model);
         self.token_embedding_transposed =

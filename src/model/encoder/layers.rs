@@ -113,6 +113,23 @@ impl FeedForward {
         }
     }
 
+    /// Create feed-forward network with deferred linear weight buffers
+    #[must_use]
+    pub fn new_unloaded(d_model: usize, d_ff: usize) -> Self {
+        Self {
+            fc1: LinearWeights::new_unloaded(d_model, d_ff),
+            fc2: LinearWeights::new_unloaded(d_ff, d_model),
+            d_ff,
+            d_model,
+        }
+    }
+
+    /// Ensure both linear layers have fallback f32 buffers if unloaded
+    pub fn ensure_weights_allocated(&mut self) {
+        self.fc1.ensure_weight_allocated();
+        self.fc2.ensure_weight_allocated();
+    }
+
     /// Forward pass with GELU activation
     pub fn forward(&self, input: &[f32]) -> WhisperResult<Vec<f32>> {
         let seq_len = input.len() / self.d_model;
