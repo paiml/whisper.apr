@@ -195,6 +195,9 @@ pub enum Command {
     /// Describe every CLI command, flag, and declared intent (uniform grammar #161)
     Surface(crate::cli::surface::SurfaceArgs),
 
+    /// Audio compliance checks (uniform grammar #161)
+    Audio(crate::cli::audio_comply::AudioArgs),
+
     /// Parakeet-TDT model conversion tools (WAPR-TDT-001)
     #[cfg(feature = "std")]
     Tdt(crate::cli::tdt_cli::TdtCliArgs),

@@ -26,6 +26,7 @@ pub mod align_cmd;
 pub mod apr_args;
 pub mod apr_commands;
 pub mod args;
+pub mod audio_comply;
 pub mod commands;
 pub(crate) mod fs_io;
 pub mod gpu_fit;
@@ -45,6 +46,7 @@ mod translate_bench_tests;
 
 pub use align_cmd::AlignArgs;
 pub use args::{Args, Command};
+pub use audio_comply::{AudioAction, AudioArgs, AudioComplyArgs};
 pub use commands::{run, CliError, CliResult};
 pub use output::OutputFormat;
 pub use parity::{
