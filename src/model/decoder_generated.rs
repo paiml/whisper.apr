@@ -26,6 +26,11 @@
 //! - Radford et al. (2023): "Robust Speech Recognition via Large-Scale Weak Supervision"
 //! - Hansen et al. (2024): "Moonshine: Speech Recognition for Live Transcription and Voice Commands"
 
+#[cfg(not(feature = "std"))]
+use alloc::sync::Arc;
+#[cfg(feature = "std")]
+use std::sync::Arc;
+
 use crate::error::{WhisperError, WhisperResult};
 use crate::model::encoder::{FeedForward, LayerNorm};
 use crate::model::lfm2::layer::LayerNormNoBias;
@@ -41,10 +46,77 @@ use crate::model::encoder::FusedFFN;
 // KV Cache
 // ============================================================================
 
+/// Pre-transposed head-major `[n_heads][seq_len][d_head]` KV cache view.
+///
+/// Built once per encoder window for cross-attention so every decoded token reads
+/// contiguous per-head slices with zero per-token copying and O(1) `Arc` sharing
+/// across beam hypotheses.
+#[derive(Debug, Clone)]
+pub(crate) struct HeadMajorKV {
+    /// Contiguous head-major keys (`n_heads * seq_len * d_head`).
+    pub(crate) key: Vec<f32>,
+    /// Contiguous head-major values (`n_heads * seq_len * d_head`).
+    pub(crate) value: Vec<f32>,
+    /// Number of attention heads.
+    pub(crate) n_heads: usize,
+    /// Cached sequence length.
+    pub(crate) seq_len: usize,
+    /// Dimension per head.
+    pub(crate) d_head: usize,
+}
+
+impl HeadMajorKV {
+    /// Transpose interleaved `[seq_len][n_heads * d_head]` K/V into `[n_heads][seq_len][d_head]`.
+    fn from_interleaved(
+        k: &[f32],
+        v: &[f32],
+        n_heads: usize,
+        seq_len: usize,
+        d_head: usize,
+    ) -> Self {
+        let d_model = n_heads * d_head;
+        let head_stride = seq_len * d_head;
+        let total = n_heads * head_stride;
+        let mut key = vec![0.0_f32; total];
+        let mut value = vec![0.0_f32; total];
+
+        for pos in 0..seq_len {
+            let src_pos = pos * d_model;
+            for head in 0..n_heads {
+                let src = src_pos + head * d_head;
+                let dst = head * head_stride + pos * d_head;
+                key[dst..dst + d_head].copy_from_slice(&k[src..src + d_head]);
+                value[dst..dst + d_head].copy_from_slice(&v[src..src + d_head]);
+            }
+        }
+
+        Self {
+            key,
+            value,
+            n_heads,
+            seq_len,
+            d_head,
+        }
+    }
+
+    #[inline]
+    fn head_k(&self, head: usize) -> &[f32] {
+        let stride = self.seq_len * self.d_head;
+        let start = head * stride;
+        &self.key[start..start + stride]
+    }
+
+    #[inline]
+    fn head_v(&self, head: usize) -> &[f32] {
+        let stride = self.seq_len * self.d_head;
+        let start = head * stride;
+        &self.value[start..start + stride]
+    }
+}
+
 /// Key-Value cache for a single attention layer
 ///
-/// Stores the computed key and value tensors to avoid recomputation
-/// during autoregressive generation.
+/// Stores cached keys and values for incremental decoding.
 #[derive(Debug, Clone)]
 pub struct LayerKVCache {
     /// Cached key tensor (seq_len x d_model)
@@ -57,6 +129,8 @@ pub struct LayerKVCache {
     pub d_model: usize,
     /// Maximum cache capacity
     pub max_len: usize,
+    /// Lazily populated head-major `[n_heads][seq_len][d_head]` view (shared via `Arc`).
+    head_major: Option<Arc<HeadMajorKV>>,
 }
 
 impl LayerKVCache {
@@ -69,6 +143,7 @@ impl LayerKVCache {
             seq_len: 0,
             d_model,
             max_len,
+            head_major: None,
         }
     }
 
@@ -95,6 +170,7 @@ impl LayerKVCache {
             seq_len: 0,
             d_model,
             max_len,
+            head_major: None,
         }
     }
 
@@ -150,8 +226,32 @@ impl LayerKVCache {
         self.key.extend_from_slice(new_key);
         self.value.extend_from_slice(new_value);
         self.seq_len += new_len;
+        self.head_major = None;
 
         Ok(())
+    }
+
+    /// Return a cached head-major `[n_heads][seq_len][d_head]` view of K/V,
+    /// transposing once and reusing via `Arc::clone` on subsequent calls.
+    pub(crate) fn head_major_kv(&mut self, n_heads: usize, d_head: usize) -> Arc<HeadMajorKV> {
+        if let Some(ref hm) = self.head_major {
+            if hm.seq_len == self.seq_len
+                && hm.n_heads == n_heads
+                && hm.d_head == d_head
+                && hm.key.len() == self.key.len()
+            {
+                return Arc::clone(hm);
+            }
+        }
+        let hm = Arc::new(HeadMajorKV::from_interleaved(
+            &self.key,
+            &self.value,
+            n_heads,
+            self.seq_len,
+            d_head,
+        ));
+        self.head_major = Some(Arc::clone(&hm));
+        hm
     }
 
     /// Get full cached key tensor
@@ -171,6 +271,7 @@ impl LayerKVCache {
         self.key.clear();
         self.value.clear();
         self.seq_len = 0;
+        self.head_major = None;
     }
 
     /// Truncate the cache to `new_len` tokens (no-op if `new_len >= self.seq_len`).
@@ -179,6 +280,7 @@ impl LayerKVCache {
             self.key.truncate(new_len * self.d_model);
             self.value.truncate(new_len * self.d_model);
             self.seq_len = new_len;
+            self.head_major = None;
         }
     }
 
@@ -192,6 +294,7 @@ impl LayerKVCache {
         self.key.truncate(0);
         self.value.truncate(0);
         self.seq_len = 0;
+        self.head_major = None;
     }
 
     /// Append a batch of key/value pairs efficiently
@@ -231,6 +334,7 @@ impl LayerKVCache {
         self.value.extend_from_slice(values);
 
         self.seq_len += batch_size;
+        self.head_major = None;
         Ok(())
     }
 
@@ -3211,34 +3315,16 @@ impl Decoder {
         }
     }
 
-    /// Forward pass for a single token using pre-allocated scratch buffers (PMAT-014 O1).
-    ///
-    /// Eliminates ~12 heap allocations per decoder block per token by reusing
-    /// scratch buffers for LayerNorm, linear projections, FFN, and residual
-    /// connections. Only the Whisper path is optimized; Moonshine falls back to
-    /// the allocating `forward_one`.
-    ///
-    /// # Arguments
-    /// * `token` - Single token ID to process
-    /// * `encoder_output` - Encoder hidden states (enc_len x d_model)
-    /// * `cache` - Mutable reference to KV cache
-    /// * `scratch` - Pre-allocated scratch buffers from [`create_decoder_scratch`]
-    ///
-    /// # Returns
-    /// Logits over vocabulary for the new token (n_vocab)
+    /// Run Whisper decoder blocks for a single token using scratch buffers,
+    /// returning the pre-`ln_post` hidden state without projecting to vocabulary.
     #[allow(clippy::needless_range_loop)]
-    pub fn forward_one_with_scratch(
+    fn forward_one_whisper_hidden_with_scratch(
         &self,
         token: u32,
         encoder_output: &[f32],
         cache: &mut DecoderKVCache,
         scratch: &mut DecoderScratch,
     ) -> WhisperResult<Vec<f32>> {
-        // Moonshine path: fall back to allocating variant
-        if self.rope.is_some() {
-            return self.forward_one(token, encoder_output, cache);
-        }
-
         let pos = cache.seq_len();
 
         if pos >= self.max_len {
@@ -3281,6 +3367,39 @@ impl Decoder {
             cache.cross_attn_cached = true;
         }
 
+        Ok(x)
+    }
+
+    /// Forward pass for a single token using pre-allocated scratch buffers (PMAT-014 O1).
+    ///
+    /// Eliminates ~12 heap allocations per decoder block per token by reusing
+    /// scratch buffers for LayerNorm, linear projections, FFN, and residual
+    /// connections. Only the Whisper path is optimized; Moonshine falls back to
+    /// the allocating `forward_one`.
+    ///
+    /// # Arguments
+    /// * `token` - Single token ID to process
+    /// * `encoder_output` - Encoder hidden states (enc_len x d_model)
+    /// * `cache` - Mutable reference to KV cache
+    /// * `scratch` - Pre-allocated scratch buffers from [`create_decoder_scratch`]
+    ///
+    /// # Returns
+    /// Logits over vocabulary for the new token (n_vocab)
+    pub fn forward_one_with_scratch(
+        &self,
+        token: u32,
+        encoder_output: &[f32],
+        cache: &mut DecoderKVCache,
+        scratch: &mut DecoderScratch,
+    ) -> WhisperResult<Vec<f32>> {
+        // Moonshine path: fall back to allocating variant
+        if self.rope.is_some() {
+            return self.forward_one(token, encoder_output, cache);
+        }
+
+        let x =
+            self.forward_one_whisper_hidden_with_scratch(token, encoder_output, cache, scratch)?;
+
         // Final layer norm into scratch
         self.ln_post.forward_into(&x, &mut scratch.ln_post_out)?;
 
@@ -3288,6 +3407,31 @@ impl Decoder {
         self.project_to_vocab_into(&scratch.ln_post_out, &mut scratch.logits);
 
         Ok(scratch.logits.clone())
+    }
+
+    /// Advance the KV cache by a single token without computing vocabulary logits.
+    ///
+    /// Produces the exact same KV cache state as [`forward_one_with_scratch`] while
+    /// skipping the final LayerNorm and `n_vocab × d_model` output projection. Used
+    /// for intermediate prompt tokens whose logits are discarded.
+    ///
+    /// # Errors
+    /// Returns an error if the token is out of range or the KV cache overflows.
+    pub fn forward_one_cache_only(
+        &self,
+        token: u32,
+        encoder_output: &[f32],
+        cache: &mut DecoderKVCache,
+        scratch: &mut DecoderScratch,
+    ) -> WhisperResult<()> {
+        if self.rope.is_some() {
+            let _ = self.forward_one_hidden(token, encoder_output, cache)?;
+            return Ok(());
+        }
+
+        let _ =
+            self.forward_one_whisper_hidden_with_scratch(token, encoder_output, cache, scratch)?;
+        Ok(())
     }
 
     /// Forward pass through a single decoder block with scratch buffers (PMAT-014 O1).
@@ -3358,45 +3502,26 @@ impl Decoder {
                 .w_v()
                 .forward_simd(encoder_output, enc_len)?;
             cache.cross_attn_cache[layer_idx].append(&k_enc, &v_enc)?;
-
-            block
-                .cross_attn
-                .w_q()
-                .forward_simd_into(&scratch.normed2, 1, &mut scratch.cross_q)?;
-            self.compute_attention_cached_with_scratch(
-                &block.cross_attn,
-                &scratch.cross_q,
-                &k_enc,
-                &v_enc,
-                &mut scratch.attn,
-            )?;
-            block.cross_attn.w_o().forward_simd_into(
-                &scratch.attn.output,
-                1,
-                &mut scratch.cross_proj,
-            )?;
-        } else {
-            // Reuse cached encoder K/V
-            let k_cached = cache.cross_attn_cache[layer_idx].get_key();
-            let v_cached = cache.cross_attn_cache[layer_idx].get_value();
-
-            block
-                .cross_attn
-                .w_q()
-                .forward_simd_into(&scratch.normed2, 1, &mut scratch.cross_q)?;
-            self.compute_attention_cached_with_scratch(
-                &block.cross_attn,
-                &scratch.cross_q,
-                k_cached,
-                v_cached,
-                &mut scratch.attn,
-            )?;
-            block.cross_attn.w_o().forward_simd_into(
-                &scratch.attn.output,
-                1,
-                &mut scratch.cross_proj,
-            )?;
         }
+
+        // Reuse cached head-major encoder K/V (transposed once per window, zero per-token copy)
+        let head_kv = cache.cross_attn_cache[layer_idx]
+            .head_major_kv(block.cross_attn.n_heads(), block.cross_attn.d_head());
+
+        block
+            .cross_attn
+            .w_q()
+            .forward_simd_into(&scratch.normed2, 1, &mut scratch.cross_q)?;
+        Self::compute_attention_head_major_with_scratch(
+            &head_kv,
+            &scratch.cross_q,
+            &mut scratch.attn,
+        );
+        block.cross_attn.w_o().forward_simd_into(
+            &scratch.attn.output,
+            1,
+            &mut scratch.cross_proj,
+        )?;
 
         // Cross-attention residual
         for (xi, &ci) in x.iter_mut().zip(scratch.cross_proj.iter()) {
@@ -3806,6 +3931,37 @@ impl Decoder {
         Ok(output)
     }
 
+    /// Compute attention for a single head using SIMD dot products and AXPY.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_single_head_attention(
+        q_head: &[f32],
+        k_head: &[f32],
+        v_head: &[f32],
+        kv_len: usize,
+        d_head: usize,
+        scale: f32,
+        scores: &mut [f32],
+        weights: &mut [f32],
+        out_head: &mut [f32],
+    ) {
+        for pos in 0..kv_len {
+            let k_start = pos * d_head;
+            scores[pos] =
+                crate::simd::dot_nalloc(q_head, &k_head[k_start..k_start + d_head]) * scale;
+        }
+
+        crate::simd::softmax_online_inplace(&scores[..kv_len], &mut weights[..kv_len]);
+
+        out_head.fill(0.0);
+        for pos in 0..kv_len {
+            let weight = weights[pos];
+            if weight != 0.0 {
+                let v_start = pos * d_head;
+                crate::simd::axpy(weight, &v_head[v_start..v_start + d_head], out_head);
+            }
+        }
+    }
+
     /// Compute attention with pre-allocated scratch buffers (PMAT-014 O3).
     ///
     /// Zero-allocation variant of `compute_attention_cached`. Uses scratch
@@ -3843,38 +3999,82 @@ impl Decoder {
                     .copy_from_slice(&v[src_base..src_base + d_head]);
             }
 
-            // Compute scores: Q · K^T (sequential access on contiguous k_head)
             let q_head = &q[head_offset..head_offset + d_head];
-            for pos in 0..kv_len {
-                let k_start = pos * d_head;
-                let mut dot = 0.0_f32;
-                for d in 0..d_head {
-                    dot += q_head[d] * attn_scratch.k_head[k_start + d];
-                }
-                attn_scratch.scores[pos] = dot * scale;
-            }
-
-            // Online softmax: scores → weights (Milakov & Gimelshein 2018, pv:online-softmax-v1)
-            crate::simd::softmax_online_inplace(
-                &attn_scratch.scores[..kv_len],
-                &mut attn_scratch.weights[..kv_len],
+            Self::compute_single_head_attention(
+                q_head,
+                &attn_scratch.k_head,
+                &attn_scratch.v_head,
+                kv_len,
+                d_head,
+                scale,
+                &mut attn_scratch.scores,
+                &mut attn_scratch.weights,
+                &mut attn_scratch.output[head_offset..head_offset + d_head],
             );
-
-            // Weighted sum of V → output (sequential access on contiguous v_head)
-            let out_start = head * d_head;
-            for d in 0..d_head {
-                attn_scratch.output[out_start + d] = 0.0;
-            }
-            for pos in 0..kv_len {
-                let weight = attn_scratch.weights[pos];
-                let v_start = pos * d_head;
-                for d in 0..d_head {
-                    attn_scratch.output[out_start + d] += weight * attn_scratch.v_head[v_start + d];
-                }
-            }
         }
 
         Ok(())
+    }
+
+    /// Compute attention directly over a pre-transposed head-major KV cache.
+    ///
+    /// Eliminates per-token K/V head-extraction copies and parallelizes across
+    /// heads for long cross-attention sequences (`kv_len >= 256 && n_heads >= 4`).
+    fn compute_attention_head_major_with_scratch(
+        head_kv: &HeadMajorKV,
+        q: &[f32],
+        attn_scratch: &mut AttentionScratch,
+    ) {
+        let n_heads = head_kv.n_heads;
+        let d_head = head_kv.d_head;
+        let kv_len = head_kv.seq_len;
+        let scale = 1.0 / (d_head as f32).sqrt();
+
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if kv_len >= 256 && n_heads >= 4 {
+            use rayon::prelude::*;
+            attn_scratch.output[..n_heads * d_head]
+                .par_chunks_mut(d_head)
+                .enumerate()
+                .for_each(|(head, out_head)| {
+                    thread_local! {
+                        static HEAD_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+                    }
+                    let q_head = &q[head * d_head..(head + 1) * d_head];
+                    let k_head = head_kv.head_k(head);
+                    let v_head = head_kv.head_v(head);
+                    HEAD_SCRATCH.with(|cell| {
+                        let mut bufs = cell.borrow_mut();
+                        let (ref mut scores, ref mut weights) = *bufs;
+                        if scores.len() < kv_len {
+                            scores.resize(kv_len, 0.0);
+                            weights.resize(kv_len, 0.0);
+                        }
+                        Self::compute_single_head_attention(
+                            q_head, k_head, v_head, kv_len, d_head, scale, scores, weights,
+                            out_head,
+                        );
+                    });
+                });
+            return;
+        }
+
+        for head in 0..n_heads {
+            let head_offset = head * d_head;
+            let q_head = &q[head_offset..head_offset + d_head];
+            Self::compute_single_head_attention(
+                q_head,
+                head_kv.head_k(head),
+                head_kv.head_v(head),
+                kv_len,
+                d_head,
+                scale,
+                &mut attn_scratch.scores,
+                &mut attn_scratch.weights,
+                &mut attn_scratch.output[head_offset..head_offset + d_head],
+            );
+        }
     }
 
     /// Generate tokens autoregressively with KV cache
@@ -3898,10 +4098,9 @@ impl Decoder {
         let mut scratch = self.create_decoder_scratch();
         let mut tokens = initial_tokens.to_vec();
 
-        // Process initial tokens (prime the cache)
+        // Process initial tokens (prime the cache; logits are unused)
         for &token in initial_tokens {
-            let _ =
-                self.forward_one_with_scratch(token, encoder_output, &mut cache, &mut scratch)?;
+            self.forward_one_cache_only(token, encoder_output, &mut cache, &mut scratch)?;
         }
 
         // Generate new tokens
@@ -7358,6 +7557,123 @@ mod tests {
             assert!(token < 10);
             // Probability should be ~0.1 for uniform
             assert!((prob - 0.1).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn test_head_major_cross_attn_matches_interleaved_seq_and_parallel() {
+        let decoder = shared_tiny_decoder();
+        let d_model = decoder.d_model();
+        let n_heads = decoder.n_heads();
+        let d_head = d_model / n_heads;
+
+        for &kv_len in &[16_usize, 300_usize] {
+            let q: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let k: Vec<f32> = (0..kv_len * d_model)
+                .map(|i| ((i as f32) * 0.07).cos())
+                .collect();
+            let v: Vec<f32> = (0..kv_len * d_model)
+                .map(|i| ((i as f32) * 0.05).sin())
+                .collect();
+
+            let mut layer_cache = LayerKVCache::new(d_model, kv_len + 4);
+            layer_cache.append(&k, &v).expect("append kv");
+            let hm1 = layer_cache.head_major_kv(n_heads, d_head);
+            let hm2 = layer_cache.head_major_kv(n_heads, d_head);
+            assert!(
+                Arc::ptr_eq(&hm1, &hm2),
+                "head_major_kv must reuse cached Arc"
+            );
+
+            let mut scratch_ref = decoder.create_decoder_scratch().attn;
+            let mut scratch_hm = decoder.create_decoder_scratch().attn;
+
+            decoder
+                .compute_attention_cached_with_scratch(
+                    &decoder.blocks()[0].cross_attn,
+                    &q,
+                    &k,
+                    &v,
+                    &mut scratch_ref,
+                )
+                .expect("interleaved attn");
+            Decoder::compute_attention_head_major_with_scratch(&hm1, &q, &mut scratch_hm);
+
+            let max_diff = scratch_ref
+                .output
+                .iter()
+                .zip(scratch_hm.output.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "kv_len={kv_len}: head-major vs interleaved max_diff={max_diff}"
+            );
+
+            // Mutation invalidates cached Arc
+            layer_cache.truncate(kv_len - 1);
+            let hm3 = layer_cache.head_major_kv(n_heads, d_head);
+            assert!(
+                !Arc::ptr_eq(&hm1, &hm3),
+                "truncate must invalidate head_major"
+            );
+            assert_eq!(hm3.seq_len, kv_len - 1);
+
+            layer_cache.clear();
+            assert!(layer_cache.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_forward_one_cache_only_matches_forward_one_with_scratch() {
+        let decoder = shared_tiny_decoder();
+        let d_model = decoder.d_model();
+        let encoder_output: Vec<f32> = (0..8 * d_model)
+            .map(|i| ((i as f32) * 0.03).sin())
+            .collect();
+        let prompt = [50258_u32, 50259, 50359, 50363];
+
+        // Reference: full forward_one_with_scratch on all 4 tokens
+        let mut cache_ref = decoder.create_kv_cache();
+        let mut scratch_ref = decoder.create_decoder_scratch();
+        let mut logits_ref = Vec::new();
+        for &tok in &prompt {
+            logits_ref = decoder
+                .forward_one_with_scratch(tok, &encoder_output, &mut cache_ref, &mut scratch_ref)
+                .expect("ref forward");
+        }
+
+        // Optimized: cache_only for tokens 0..3, full logits only on token 3
+        let mut cache_opt = decoder.create_kv_cache();
+        let mut scratch_opt = decoder.create_decoder_scratch();
+        for &tok in &prompt[..prompt.len() - 1] {
+            decoder
+                .forward_one_cache_only(tok, &encoder_output, &mut cache_opt, &mut scratch_opt)
+                .expect("cache_only forward");
+        }
+        let logits_opt = decoder
+            .forward_one_with_scratch(
+                prompt[prompt.len() - 1],
+                &encoder_output,
+                &mut cache_opt,
+                &mut scratch_opt,
+            )
+            .expect("final forward");
+
+        assert_eq!(
+            logits_ref, logits_opt,
+            "logits must be bit-for-bit identical"
+        );
+        assert_eq!(cache_ref.seq_len(), cache_opt.seq_len());
+        for layer in 0..decoder.n_layers() {
+            assert_eq!(
+                cache_ref.self_attn_cache[layer].get_key(),
+                cache_opt.self_attn_cache[layer].get_key()
+            );
+            assert_eq!(
+                cache_ref.self_attn_cache[layer].get_value(),
+                cache_opt.self_attn_cache[layer].get_value()
+            );
         }
     }
 }

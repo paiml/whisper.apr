@@ -141,6 +141,11 @@ impl StatsRecorder {
         }
     }
 
+    /// Whether raw logits from feeding `token` are needed for `no_speech_prob`.
+    pub(crate) fn needs_raw_logits(&self, token: u32) -> bool {
+        self.no_speech_prob.is_none() && self.specials.as_ref().is_some_and(|sp| sp.sot == token)
+    }
+
     /// `token` was fed to the decoder and gave `raw`, nothing suppressed yet.
     /// Only records the first `<|startoftranscript|>` position.
     pub(crate) fn fed(&mut self, token: u32, raw: &[f32]) {
@@ -304,5 +309,22 @@ mod tests {
             check(&[m], false);
         }
         assert!(!single_timestamp_ending(&[50364, 100, 50414], 32_768));
+    }
+
+    #[test]
+    fn test_stats_recorder_needs_raw_logits_only_for_first_sot() {
+        let mut rec = StatsRecorder::new(51865);
+        let sp = SpecialTokens::for_vocab_size(51865);
+        assert!(rec.needs_raw_logits(sp.sot));
+        assert!(!rec.needs_raw_logits(sp.transcribe));
+        assert!(!rec.needs_raw_logits(sp.no_timestamps));
+        rec.fed(sp.sot, &peak_vocab(51865, sp.no_speech, 10.0));
+        assert!(!rec.needs_raw_logits(sp.sot));
+        assert!(!rec.needs_raw_logits(sp.transcribe));
+
+        // Moonshine (no Whisper special tokens) never needs raw logits
+        let moon = StatsRecorder::new(32768);
+        assert!(!moon.needs_raw_logits(1));
+        assert!(!moon.needs_raw_logits(sp.sot));
     }
 }
