@@ -46,10 +46,12 @@ pub(crate) mod transcribe_options;
 mod translate_bench_tests;
 
 pub use align_cmd::AlignArgs;
-pub use args::{Args, Command};
+pub use args::{Args, Command, TranscriptAction, TranscriptArgs};
 pub use audio_comply::{AudioAction, AudioArgs, AudioComplyArgs};
 pub use audio_score::AudioScoreArgs;
-pub use commands::{run, CliError, CliResult};
+pub use commands::{
+    run, uniform_exit_code, CliError, CliResult, EXIT_BROKEN, EXIT_FAIL, EXIT_NO_VERDICT, EXIT_PASS,
+};
 pub use output::OutputFormat;
 pub use parity::{
     calculate_wer, ParityBenchmark, ParityConfig, ParityError, ParityResult, ParityTest,

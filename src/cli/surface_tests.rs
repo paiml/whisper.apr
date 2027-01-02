@@ -202,3 +202,211 @@ fn surface_cli_parses_format_and_global_json_alias() {
     assert!(human_res.success);
     assert!(human_res.message.contains("whisper-apr surface"));
 }
+
+#[test]
+fn ug_s5_format_flag_and_json_alias_across_verdict_commands() {
+    let diag = Args::try_parse_from(["whisper-apr", "diagnose", "--format", "json"])
+        .expect("diagnose --format json");
+    assert!(matches!(
+        diag.command,
+        Command::Diagnose(ref d) if d.format == SurfaceFormat::Json
+    ));
+
+    let parity = Args::try_parse_from([
+        "whisper-apr",
+        "parity",
+        "-f",
+        "sample.wav",
+        "--format",
+        "json",
+    ])
+    .expect("parity --format json");
+    assert!(matches!(
+        parity.command,
+        Command::Parity(ref p) if p.format == SurfaceFormat::Json
+    ));
+
+    let validate = Args::try_parse_from(["whisper-apr", "validate", "m.apr", "--format", "human"])
+        .expect("validate --format human");
+    assert!(matches!(
+        validate.command,
+        Command::Validate(ref v) if v.format == crate::cli::args::ValidateOutputFormat::Text
+    ));
+
+    let tscore = Args::try_parse_from([
+        "whisper-apr",
+        "transcript",
+        "score",
+        "-f",
+        "a.srt",
+        "--format",
+        "json",
+    ])
+    .expect("transcript score --format json");
+    assert!(matches!(
+        tscore.command,
+        Command::Transcript(ref t)
+            if matches!(t.action, crate::cli::args::TranscriptAction::Score(ref s) if s.format == SurfaceFormat::Json)
+    ));
+}
+
+#[test]
+fn ug_s6_alias_notices_and_surface_metadata() {
+    let score_notice = alias_notice_line("score").expect("score alias notice");
+    assert!(score_notice.contains("whisper-apr transcript score"));
+    assert!(score_notice.contains(ALIAS_SUNSET_DATE));
+
+    for (alias, canonical) in [
+        ("server", "whisper-apr serve"),
+        ("folder", "whisper-apr transcribe-folder"),
+        ("bench", "whisper-apr benchmark"),
+        ("doctor", "whisper-apr diagnose"),
+    ] {
+        let notice = detect_clap_alias_notice(&["whisper-apr", "--json", alias])
+            .unwrap_or_else(|| panic!("expected clap alias notice for {alias}"));
+        assert!(notice.contains(canonical), "got: {notice}");
+        assert!(notice.contains(ALIAS_SUNSET_DATE), "got: {notice}");
+    }
+
+    // `score` notice is emitted in `run()`, so clap pre-check must not double-emit it.
+    assert!(detect_clap_alias_notice(&["whisper-apr", "score", "-f", "a.srt"]).is_none());
+    assert!(detect_clap_alias_notice(&["whisper-apr", "transcript", "score"]).is_none());
+    assert!(detect_clap_alias_notice(&["whisper-apr", "--trace", "t.json", "doctor"]).is_some());
+
+    let report = build_surface_report().expect("build surface report");
+    let score_cmd = report
+        .commands
+        .iter()
+        .find(|c| c.path == ["score"])
+        .expect("score alias command in surface");
+    assert_eq!(
+        score_cmd.alias_of.as_deref(),
+        Some("whisper-apr transcript score")
+    );
+    assert_eq!(score_cmd.alias_until.as_deref(), Some(ALIAS_SUNSET_DATE));
+
+    let transcript_score = report
+        .commands
+        .iter()
+        .find(|c| c.path == ["transcript", "score"])
+        .expect("transcript score command in surface");
+    assert!(transcript_score.aliases.iter().any(|a| a == "score"));
+    assert!(transcript_score.alias_of.is_none());
+}
+
+#[test]
+fn ug_s6_no_rule_bypass_flags_and_falsification() {
+    let report = build_surface_report().expect("build surface report");
+    verify_no_rule_bypass_flags(&report)
+        .expect("live CLI must expose zero rule-bypass flags on comply, score, or act verbs");
+
+    // Falsification: planting --no-comply or --skip-rule on protected commands must fail closed.
+    for target_path in [
+        vec!["audio", "comply"],
+        vec!["audio", "score"],
+        vec!["transcript", "score"],
+        vec!["transcribe"],
+    ] {
+        let mut planted = report.clone();
+        let cmd = planted
+            .commands
+            .iter_mut()
+            .find(|c| {
+                c.path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(target_path.iter().copied())
+            })
+            .expect("protected command exists");
+        cmd.flags.push(SurfaceFlag {
+            id: "no_comply".to_string(),
+            short: None,
+            long: Some("--no-comply".to_string()),
+            positional: false,
+            required: false,
+            takes_value: false,
+            default_values: Vec::new(),
+            possible_values: Vec::new(),
+            help: "planted bypass".to_string(),
+        });
+        let err = verify_no_rule_bypass_flags(&planted)
+            .expect_err("planted --no-comply must fail UG-S6 guard");
+        assert!(
+            err.to_string().contains("--no-comply"),
+            "error should name planted flag: {err}"
+        );
+    }
+}
+
+#[test]
+fn ug_s7_reserved_score_moved_under_noun_and_verdicts_classified() {
+    let report = build_surface_report().expect("build surface report");
+    let find_intent = |path: &[&str]| {
+        report
+            .commands
+            .iter()
+            .find(|c| c.path.iter().map(String::as_str).eq(path.iter().copied()))
+            .map(|c| c.intent)
+            .unwrap_or_else(|| panic!("missing command {path:?}"))
+    };
+
+    assert_eq!(find_intent(&["transcript", "score"]), VerbIntent::Observe);
+    assert_eq!(find_intent(&["validate"]), VerbIntent::Ask);
+    assert_eq!(find_intent(&["selftest"]), VerbIntent::Ask);
+    assert_eq!(find_intent(&["diagnose"]), VerbIntent::Ask);
+    assert_eq!(find_intent(&["test"]), VerbIntent::Observe);
+    assert_eq!(find_intent(&["parity"]), VerbIntent::Observe);
+
+    // `model` is a noun with child verbs, never a leaf verb.
+    assert!(
+        !report.commands.iter().any(|c| c.path == ["model"]),
+        "model must be a noun, not a leaf verb"
+    );
+    assert!(
+        report
+            .commands
+            .iter()
+            .filter(|c| c.path.first().map(String::as_str) == Some("model"))
+            .count()
+            >= 5,
+        "model noun must expose its child verbs"
+    );
+
+    // Dispatch parity: `transcript score` and `score` produce identical results on an SRT fixture.
+    let tmp = std::env::temp_dir().join(format!("whisper-ug-s7-{}.srt", std::process::id()));
+    std::fs::write(
+        &tmp,
+        "1\n00:00:00,000 --> 00:00:02,000\nHello world from whisper apr.\n",
+    )
+    .expect("write temp srt");
+    let tmp_str = tmp.to_string_lossy().into_owned();
+
+    let noun_args = Args::try_parse_from([
+        "whisper-apr",
+        "--quiet",
+        "transcript",
+        "score",
+        "-f",
+        &tmp_str,
+        "--format",
+        "json",
+    ])
+    .expect("parse transcript score");
+    let alias_args = Args::try_parse_from([
+        "whisper-apr",
+        "--quiet",
+        "score",
+        "-f",
+        &tmp_str,
+        "--format",
+        "json",
+    ])
+    .expect("parse score alias");
+
+    let noun_res = crate::cli::run(noun_args).expect("run transcript score");
+    let alias_res = crate::cli::run(alias_args).expect("run score alias");
+    let _ = std::fs::remove_file(&tmp);
+
+    assert_eq!(noun_res.success, alias_res.success);
+    assert_eq!(noun_res.message, alias_res.message);
+}

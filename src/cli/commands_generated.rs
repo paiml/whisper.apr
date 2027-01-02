@@ -169,6 +169,57 @@ impl CommandResult {
     }
 }
 
+/// Uniform grammar exit code: pass (`0`, #161 UG-S5).
+pub const EXIT_PASS: u8 = 0;
+/// Uniform grammar exit code: fail (`1`, #161 UG-S5).
+pub const EXIT_FAIL: u8 = 1;
+/// Uniform grammar exit code: no verdict / bad usage / not measured (`2`, #161 UG-S5).
+pub const EXIT_NO_VERDICT: u8 = 2;
+/// Uniform grammar exit code: contract or tool broken (`3`, #161 UG-S5).
+pub const EXIT_BROKEN: u8 = 3;
+
+/// Map any CLI execution result to the uniform grammar exit code (`0`/`1`/`2`/`3`, #161 UG-S5).
+#[must_use]
+pub fn uniform_exit_code(is_align: bool, result: &CliResult<CommandResult>) -> u8 {
+    if is_align {
+        return crate::cli::align_cmd::align_exit_code(result);
+    }
+    match result {
+        Ok(res) => res
+            .exit_code
+            .unwrap_or(if res.success { EXIT_PASS } else { EXIT_FAIL }),
+        Err(CliError::ComplianceFailed { exit_code, .. }) => *exit_code,
+        Err(CliError::InvalidArgument(_)) => EXIT_NO_VERDICT,
+        Err(CliError::NotImplemented(_)) => EXIT_BROKEN,
+        Err(_) => EXIT_FAIL,
+    }
+}
+
+fn dispatch_score(s: &ScoreArgs, global: &Args) -> CliResult<CommandResult> {
+    let effective_global;
+    let g = if s.format == crate::cli::surface::SurfaceFormat::Json && !global.json {
+        let mut cloned = global.clone();
+        cloned.json = true;
+        effective_global = cloned;
+        &effective_global
+    } else {
+        global
+    };
+    if s.expect_silent {
+        crate::cli::scoreboard::run_expect_silent(s, g)
+    } else if s.set.is_some() {
+        crate::cli::scoreboard::run_set(s, g)
+    } else if s.reference.is_some() {
+        crate::cli::scoreboard::run_reference(s, g)
+    } else if s.reference_kind.is_some() {
+        Err(CliError::InvalidArgument(
+            "--reference-kind needs --reference or --set".into(),
+        ))
+    } else {
+        run_score(s.clone(), g)
+    }
+}
+
 /// Run CLI with parsed arguments
 ///
 /// This is the main entry point called by the binary.
@@ -196,15 +247,15 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Export(e) => run_export(e.clone(), &args),
         Command::Apr(a) => crate::cli::apr_commands::run_apr(a, &args),
         Command::Selftest(s) => run_selftest(s.clone(), &args),
-        Command::Score(s) if s.expect_silent => crate::cli::scoreboard::run_expect_silent(s, &args),
-        Command::Score(s) if s.set.is_some() => crate::cli::scoreboard::run_set(s, &args),
-        Command::Score(s) if s.reference.is_some() => {
-            crate::cli::scoreboard::run_reference(s, &args)
+        Command::Score(s) => {
+            if let Some(notice) = crate::cli::surface::alias_notice_line("score") {
+                eprintln!("{notice}");
+            }
+            dispatch_score(s, &args)
         }
-        Command::Score(s) if s.reference_kind.is_some() => Err(CliError::InvalidArgument(
-            "--reference-kind needs --reference or --set".into(),
-        )),
-        Command::Score(s) => run_score(s.clone(), &args),
+        Command::Transcript(t) => match &t.action {
+            crate::cli::args::TranscriptAction::Score(s) => dispatch_score(s, &args),
+        },
         Command::Align(a) => crate::cli::align_cmd::run_align(a, &args),
         Command::Surface(s) => crate::cli::surface::run_surface(s, &args),
         Command::Audio(a) => crate::cli::audio_comply::run_audio(a, &args),
@@ -2798,6 +2849,7 @@ pub fn run_selftest(args: SelftestArgs, global: &Args) -> CliResult<CommandResul
         model: None,
         tokenizer_only: true,
         json: false,
+        format: crate::cli::surface::SurfaceFormat::Human,
         full: false,
     };
     let p1 = report_selftest_phase(run_diagnose(diag_args, global), 1, quiet);
@@ -3973,10 +4025,11 @@ fn display_parity_result(
     apr_text: &str,
     parity_result: &crate::cli::parity::ParityResult,
 ) {
-    if args.json {
+    let use_json =
+        args.json || global.json || args.format == crate::cli::surface::SurfaceFormat::Json;
+    if use_json {
         let json = serde_json::json!({
             "input": args.input.display().to_string(),
-            "whisper_cpp_output": cpp_text.trim(),
             "whisper_apr_output": apr_text.trim(),
             "parity": parity_result.is_pass(),
             "wer": match parity_result {
@@ -4138,16 +4191,18 @@ pub fn run_command(args: CommandArgs, global: &Args) -> CliResult<CommandResult>
 pub fn run_diagnose(args: DiagnoseArgs, global: &Args) -> CliResult<CommandResult> {
     use crate::tokenizer::special_tokens::{self, SpecialTokens};
 
-    let mut dc = DiagnosticCollector::new(global.quiet, args.json);
+    let use_json =
+        args.json || global.json || args.format == crate::cli::surface::SurfaceFormat::Json;
+    let mut dc = DiagnosticCollector::new(global.quiet, use_json);
 
-    if !global.quiet && !args.json {
+    if !global.quiet && !use_json {
         println!("═══════════════════════════════════════════════════════════════════");
         println!("                    whisper-apr Self-Diagnostic                     ");
         println!("═══════════════════════════════════════════════════════════════════\n");
     }
 
     // Section 1: Tokenizer Configuration Checks
-    if !global.quiet && !args.json {
+    if !global.quiet && !use_json {
         println!("1. Tokenizer Configuration");
         println!("───────────────────────────────────────────────────────────────────");
     }
@@ -4218,7 +4273,7 @@ pub fn run_diagnose(args: DiagnoseArgs, global: &Args) -> CliResult<CommandResul
 
     // Section 2: Model-specific checks (if model provided)
     if let Some(model_path) = &args.model {
-        if !global.quiet && !args.json {
+        if !global.quiet && !use_json {
             println!("\n2. Model Configuration");
             println!("───────────────────────────────────────────────────────────────────");
         }
@@ -4227,7 +4282,7 @@ pub fn run_diagnose(args: DiagnoseArgs, global: &Args) -> CliResult<CommandResul
     }
 
     // Section 3: Known Issues (informational)
-    if !args.tokenizer_only && !global.quiet && !args.json {
+    if !args.tokenizer_only && !global.quiet && !use_json {
         println!("\n3. Known Issues Status");
         println!("───────────────────────────────────────────────────────────────────");
         println!("  ✓ EOT-001: EOT token off-by-one - FIXED (2025-12-20)");
@@ -4239,7 +4294,7 @@ pub fn run_diagnose(args: DiagnoseArgs, global: &Args) -> CliResult<CommandResul
     }
 
     // Summary
-    format_diagnose_summary(&dc, &args)
+    format_diagnose_summary(&dc, use_json)
 }
 
 /// Run model file diagnostics
@@ -4308,14 +4363,11 @@ fn diagnose_model_file(
 }
 
 /// Format diagnose summary as JSON or text
-fn format_diagnose_summary(
-    dc: &DiagnosticCollector,
-    args: &DiagnoseArgs,
-) -> CliResult<CommandResult> {
+fn format_diagnose_summary(dc: &DiagnosticCollector, use_json: bool) -> CliResult<CommandResult> {
     let passed_count = dc.checks.iter().filter(|c| c.passed).count();
     let total_count = dc.checks.len();
 
-    if args.json {
+    if use_json {
         let json = serde_json::json!({
             "passed": dc.all_passed,
             "checks_passed": passed_count,

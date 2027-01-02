@@ -186,8 +186,11 @@ pub enum Command {
     /// Run self-test (diagnose + backend test + optional transcription)
     Selftest(SelftestArgs),
 
-    /// Score SRT transcript quality (word count, vocabulary, timing)
+    /// [Alias until 2027-01-31 -> transcript score] Score SRT transcript quality (word count, vocabulary, timing)
     Score(ScoreArgs),
+
+    /// Transcript analysis and scoring commands (uniform grammar #161)
+    Transcript(TranscriptArgs),
 
     /// Force-align known reference text against audio with whole-sample timestamps (#236)
     Align(crate::cli::align_cmd::AlignArgs),
@@ -789,9 +792,13 @@ pub struct ParityArgs {
     #[arg(long = "timestamp-tolerance", default_value = "50")]
     pub timestamp_tolerance_ms: u32,
 
-    /// Output comparison report as JSON
+    /// Output comparison report as JSON (alias for `--format json`)
     #[arg(long)]
     pub json: bool,
+
+    /// Output format (`human` or `json`)
+    #[arg(long, value_enum, default_value_t = crate::cli::surface::SurfaceFormat::Human)]
+    pub format: crate::cli::surface::SurfaceFormat,
 
     /// Include HuggingFace Transformers comparison
     #[arg(long = "include-hf")]
@@ -1220,11 +1227,27 @@ pub struct ValidateArgs {
 pub enum ValidateOutputFormat {
     /// Human-readable text
     #[default]
+    #[value(alias = "human")]
     Text,
     /// JSON format
     Json,
     /// Markdown format
     Markdown,
+}
+
+/// Arguments for the `transcript` noun (`whisper-apr transcript <verb>`, uniform grammar #161)
+#[derive(Parser, Debug, Clone)]
+pub struct TranscriptArgs {
+    /// Transcript verb to execute (`score`)
+    #[command(subcommand)]
+    pub action: TranscriptAction,
+}
+
+/// Supported verbs under `whisper-apr transcript`
+#[derive(Subcommand, Debug, Clone)]
+pub enum TranscriptAction {
+    /// Score SRT transcript quality (word count, vocabulary, timing)
+    Score(ScoreArgs),
 }
 
 /// Arguments for score command (SRT transcript quality scoring)
@@ -1332,6 +1355,10 @@ pub struct ScoreArgs {
     /// Language code for `--set` live transcription (default: en; use "auto" to auto-detect)
     #[arg(long, requires = "score_engine")]
     pub language: Option<String>,
+
+    /// Output format (`human` or `json`; `--json` remains as an alias)
+    #[arg(long, value_enum, default_value_t = crate::cli::surface::SurfaceFormat::Human)]
+    pub format: crate::cli::surface::SurfaceFormat,
 }
 
 /// Arguments for diagnose command
@@ -1348,9 +1375,13 @@ pub struct DiagnoseArgs {
     #[arg(long)]
     pub tokenizer_only: bool,
 
-    /// Output as JSON
+    /// Output as JSON (alias for `--format json`)
     #[arg(long)]
     pub json: bool,
+
+    /// Output format (`human` or `json`)
+    #[arg(long, value_enum, default_value_t = crate::cli::surface::SurfaceFormat::Human)]
+    pub format: crate::cli::surface::SurfaceFormat,
 
     /// Run all checks including slow ones
     #[arg(long)]

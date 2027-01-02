@@ -16,15 +16,7 @@ use whisper_apr::cli::commands::CommandResult;
 use whisper_apr::cli::{run, Args, CliResult, Command};
 
 fn command_exit_code(is_align: bool, result: &CliResult<CommandResult>) -> u8 {
-    if is_align {
-        whisper_apr::cli::align_cmd::align_exit_code(result)
-    } else {
-        match result {
-            Ok(res) => res.exit_code.unwrap_or(u8::from(!res.success)),
-            Err(whisper_apr::cli::CliError::ComplianceFailed { exit_code, .. }) => *exit_code,
-            Err(_) => 1,
-        }
-    }
+    whisper_apr::cli::uniform_exit_code(is_align, result)
 }
 
 #[allow(clippy::disallowed_methods)] // process::exit is appropriate in main()
@@ -38,7 +30,11 @@ fn main() {
     init_tracing();
 
     // Parse arguments
-    let args = Args::parse();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let args = Args::parse_from(&raw_args);
+    if let Some(notice) = whisper_apr::cli::surface::detect_clap_alias_notice(&raw_args) {
+        eprintln!("{notice}");
+    }
     let is_align = matches!(args.command, Command::Align(_));
 
     // Run CLI and handle errors with Jidoka principle
@@ -79,20 +75,34 @@ mod tests {
     }
 
     #[test]
-    fn command_exit_code_non_align_maps_0_1() {
+    fn command_exit_code_uniform_grammar_maps_0_1_2_3() {
         let ok: CliResult<CommandResult> = Ok(CommandResult::success("ok"));
         let fail: CliResult<CommandResult> = Ok(CommandResult::failure("fail"));
-        let err: CliResult<CommandResult> = Err(CliError::InvalidArgument("bad".into()));
+        let not_found: CliResult<CommandResult> = Err(CliError::FileNotFound("missing.wav".into()));
+        let invalid: CliResult<CommandResult> = Err(CliError::InvalidArgument("bad".into()));
+        let broken: CliResult<CommandResult> = Err(CliError::NotImplemented("stub".into()));
         assert_eq!(command_exit_code(false, &ok), 0);
         assert_eq!(command_exit_code(false, &fail), 1);
-        assert_eq!(command_exit_code(false, &err), 1);
+        assert_eq!(command_exit_code(false, &not_found), 1);
+        assert_eq!(command_exit_code(false, &invalid), 2);
+        assert_eq!(command_exit_code(false, &broken), 3);
     }
 
     #[test]
-    fn clap_parse_error_for_align_uses_exit_code_2() {
-        let err = Args::try_parse_from(["whisper-apr", "align", "--unknown-flag"])
-            .expect_err("unknown flag must fail clap parsing");
-        assert_eq!(err.exit_code(), 2);
+    fn unknown_flag_exits_2_across_uniform_grammar_commands() {
+        let cases: &[&[&str]] = &[
+            &["whisper-apr", "--unknown-flag"],
+            &["whisper-apr", "align", "--unknown-flag"],
+            &["whisper-apr", "audio", "comply", "--unknown-flag"],
+            &["whisper-apr", "audio", "score", "--unknown-flag"],
+            &["whisper-apr", "surface", "--unknown-flag"],
+            &["whisper-apr", "transcribe", "--unknown-flag"],
+            &["whisper-apr", "transcript", "score", "--unknown-flag"],
+        ];
+        for argv in cases {
+            let err = Args::try_parse_from(*argv).expect_err("unknown flag must fail clap parsing");
+            assert_eq!(err.exit_code(), 2, "expected exit code 2 for {argv:?}");
+        }
     }
 
     #[test]
