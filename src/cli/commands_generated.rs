@@ -76,6 +76,15 @@ pub enum CliError {
     /// Write error
     #[error("Write error: {0}")]
     WriteError(String),
+
+    /// Pre-act compliance check failed (#161 UG-S4)
+    #[error("{report}")]
+    ComplianceFailed {
+        /// Uniform grammar exit code (`1`, `2`, or `3`).
+        exit_code: u8,
+        /// Rendered `paiml-comply/v1` human or JSON report.
+        report: String,
+    },
 }
 
 /// CLI result type
@@ -758,6 +767,15 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
     let use_gpu = resolve_gpu_backend(args.gpu, global)?;
 
     setup_thread_pool(args.threads, use_gpu, global)?;
+
+    // Pre-act uniform grammar compliance gate (#161 UG-S4): refuses unless comply exits 0
+    let comply_args = crate::cli::audio_comply::comply_args_for_transcribe(&args, use_gpu, global);
+    crate::cli::audio_comply::enforce_audio_comply_with_range(
+        &comply_args,
+        global,
+        args.offset_t,
+        args.duration,
+    )?;
 
     // Validate input file exists
     if !args.input.exists() {
@@ -1769,6 +1787,13 @@ pub fn run_batch(args: BatchArgs, global: &Args) -> CliResult<CommandResult> {
         eprintln!("[INFO] Discovered {} audio files", files.len());
     }
 
+    // Pre-act uniform grammar compliance gate (#161 UG-S4): refuses unless every input complies
+    for (input_path, _) in &files {
+        let comply_args =
+            crate::cli::audio_comply::comply_args_for_batch_entry(input_path, &args, global);
+        crate::cli::audio_comply::enforce_audio_comply(&comply_args, global)?;
+    }
+
     let mut processed = 0;
     let mut skipped = 0;
     let mut failed = 0;
@@ -1872,6 +1897,19 @@ pub fn run_transcribe_folder(
     global: &Args,
 ) -> CliResult<CommandResult> {
     reject_unread_folder_options(&args)?;
+
+    // Configure thread pool
+    let thread_count = configure_thread_pool(args.threads)
+        .map_err(|e| CliError::InvalidArgument(format!("Failed to configure threads: {e}")))?;
+
+    if global.verbose {
+        eprintln!("[INFO] Using {thread_count} thread(s) for inference");
+    }
+
+    // Pre-act uniform grammar compliance gate (#161 UG-S4): refuses unless comply exits 0
+    let comply_args = crate::cli::audio_comply::comply_args_for_folder(&args, global);
+    crate::cli::audio_comply::enforce_audio_comply(&comply_args, global)?;
+
     // Validate input directory exists
     if !args.input_dir.exists() {
         return Err(CliError::FileNotFound(args.input_dir.display().to_string()));
@@ -1881,14 +1919,6 @@ pub fn run_transcribe_folder(
             "{} is not a directory",
             args.input_dir.display()
         )));
-    }
-
-    // Configure thread pool
-    let thread_count = configure_thread_pool(args.threads)
-        .map_err(|e| CliError::InvalidArgument(format!("Failed to configure threads: {e}")))?;
-
-    if global.verbose {
-        eprintln!("[INFO] Using {thread_count} thread(s) for inference");
     }
 
     // Discover audio files (sorted for determinism per spec §1.3 #3)
@@ -5109,8 +5139,14 @@ mod tests {
         let result = run_transcribe(args, &global);
         assert!(result.is_err());
         match result {
-            Err(CliError::FileNotFound(_)) => {}
-            _ => panic!("Expected FileNotFound error"),
+            Err(CliError::ComplianceFailed { exit_code, report }) => {
+                assert_eq!(exit_code, 1);
+                assert!(
+                    report.contains("audio_input") && report.contains("nonexistent.wav"),
+                    "expected audio_input violation naming nonexistent.wav, got: {report}"
+                );
+            }
+            _ => panic!("Expected ComplianceFailed error from pre-act comply gate"),
         }
     }
 
