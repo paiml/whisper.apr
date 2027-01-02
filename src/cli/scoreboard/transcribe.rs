@@ -246,7 +246,7 @@ pub(super) fn cpu_backend_name() -> &'static str {
 enum LoadedEngine {
     Cpu(Box<WhisperApr>),
     #[cfg(feature = "realizar-gpu")]
-    Cuda(Box<crate::WhisperCuda>),
+    Cuda(Box<crate::cuda::WhisperCuda>),
 }
 
 /// Live `whisper-apr` transcriber for `score --set --model`.
