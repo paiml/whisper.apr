@@ -24,15 +24,12 @@ Models are converted from official OpenAI Whisper weights:
 ### Conversion Process
 
 ```bash
-# Download and convert official weights
-cargo run --release --bin whisper-apr-cli -- convert \
-  --model tiny \
-  --output models/whisper-tiny.apr
+# Download and convert official weights (requires --features converter)
+cargo run --release --bin whisper-convert --features converter -- \
+  tiny -o models/whisper-tiny.apr
 
-# Verify conversion
-cargo run --release --bin whisper-apr-cli -- verify \
-  --model models/whisper-tiny.apr \
-  --reference-output test_data/whisper_cpp_output.txt
+# Validate the converted .apr artifact
+whisper-apr validate models/whisper-tiny.apr
 ```
 
 ### Deterministic Inference
@@ -69,8 +66,8 @@ For beam search, the search order is deterministic given the same input.
 Models are validated against ground truth:
 
 ```bash
-# Run ground truth tests
-cargo test ground_truth
+# Run ground truth tests (requires local model files)
+cargo test --test ground_truth_tests --features integration-tests -- --ignored
 
 # Expected output for test-speech-1.5s.wav:
 # "The birds can use"

@@ -2903,54 +2903,64 @@ fn run_model_list(global: &Args) -> CliResult<CommandResult> {
     Ok(CommandResult::success("Listed models"))
 }
 
-/// Download a model from HuggingFace
+/// Download a model from HuggingFace and convert it into a validated `.apr` in the cache.
 fn run_model_download(
     model: crate::cli::args::ModelSize,
     global: &Args,
 ) -> CliResult<CommandResult> {
-    use crate::model::download::find_model;
-
-    let model_name = match model {
-        crate::cli::args::ModelSize::Tiny => "whisper-tiny",
-        crate::cli::args::ModelSize::Base => "whisper-base",
-        crate::cli::args::ModelSize::Small => "whisper-small",
-        crate::cli::args::ModelSize::Medium => "whisper-medium",
-        crate::cli::args::ModelSize::Large => "whisper-large",
-        crate::cli::args::ModelSize::LargeV3Turbo => "whisper-large-v3-turbo",
-        crate::cli::args::ModelSize::MoonshineTiny => "moonshine-tiny",
-        crate::cli::args::ModelSize::MoonshineBase => "moonshine-base",
+    let (model_name, size_cli) = match model {
+        crate::cli::args::ModelSize::Tiny => ("whisper-tiny", "tiny"),
+        crate::cli::args::ModelSize::Base => ("whisper-base", "base"),
+        crate::cli::args::ModelSize::Small => ("whisper-small", "small"),
+        crate::cli::args::ModelSize::Medium => ("whisper-medium", "medium"),
+        crate::cli::args::ModelSize::Large => ("whisper-large", "large"),
+        crate::cli::args::ModelSize::LargeV3Turbo => ("whisper-large-v3-turbo", "large-v3-turbo"),
+        crate::cli::args::ModelSize::MoonshineTiny => ("moonshine-tiny", "moonshine-tiny"),
+        crate::cli::args::ModelSize::MoonshineBase => ("moonshine-base", "moonshine-base"),
     };
 
-    let model_info = find_model(model_name)
-        .ok_or_else(|| CliError::InvalidArgument(format!("Unknown model: {model_name}")))?;
-
-    if !global.quiet {
-        println!("Downloading {} from HuggingFace...", model_info.name);
-        println!("  Repository: {}", model_info.repo_id);
-        println!("  Parameters: {}", model_info.params);
-        println!("  Size (fp16): {}", model_info.size_fp16);
-    }
-
-    let downloader = crate::model::download::ModelDownloader::new()
-        .map_err(|e| CliError::InvalidArgument(format!("Failed to initialize downloader: {e}")))?;
-
-    let paths = downloader
-        .download_safetensors(model_info)
-        .map_err(|e| CliError::InvalidArgument(format!("Download failed: {e}")))?;
-
-    if !global.quiet {
-        println!("\nDownloaded {} file(s):", paths.len());
-        for path in &paths {
-            println!("  {}", path.display());
+    #[cfg(feature = "converter")]
+    {
+        let _ = size_cli;
+        if !global.quiet {
+            if let Some(info) = crate::model::download::find_model(model_name) {
+                println!("Downloading {} from HuggingFace...", info.name);
+                println!("  Repository: {}", info.repo_id);
+                println!("  Parameters: {}", info.params);
+                println!("  Size (fp16): {}", info.size_fp16);
+            } else {
+                println!("Downloading {model_name} from HuggingFace...");
+            }
         }
-        println!("\nCache directory: {}", downloader.cache_dir().display());
+
+        let apr_path = crate::cli::model_loader::download_model(model, global.verbose)
+            .map_err(|e| CliError::InvalidArgument(format!("Download failed: {e}")))?;
+
+        if !global.quiet {
+            println!("\nSaved: {}", apr_path.display());
+            println!(
+                "Cache directory: {}",
+                crate::cli::model_loader::get_cache_dir().display()
+            );
+        }
+
+        Ok(CommandResult::success(format!(
+            "Downloaded and converted {model_name} to {}",
+            apr_path.display()
+        )))
     }
 
-    Ok(CommandResult::success(format!(
-        "Downloaded {} ({} files)",
-        model_info.name,
-        paths.len()
-    )))
+    #[cfg(not(feature = "converter"))]
+    {
+        let _ = global;
+        Err(CliError::InvalidArgument(format!(
+            "model download for {model_name} requires the 'converter' feature to produce a \
+             loadable .apr file (otherwise only raw .safetensors would be fetched without \
+             vocab/mel). Reinstall with `cargo install whisper-apr --features converter`, or \
+             run `cargo run --release --bin whisper-convert --features converter -- {size_cli} \
+             -o <out.apr>`."
+        )))
+    }
 }
 
 /// Refusal text for a Whisper safetensors input (#113). Both conversion commands write an LFM2
@@ -4572,6 +4582,12 @@ pub fn run_convert(args: ConvertArgs, global: &Args) -> CliResult<CommandResult>
         println!("Quantization: {}", args.quantize);
     }
 
+    if args.family == ModelFamilyArg::Whisper {
+        return Err(CliError::InvalidArgument(
+            WHISPER_CONVERTER_REFUSAL.to_string(),
+        ));
+    }
+
     refuse_whisper_input(&args.input)?;
 
     // Dry run mode
@@ -4586,7 +4602,11 @@ pub fn run_convert(args: ConvertArgs, global: &Args) -> CliResult<CommandResult>
     let config = match args.family {
         ModelFamilyArg::Lfm2 => Lfm2Config::lfm2_2_6b(),
         ModelFamilyArg::Llama => Lfm2Config::llama2_7b(),
-        ModelFamilyArg::Whisper => Lfm2Config::whisper_small(),
+        ModelFamilyArg::Whisper => {
+            return Err(CliError::InvalidArgument(
+                WHISPER_CONVERTER_REFUSAL.to_string(),
+            ));
+        }
     };
 
     // Determine quantization config
@@ -5421,6 +5441,71 @@ mod tests {
             !matches!(result, Err(CliError::NotImplemented(_))),
             "Download should be implemented"
         );
+    }
+
+    #[cfg(not(feature = "converter"))]
+    #[test]
+    fn model_download_without_converter_feature_fails_closed_naming_converter() {
+        let args = ModelArgs {
+            action: ModelAction::Download {
+                model: ModelSize::Base,
+            },
+        };
+        let global = Args {
+            command: Command::Tui,
+            verbose: false,
+            quiet: true,
+            json: false,
+            trace: None,
+            no_color: false,
+        };
+
+        let err = run_model(args, &global).expect_err("must fail closed without converter");
+        match err {
+            CliError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains("converter") && msg.contains("whisper-convert"),
+                    "expected converter guidance, got: {msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn convert_family_whisper_refuses_even_non_whisper_input_and_dry_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("dummy.safetensors");
+        std::fs::write(&input, b"not-a-whisper-safetensors").expect("write dummy");
+        let output = dir.path().join("out.apr");
+        let global = Args {
+            command: Command::Tui,
+            verbose: false,
+            quiet: true,
+            json: false,
+            trace: None,
+            no_color: false,
+        };
+
+        for dry_run in [false, true] {
+            let args = ConvertArgs {
+                input: input.clone(),
+                output: output.clone(),
+                family: ModelFamilyArg::Whisper,
+                quantize: QuantizeMethodArg::F32,
+                group_size: 32,
+                verbose: false,
+                dry_run,
+            };
+            let err = run_convert(args, &global).expect_err(
+                "convert --family whisper must fail closed even on non-whisper/dry-run",
+            );
+            assert!(
+                err.to_string().contains("whisper-convert"),
+                "dry_run={dry_run}: unexpected error: {err}"
+            );
+            assert!(!output.exists(), "must not write output on refusal");
+        }
     }
 
     #[test]
