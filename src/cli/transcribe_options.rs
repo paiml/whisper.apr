@@ -54,10 +54,6 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
         ("--entropy-thold", args.entropy_thold.is_some()),
         ("--logprob-thold", args.logprob_thold.is_some()),
         (
-            "--no-speech-thold with --beam-size",
-            args.beam_size > 0 && args.no_speech_thold.is_some(),
-        ),
-        (
             "--draft-file with --beam-size",
             args.draft_file.is_some() && args.beam_size > 0,
         ),

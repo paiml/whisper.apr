@@ -113,8 +113,9 @@ pub struct TranscribeOptions {
     /// Off by default (#107): the reference decoder applies neither.
     pub repetition_penalty: bool,
     /// No-speech probability above which a window of low average log
-    /// probability is dropped (#187); `None` means 0.6. Greedy and sampling only.
-    /// A Moonshine model has no `<|nospeech|>` token, so the value has no effect there.
+    /// probability is dropped (#187); `None` means 0.6. Works for greedy, sampling,
+    /// and beam search. A Moonshine model has no `<|nospeech|>` token, so the
+    /// value has no effect there.
     pub no_speech_thold: Option<f32>,
     /// Optional prepared script or draft text for lossless greedy verification (`W2X-14`, `#243`).
     /// Active only under `DecodingStrategy::Greedy`; output is guaranteed identical to plain greedy decoding.
@@ -1951,7 +1952,7 @@ impl WhisperApr {
         } = options.strategy
         {
             let mut recorder = recorder.into_inner();
-            let tokens = Self::decode_beam_with_state(
+            let outcome = Self::decode_beam_with_state(
                 model_decoder,
                 audio_features,
                 initial_tokens,
@@ -1964,7 +1965,10 @@ impl WhisperApr {
                 &mut recorder,
                 apply_post_processors,
             )?;
-            return Ok((tokens, recorder.stats(true)));
+            return Ok((
+                outcome.tokens,
+                recorder.stats_with_avg_logprob(outcome.avg_logprob),
+            ));
         }
 
         if matches!(options.strategy, DecodingStrategy::Greedy) {
@@ -2058,7 +2062,7 @@ impl WhisperApr {
         patience: f32,
         recorder: &mut StatsRecorder,
         mut apply_post_processors: P,
-    ) -> WhisperResult<Vec<u32>>
+    ) -> WhisperResult<inference::BeamSearchOutcome>
     where
         P: FnMut(&[u32], &mut [f32]),
     {
@@ -2077,7 +2081,7 @@ impl WhisperApr {
             .with_temperature(temperature)
             .with_patience(patience);
 
-        decoder.decode_with_state(
+        decoder.decode_with_state_outcome(
             initial_state,
             |tokens, state| {
                 if tokens.is_empty() {
@@ -7987,14 +7991,18 @@ mod tests {
             nsp.is_finite() && (0.0..=1.0).contains(&nsp),
             "no_speech_prob must be in [0, 1], got {nsp}"
         );
+        let avg = stats
+            .avg_logprob
+            .expect("beam search must record winning-hypothesis avg_logprob");
         assert!(
-            stats.avg_logprob.is_none(),
-            "beam search avg_logprob remains None per StatsRecorder contract"
+            avg.is_finite() && avg <= 0.0,
+            "beam search avg_logprob must be finite and <= 0.0, got {avg}"
         );
     }
 
-    /// #197 — `BeamSearch { beam_size: 1 }` through `decode_with_state` matches
-    /// `DecodingStrategy::Greedy` token-for-token and produces identical `no_speech_prob`.
+    /// #197 — `BeamSearch { beam_size: 1 }` through `decode_with_state_outcome` matches
+    /// `DecodingStrategy::Greedy` token-for-token and produces identical `no_speech_prob`
+    /// and `avg_logprob`.
     #[test]
     fn test_beam_size_one_matches_greedy_in_decode_features() {
         let (cfg, decoder, audio_features) = make_tiny_nonzero_decoder();
@@ -8047,6 +8055,100 @@ mod tests {
             beam1_stats.no_speech_prob, greedy_stats.no_speech_prob,
             "beam_size=1 and greedy must record identical no_speech_prob"
         );
+        let greedy_avg = greedy_stats.avg_logprob.expect("greedy avg_logprob");
+        let beam1_avg = beam1_stats.avg_logprob.expect("beam1 avg_logprob");
+        assert!(
+            (beam1_avg - greedy_avg).abs() < 1e-4,
+            "beam_size=1 avg_logprob ({beam1_avg}) must match greedy ({greedy_avg})"
+        );
+    }
+
+    /// #197 / #187 — Beam search records both `no_speech_prob` and `avg_logprob`,
+    /// enabling `DecodedWindow::heard` to drop a low-confidence silent window when
+    /// `no_speech_prob > no_speech_thold` and keep it when the threshold is raised.
+    #[test]
+    fn test_beam_search_silence_gate_applies_no_speech_thold() {
+        let (cfg, decoder, audio_features) = make_tiny_nonzero_decoder();
+        let init = [
+            tokenizer::special_tokens::SOT,
+            tokenizer::special_tokens::LANG_BASE,
+            tokenizer::special_tokens::TRANSCRIBE,
+        ];
+        let opts = TranscribeOptions {
+            strategy: DecodingStrategy::BeamSearch {
+                beam_size: 2,
+                temperature: 0.0,
+                patience: 1.0,
+            },
+            ..Default::default()
+        };
+
+        let (_tokens, stats) = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            tokenizer::special_tokens::EOT,
+            |_| None,
+            &audio_features,
+            &init,
+            &opts,
+        )
+        .expect("beam decode_features");
+
+        let nsp = stats.no_speech_prob.expect("beam no_speech_prob");
+        let avg = stats.avg_logprob.expect("beam avg_logprob");
+        assert!(
+            avg < -1.0,
+            "untrained tiny decoder should have low confidence avg_logprob < -1.0, got {avg}"
+        );
+
+        let sample_result = || TranscriptionResult {
+            text: "hallucinated".to_string(),
+            language: "en".to_string(),
+            segments: vec![Segment {
+                start: 0.0,
+                end: 1.0,
+                text: "hallucinated".to_string(),
+                tokens: vec![1, 2],
+                words: Vec::new(),
+            }],
+            profiling: None,
+        };
+
+        // Threshold below measured no_speech_prob drops the window.
+        let low_thold = (nsp * 0.5).max(0.0);
+        let drop_opts = TranscribeOptions {
+            no_speech_thold: Some(low_thold),
+            ..opts.clone()
+        };
+        let (dropped, was_silent) = DecodedWindow {
+            result: sample_result(),
+            stats,
+            single_timestamp_ending: false,
+        }
+        .heard(&drop_opts);
+        assert!(
+            was_silent,
+            "beam window must be dropped when nsp ({nsp}) > thold ({low_thold})"
+        );
+        assert!(dropped.text.is_empty() && dropped.segments.is_empty());
+
+        // Threshold above measured no_speech_prob keeps the window.
+        let high_thold = (nsp + (1.0 - nsp) * 0.5).min(1.0);
+        let keep_opts = TranscribeOptions {
+            no_speech_thold: Some(high_thold),
+            ..opts
+        };
+        let (kept, was_silent_high) = DecodedWindow {
+            result: sample_result(),
+            stats,
+            single_timestamp_ending: false,
+        }
+        .heard(&keep_opts);
+        assert!(
+            !was_silent_high,
+            "beam window must be kept when nsp ({nsp}) <= thold ({high_thold})"
+        );
+        assert_eq!(kept.text, "hallucinated");
     }
 
     /// #198 — For each of the three Whisper vocabularies (51864 English-only,

@@ -27,13 +27,34 @@ mod tests;
 /// A hypothesis paired with its independent per-beam decoder state.
 struct StatefulHypothesis<S> {
     hyp: Hypothesis,
+    /// Cumulative unscaled log probability across generated tokens (matches `StatsRecorder`).
+    unscaled_logprob_sum: f32,
     state: S,
 }
 
 /// Candidate hypothesis referencing its parent beam index before state cloning.
 struct PendingCandidate {
     hyp: Hypothesis,
+    unscaled_logprob_sum: f32,
     parent_idx: usize,
+}
+
+/// Completed hypothesis paired with its cumulative unscaled log probability.
+struct ScoredHypothesis {
+    hyp: Hypothesis,
+    unscaled_logprob_sum: f32,
+}
+
+/// Winning hypothesis tokens and log-probability statistics from beam search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeamSearchOutcome {
+    /// Winning token sequence (including `initial_tokens`).
+    pub tokens: Vec<u32>,
+    /// Cumulative search score of the winning hypothesis (temperature-scaled if `temperature > 0`).
+    pub score: f32,
+    /// Mean unscaled log probability across generated tokens (`tokens[initial_tokens.len()..]`),
+    /// or `None` when no tokens were generated or the sum is non-finite.
+    pub avg_logprob: Option<f32>,
 }
 
 /// A single hypothesis in beam search
@@ -208,20 +229,53 @@ impl BeamSearchDecoder {
         S: Clone,
         F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
     {
-        let completed =
-            self.run_stateful_search(initial_state, step_fn, initial_tokens, eot_token, true)?;
-        completed
-            .into_iter()
-            .next()
-            .map(|h| h.tokens)
-            .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))
+        self.decode_with_state_outcome(initial_state, step_fn, initial_tokens, eot_token)
+            .map(|outcome| outcome.tokens)
     }
 
-    /// Sort hypotheses descending by length-normalized score.
-    fn sort_hypotheses(&self, hypotheses: &mut [Hypothesis]) {
+    /// Run beam search decoding with independent per-hypothesis decoder state and
+    /// return the winning hypothesis together with its mean unscaled log probability.
+    ///
+    /// # Errors
+    /// Returns an error if `step_fn` fails or no valid hypothesis is produced.
+    pub fn decode_with_state_outcome<S, F>(
+        &self,
+        initial_state: S,
+        step_fn: F,
+        initial_tokens: &[u32],
+        eot_token: u32,
+    ) -> WhisperResult<BeamSearchOutcome>
+    where
+        S: Clone,
+        F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
+    {
+        let completed = self.run_stateful_search_scored(
+            initial_state,
+            step_fn,
+            initial_tokens,
+            eot_token,
+            true,
+        )?;
+        let best = completed
+            .into_iter()
+            .next()
+            .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))?;
+        let generated = best.hyp.tokens.len().saturating_sub(initial_tokens.len());
+        let avg_logprob = (generated > 0 && best.unscaled_logprob_sum.is_finite())
+            .then(|| best.unscaled_logprob_sum / generated as f32);
+        Ok(BeamSearchOutcome {
+            tokens: best.hyp.tokens,
+            score: best.hyp.score,
+            avg_logprob,
+        })
+    }
+
+    /// Sort scored hypotheses descending by length-normalized score.
+    fn sort_scored_hypotheses(&self, hypotheses: &mut [ScoredHypothesis]) {
         hypotheses.sort_by(|a, b| {
-            b.normalized_score(self.length_penalty)
-                .partial_cmp(&a.normalized_score(self.length_penalty))
+            b.hyp
+                .normalized_score(self.length_penalty)
+                .partial_cmp(&a.hyp.normalized_score(self.length_penalty))
                 .unwrap_or(core::cmp::Ordering::Equal)
         });
     }
@@ -237,24 +291,26 @@ impl BeamSearchDecoder {
         candidates.truncate(self.beam_size);
     }
 
-    /// Run stateful beam search and return all completed hypotheses sorted best-first.
-    fn run_stateful_search<S, F>(
+    /// Run stateful beam search and return all completed hypotheses with unscaled logprob sums,
+    /// sorted best-first.
+    fn run_stateful_search_scored<S, F>(
         &self,
         initial_state: S,
         mut step_fn: F,
         initial_tokens: &[u32],
         eot_token: u32,
         early_stop: bool,
-    ) -> WhisperResult<Vec<Hypothesis>>
+    ) -> WhisperResult<Vec<ScoredHypothesis>>
     where
         S: Clone,
         F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
     {
         let mut hypotheses = vec![StatefulHypothesis {
             hyp: Hypothesis::new(initial_tokens.to_vec(), 0.0),
+            unscaled_logprob_sum: 0.0,
             state: initial_state,
         }];
-        let mut completed: Vec<Hypothesis> = Vec::new();
+        let mut completed: Vec<ScoredHypothesis> = Vec::new();
 
         while hypotheses
             .iter()
@@ -283,9 +339,12 @@ impl BeamSearchDecoder {
             hypotheses
                 .into_iter()
                 .filter(|entry| !entry.hyp.is_complete)
-                .map(|entry| entry.hyp),
+                .map(|entry| ScoredHypothesis {
+                    hyp: entry.hyp,
+                    unscaled_logprob_sum: entry.unscaled_logprob_sum,
+                }),
         );
-        self.sort_hypotheses(&mut completed);
+        self.sort_scored_hypotheses(&mut completed);
         Ok(completed)
     }
 
@@ -295,7 +354,7 @@ impl BeamSearchDecoder {
         hypotheses: &mut [StatefulHypothesis<S>],
         step_fn: &mut F,
         eot_token: u32,
-        completed: &mut Vec<Hypothesis>,
+        completed: &mut Vec<ScoredHypothesis>,
     ) -> WhisperResult<Vec<PendingCandidate>>
     where
         F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
@@ -308,19 +367,30 @@ impl BeamSearchDecoder {
 
             let logits = step_fn(&entry.hyp.tokens, &mut entry.state)?;
             let log_probs = self.log_softmax(&logits);
+            let unscaled_log_probs =
+                (self.temperature > 0.0).then(|| Self::log_softmax_unscaled(&logits));
             let top_k = Self::top_k_indices(&log_probs, self.beam_size);
 
             for (token, log_prob) in top_k {
                 let mut new_tokens = entry.hyp.tokens.clone();
                 new_tokens.push(token);
                 let mut new_hyp = Hypothesis::new(new_tokens, entry.hyp.score + log_prob);
+                let unscaled_lp = unscaled_log_probs
+                    .as_ref()
+                    .and_then(|u| u.get(token as usize).copied())
+                    .unwrap_or(log_prob);
+                let next_unscaled = entry.unscaled_logprob_sum + unscaled_lp;
 
                 if token == eot_token {
                     new_hyp.is_complete = true;
-                    completed.push(new_hyp);
+                    completed.push(ScoredHypothesis {
+                        hyp: new_hyp,
+                        unscaled_logprob_sum: next_unscaled,
+                    });
                 } else {
                     all_candidates.push(PendingCandidate {
                         hyp: new_hyp,
+                        unscaled_logprob_sum: next_unscaled,
                         parent_idx,
                     });
                 }
@@ -352,6 +422,7 @@ impl BeamSearchDecoder {
             if let Some(state) = state {
                 next.push(StatefulHypothesis {
                     hyp: cand.hyp,
+                    unscaled_logprob_sum: cand.unscaled_logprob_sum,
                     state,
                 });
             }
@@ -362,7 +433,7 @@ impl BeamSearchDecoder {
     /// Early-stopping check over stateful active hypotheses.
     fn should_stop_early_stateful<S>(
         &self,
-        completed: &[Hypothesis],
+        completed: &[ScoredHypothesis],
         candidates: &[StatefulHypothesis<S>],
     ) -> bool {
         if completed.is_empty() || candidates.is_empty() {
@@ -371,7 +442,7 @@ impl BeamSearchDecoder {
 
         let best_completed = completed
             .iter()
-            .map(|h| h.normalized_score(self.length_penalty))
+            .map(|h| h.hyp.normalized_score(self.length_penalty))
             .fold(f32::NEG_INFINITY, f32::max);
 
         let worst_candidate = candidates
@@ -382,20 +453,9 @@ impl BeamSearchDecoder {
         best_completed > worst_candidate * self.patience
     }
 
-    /// Compute log softmax of logits
-    ///
-    /// Numerically stable: handles degenerate cases where all logits are
-    /// suppressed to `-inf` (e.g., after token suppression) by returning
-    /// uniform log-probabilities.
-    pub(crate) fn log_softmax(&self, logits: &[f32]) -> Vec<f32> {
-        let scaled: Vec<f32> = if self.temperature > 0.0 {
-            logits.iter().map(|&x| x / self.temperature).collect()
-        } else {
-            logits.to_vec()
-        };
-
-        // Find max for numerical stability
-        let max_val = scaled.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    /// Compute unscaled log softmax of logits.
+    fn log_softmax_unscaled(logits: &[f32]) -> Vec<f32> {
+        let max_val = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
 
         // Degenerate case: all logits are -inf or NaN (e.g., all tokens suppressed)
         // Return uniform distribution to avoid NaN propagation
@@ -404,16 +464,14 @@ impl BeamSearchDecoder {
             return vec![uniform; logits.len()];
         }
 
-        // Compute log-sum-exp
-        let log_sum_exp = scaled
+        let log_sum_exp = logits
             .iter()
             .map(|&x| (x - max_val).exp())
             .sum::<f32>()
             .ln()
             + max_val;
 
-        // Log softmax = logit - log_sum_exp
-        let log_probs: Vec<f32> = scaled.iter().map(|&x| x - log_sum_exp).collect();
+        let log_probs: Vec<f32> = logits.iter().map(|&x| x - log_sum_exp).collect();
 
         debug_assert_eq!(
             log_probs.len(),
@@ -426,6 +484,20 @@ impl BeamSearchDecoder {
         );
 
         log_probs
+    }
+
+    /// Compute log softmax of logits
+    ///
+    /// Numerically stable: handles degenerate cases where all logits are
+    /// suppressed to `-inf` (e.g., after token suppression) by returning
+    /// uniform log-probabilities.
+    pub(crate) fn log_softmax(&self, logits: &[f32]) -> Vec<f32> {
+        if self.temperature > 0.0 {
+            let scaled: Vec<f32> = logits.iter().map(|&x| x / self.temperature).collect();
+            Self::log_softmax_unscaled(&scaled)
+        } else {
+            Self::log_softmax_unscaled(logits)
+        }
     }
 
     /// Get top K indices by value
@@ -520,9 +592,18 @@ impl BeamSearchDecoder {
         S: Clone,
         F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
     {
-        let completed =
-            self.run_stateful_search(initial_state, step_fn, initial_tokens, eot_token, false)?;
-        Ok(completed.into_iter().take(n).map(|h| h.tokens).collect())
+        let completed = self.run_stateful_search_scored(
+            initial_state,
+            step_fn,
+            initial_tokens,
+            eot_token,
+            false,
+        )?;
+        Ok(completed
+            .into_iter()
+            .take(n)
+            .map(|s| s.hyp.tokens)
+            .collect())
     }
 }
 
