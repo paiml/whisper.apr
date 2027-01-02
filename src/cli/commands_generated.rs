@@ -42,7 +42,8 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_model_options, reject_unread_options, select_range, transcribe_range,
+    message_flags, reject_model_options, reject_unread_batch_options, reject_unread_folder_options,
+    reject_unread_options, select_range, transcribe_range,
 };
 
 /// CLI error type
@@ -1721,6 +1722,7 @@ fn process_batch_entry(
 /// - Resumable: skip existing files with `--skip-existing`
 /// - Deterministic: sorted file list for reproducible parallel processing
 pub fn run_batch(args: BatchArgs, global: &Args) -> CliResult<CommandResult> {
+    reject_unread_batch_options(&args)?;
     if args.inputs.is_empty() {
         return Err(CliError::InvalidArgument(
             "No input files specified".to_string(),
@@ -1845,6 +1847,7 @@ pub fn run_transcribe_folder(
     args: TranscribeFolderArgs,
     global: &Args,
 ) -> CliResult<CommandResult> {
+    reject_unread_folder_options(&args)?;
     // Validate input directory exists
     if !args.input_dir.exists() {
         return Err(CliError::FileNotFound(args.input_dir.display().to_string()));
@@ -1939,9 +1942,15 @@ fn load_folder_whisper_model(args: &TranscribeFolderArgs, global: &Args) -> CliR
         }
     }
 
-    crate::cli::model_loader::load_or_download_model(
+    let cache_dir = args
+        .cache_dir
+        .clone()
+        .unwrap_or_else(crate::cli::model_loader::get_cache_dir);
+    crate::cli::model_loader::load_model_from_cache_dir(
         args.model,
         args.model_path.as_deref(),
+        &cache_dir,
+        true,
         global.verbose,
     )
     .map_err(|e| CliError::InvalidArgument(e.to_string()))
@@ -2422,10 +2431,16 @@ fn run_transcribe_internal(
         ..Default::default()
     };
 
-    // Load model using the shared loader
-    let whisper = crate::cli::model_loader::load_or_download_model(
+    // Load model using the shared loader (honoring --cache-dir when provided)
+    let cache_dir = args
+        .cache_dir
+        .clone()
+        .unwrap_or_else(crate::cli::model_loader::get_cache_dir);
+    let whisper = crate::cli::model_loader::load_model_from_cache_dir(
         args.model,
         args.model_path.as_deref(),
+        &cache_dir,
+        true,
         global.verbose,
     )
     .map_err(|e| CliError::InvalidArgument(e.to_string()))?;

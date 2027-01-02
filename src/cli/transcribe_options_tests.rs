@@ -404,3 +404,96 @@ fn terms_file_guards_moonshine_bpe_merges_and_token_limit() {
         "{combo_msg}"
     );
 }
+
+fn run_subcommand_error(argv: &[&str]) -> String {
+    match run(<Args as clap::Parser>::try_parse_from(argv).expect("parse")) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("expected an error for {argv:?}"),
+    }
+}
+
+#[test]
+fn batch_refuses_unread_options_and_accepts_cache_dir_and_parallel_one() {
+    let zram_msg = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "batch",
+        "/nonexistent/a.wav",
+        "--zram-optimized",
+    ]);
+    assert!(
+        zram_msg.contains("--zram-optimized") && zram_msg.contains("not supported"),
+        "{zram_msg}"
+    );
+
+    for bad_p in ["0", "4"] {
+        let par_msg = run_subcommand_error(&[
+            "whisper-apr",
+            "--quiet",
+            "batch",
+            "/nonexistent/a.wav",
+            "--parallel",
+            bad_p,
+        ]);
+        assert!(
+            par_msg.contains("--parallel") && par_msg.contains("not supported"),
+            "{par_msg}"
+        );
+    }
+
+    let ok_gate = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "batch",
+        "/nonexistent/a.wav",
+        "--parallel",
+        "1",
+        "--cache-dir",
+        "/tmp/whisper-custom-cache",
+    ]);
+    assert!(
+        !ok_gate.contains("not supported"),
+        "expected --parallel 1 and --cache-dir to pass gate: {ok_gate}"
+    );
+}
+
+#[test]
+fn transcribe_folder_refuses_unread_options_and_accepts_cache_dir() {
+    for (flag, extra) in [
+        ("--zram-optimized", &["--zram-optimized"][..]),
+        ("--gpu", &["--gpu"][..]),
+        ("--trace-anomalies", &["--trace-anomalies"][..]),
+    ] {
+        let mut argv = vec![
+            "whisper-apr",
+            "--quiet",
+            "transcribe-folder",
+            "--input-dir",
+            "/nonexistent/in",
+            "--output-dir",
+            "/nonexistent/out",
+        ];
+        argv.extend_from_slice(extra);
+        let msg = run_subcommand_error(&argv);
+        assert!(
+            msg.contains(flag) && msg.contains("not supported"),
+            "unexpected message for {flag}: {msg}"
+        );
+    }
+
+    let ok_gate = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "transcribe-folder",
+        "--input-dir",
+        "/nonexistent/in",
+        "--output-dir",
+        "/nonexistent/out",
+        "--cache-dir",
+        "/tmp/whisper-custom-cache",
+    ]);
+    assert!(
+        !ok_gate.contains("not supported"),
+        "expected --cache-dir to pass gate: {ok_gate}"
+    );
+}
