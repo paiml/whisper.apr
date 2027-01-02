@@ -42,7 +42,8 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_model_options, reject_unread_options, select_range, transcribe_range,
+    message_flags, reject_model_options, reject_unread_batch_options, reject_unread_folder_options,
+    reject_unread_options, select_range, transcribe_range,
 };
 
 /// CLI error type
@@ -1587,7 +1588,7 @@ enum BatchFileResult {
 }
 
 /// Build TranscribeArgs for batch processing a single file
-fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> TranscribeArgs {
+pub(crate) fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> TranscribeArgs {
     TranscribeArgs {
         input: input_path.to_path_buf(),
         model: args.model,
@@ -1721,6 +1722,7 @@ fn process_batch_entry(
 /// - Resumable: skip existing files with `--skip-existing`
 /// - Deterministic: sorted file list for reproducible parallel processing
 pub fn run_batch(args: BatchArgs, global: &Args) -> CliResult<CommandResult> {
+    reject_unread_batch_options(&args)?;
     if args.inputs.is_empty() {
         return Err(CliError::InvalidArgument(
             "No input files specified".to_string(),
@@ -1845,6 +1847,7 @@ pub fn run_transcribe_folder(
     args: TranscribeFolderArgs,
     global: &Args,
 ) -> CliResult<CommandResult> {
+    reject_unread_folder_options(&args)?;
     // Validate input directory exists
     if !args.input_dir.exists() {
         return Err(CliError::FileNotFound(args.input_dir.display().to_string()));
@@ -1929,6 +1932,20 @@ pub fn run_transcribe_folder(
     )))
 }
 
+/// Load a Whisper model from an explicit path or an optional `--cache-dir` (defaulting to `get_cache_dir()`).
+fn load_model_with_optional_cache_dir(
+    size: crate::cli::args::ModelSize,
+    model_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+    verbose: bool,
+) -> CliResult<WhisperApr> {
+    let resolved = cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::cli::model_loader::get_cache_dir);
+    crate::cli::model_loader::load_model_from_cache_dir(size, model_path, &resolved, true, verbose)
+        .map_err(|e| CliError::InvalidArgument(e.to_string()))
+}
+
 /// Load Whisper model for folder transcription
 fn load_folder_whisper_model(args: &TranscribeFolderArgs, global: &Args) -> CliResult<WhisperApr> {
     if global.verbose {
@@ -1939,12 +1956,12 @@ fn load_folder_whisper_model(args: &TranscribeFolderArgs, global: &Args) -> CliR
         }
     }
 
-    crate::cli::model_loader::load_or_download_model(
+    load_model_with_optional_cache_dir(
         args.model,
         args.model_path.as_deref(),
+        args.cache_dir.as_deref(),
         global.verbose,
     )
-    .map_err(|e| CliError::InvalidArgument(e.to_string()))
 }
 
 /// Write report and print profiling summary for folder transcription
@@ -2373,14 +2390,14 @@ fn print_folder_profile_summary(entries: &[FolderProfileEntry], total_elapsed_se
 }
 
 /// Internal transcription result for batch processing
-struct BatchTranscribeResult {
-    text: String,
+pub(crate) struct BatchTranscribeResult {
+    pub(crate) text: String,
     #[allow(dead_code)]
-    segments: Vec<String>,
+    pub(crate) segments: Vec<String>,
 }
 
 /// Run transcription and return result (for batch mode)
-fn run_transcribe_internal(
+pub(crate) fn run_transcribe_internal(
     args: &TranscribeArgs,
     global: &Args,
 ) -> CliResult<BatchTranscribeResult> {
@@ -2422,13 +2439,13 @@ fn run_transcribe_internal(
         ..Default::default()
     };
 
-    // Load model using the shared loader
-    let whisper = crate::cli::model_loader::load_or_download_model(
+    // Load model using the shared loader (honoring --cache-dir when provided)
+    let whisper = load_model_with_optional_cache_dir(
         args.model,
         args.model_path.as_deref(),
+        args.cache_dir.as_deref(),
         global.verbose,
-    )
-    .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    )?;
 
     let result = whisper.transcribe(&samples, options)?;
 
