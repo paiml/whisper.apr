@@ -26,8 +26,12 @@
 //! - Radford et al. (2023): "Robust Speech Recognition via Large-Scale Weak Supervision"
 //! - Hansen et al. (2024): "Moonshine: Speech Recognition for Live Transcription and Voice Commands"
 
+#[cfg(all(not(feature = "std"), any(test, feature = "realizar-gpu")))]
+use alloc::borrow::Cow;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
+#[cfg(all(feature = "std", any(test, feature = "realizar-gpu")))]
+use std::borrow::Cow;
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
@@ -2890,6 +2894,70 @@ impl Decoder {
     #[must_use]
     pub fn token_embedding(&self) -> &[f32] {
         &self.token_embedding
+    }
+
+    /// Return token embeddings as dense `[n_vocab * d_model]` f32, dequantizing
+    /// from `token_embedding_f16` when the f32 table was released after fp16 conversion.
+    ///
+    /// Intended for one-time full-matrix weight uploads. For single-token lookups, use
+    /// [`Self::token_embedding_row`] to avoid dequantizing the entire vocabulary table.
+    ///
+    /// Feature gate: `src/lib.rs` gates `pub mod cuda` strictly on `feature = "realizar-gpu"`
+    /// (which implies `cuda` in `Cargo.toml`), so `any(test, feature = "realizar-gpu")`
+    /// matches every caller without triggering `dead_code` warnings under `--features cuda`.
+    #[cfg(any(test, feature = "realizar-gpu"))]
+    #[must_use]
+    pub(crate) fn dense_token_embedding(&self) -> Cow<'_, [f32]> {
+        match self.token_embedding_f16 {
+            Some(ref half) if self.token_embedding.is_empty() => {
+                let mut full = vec![0.0_f32; half.len()];
+                crate::simd::dequant_f16_row(half, &mut full);
+                Cow::Owned(full)
+            }
+            _ => Cow::Borrowed(&self.token_embedding),
+        }
+    }
+
+    /// Return a single token's `[d_model]` embedding row as f32.
+    ///
+    /// Borrows directly from `token_embedding` when f32 weights are resident; in fp16-only
+    /// mode, dequantizes only the requested `d_model` slice instead of the full `[n_vocab * d_model]` table.
+    ///
+    /// Feature gate: matches `dense_token_embedding()` (`pub mod cuda` is gated on `realizar-gpu`).
+    #[cfg(any(test, feature = "realizar-gpu"))]
+    pub(crate) fn token_embedding_row(&self, token: usize) -> WhisperResult<Cow<'_, [f32]>> {
+        let start = token
+            .checked_mul(self.d_model)
+            .ok_or_else(|| WhisperError::Model("token embedding index overflow".into()))?;
+        let end = start
+            .checked_add(self.d_model)
+            .ok_or_else(|| WhisperError::Model("token embedding slice end overflow".into()))?;
+
+        if !self.token_embedding.is_empty() {
+            let slice = self.token_embedding.get(start..end).ok_or_else(|| {
+                WhisperError::Model(format!(
+                    "token {token} out of bounds for token_embedding (len={}, d_model={})",
+                    self.token_embedding.len(),
+                    self.d_model
+                ))
+            })?;
+            return Ok(Cow::Borrowed(slice));
+        }
+
+        if let Some(ref half) = self.token_embedding_f16 {
+            let slice = half.get(start..end).ok_or_else(|| {
+                WhisperError::Model(format!(
+                    "token {token} out of bounds for token_embedding_f16 (len={}, d_model={})",
+                    half.len(),
+                    self.d_model
+                ))
+            })?;
+            let mut row = vec![0.0_f32; self.d_model];
+            crate::simd::dequant_f16_row(slice, &mut row);
+            return Ok(Cow::Owned(row));
+        }
+
+        Err(WhisperError::Model("token embedding table is empty".into()))
     }
 
     /// Get fp16 token embedding reference if converted to fp16
@@ -7953,5 +8021,162 @@ mod tests {
                 cache_opt.self_attn_cache[layer].get_value()
             );
         }
+    }
+
+    #[test]
+    fn test_dense_token_embedding_f32_and_f16_parity() {
+        let config = ModelConfig::tiny();
+        let mut decoder = Decoder::new(&config);
+        let n_elems = decoder.token_embedding().len();
+        for (i, val) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *val = ((i % 97) as f32 - 48.0) * 0.03125;
+        }
+        let expected = decoder.dense_token_embedding().into_owned();
+        assert_eq!(expected.len(), n_elems);
+
+        // Exercise the unloaded + fp16-only path (empty f32 table, populated token_embedding_f16)
+        let mut f16_decoder = Decoder::new_unloaded(&config);
+        f16_decoder.set_token_embedding_f16_owned(crate::simd::quant_f32_to_f16(&expected));
+        assert!(f16_decoder.token_embedding().is_empty());
+        assert!(f16_decoder.token_embedding_f16().is_some());
+
+        let dequanted = f16_decoder.dense_token_embedding();
+        assert_eq!(dequanted.len(), n_elems);
+        let max_diff = expected
+            .iter()
+            .zip(dequanted.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "fp16 dense_token_embedding max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn test_token_embedding_row_f32_and_f16_parity_and_bounds() {
+        let config = ModelConfig::tiny();
+        let d_model = config.n_text_state as usize;
+        let n_vocab = config.n_vocab as usize;
+
+        let mut decoder = Decoder::new(&config);
+        for (i, val) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *val = ((i % 97) as f32 - 48.0) * 0.03125;
+        }
+        let expected_full = decoder.dense_token_embedding().into_owned();
+
+        let mut f16_decoder = Decoder::new_unloaded(&config);
+        f16_decoder.set_token_embedding_f16_owned(crate::simd::quant_f32_to_f16(&expected_full));
+
+        for token in [0_usize, 1, 50258, n_vocab - 1] {
+            let f32_row = decoder
+                .token_embedding_row(token)
+                .expect("valid f32 token row");
+            assert!(
+                matches!(f32_row, Cow::Borrowed(_)),
+                "f32 token_embedding_row must borrow without allocating"
+            );
+            assert_eq!(f32_row.len(), d_model);
+
+            let f16_row = f16_decoder
+                .token_embedding_row(token)
+                .expect("valid f16 token row");
+            assert!(
+                matches!(f16_row, Cow::Owned(_)),
+                "fp16-only token_embedding_row must return owned single row"
+            );
+            assert_eq!(f16_row.len(), d_model);
+
+            let max_diff = f32_row
+                .iter()
+                .zip(f16_row.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "token {token} row parity max_diff={max_diff}"
+            );
+        }
+
+        assert!(
+            decoder.token_embedding_row(n_vocab).is_err(),
+            "out-of-bounds f32 token must return Err"
+        );
+        assert!(
+            f16_decoder.token_embedding_row(n_vocab).is_err(),
+            "out-of-bounds f16 token must return Err"
+        );
+
+        let empty_decoder = Decoder::new_unloaded(&config);
+        assert!(
+            empty_decoder.token_embedding_row(0).is_err(),
+            "empty embedding table must return Err"
+        );
+    }
+
+    #[test]
+    fn test_dense_token_embedding_row_major_nk_projection_parity() {
+        let config = ModelConfig::tiny();
+        let d_model = config.n_text_state as usize;
+        let n_vocab = config.n_vocab as usize;
+
+        let mut decoder = Decoder::new(&config);
+        for (i, val) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *val = ((i % 89) as f32 - 44.0) * 0.015625;
+        }
+        // Plant a distinct peak at a known token row so argmax is unambiguous.
+        let peak_token = 14378_usize;
+        for c in 0..d_model {
+            decoder.token_embedding_mut()[peak_token * d_model + c] = 0.25;
+        }
+        let dense = decoder.dense_token_embedding().into_owned();
+        decoder.finalize_weights();
+
+        let mut f16_decoder = Decoder::new_unloaded(&config);
+        f16_decoder.set_token_embedding_f16_owned(crate::simd::quant_f32_to_f16(&dense));
+
+        let hidden: Vec<f32> = (0..d_model)
+            .map(|c| 0.5 + (c % 7) as f32 * 0.0625)
+            .collect();
+
+        // Row-major [N, K] GEMV contract: y[n] = dot(W[n, :], hidden)
+        let nk_gemv = |w: &[f32]| -> Vec<f32> {
+            (0..n_vocab)
+                .map(|n| {
+                    let row = &w[n * d_model..(n + 1) * d_model];
+                    row.iter().zip(hidden.iter()).map(|(a, b)| a * b).sum()
+                })
+                .collect()
+        };
+
+        let expected_nk = nk_gemv(&dense);
+        let cpu_f32 = decoder.project_to_vocab(&hidden, 1);
+        let cpu_f16 = f16_decoder.project_to_vocab(&hidden, 1);
+        let f16_nk = nk_gemv(&f16_decoder.dense_token_embedding());
+
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(i, _)| i)
+        };
+        assert_eq!(argmax(&expected_nk), peak_token);
+        assert_eq!(argmax(&cpu_f32), peak_token);
+        assert_eq!(argmax(&cpu_f16), peak_token);
+        assert_eq!(argmax(&f16_nk), peak_token);
+
+        let f32_diff = expected_nk
+            .iter()
+            .zip(cpu_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(f32_diff < 1e-3, "f32 [N,K] parity diff={f32_diff}");
+
+        let f16_diff = f16_nk
+            .iter()
+            .zip(cpu_f16.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(f16_diff < 1e-3, "f16 [N,K] parity diff={f16_diff}");
     }
 }
