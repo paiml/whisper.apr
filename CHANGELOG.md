@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `test`, `parity`, `record`, `diagnose`, and `export` no longer silently ignore unread CLI options: `test` refuses `--demo` and `--pipeline`, `parity` validates `--max-wer` in `[0.0, 1.0]` and refuses `--include-hf` / non-default `--timestamp-tolerance`, `record` refuses `--sample-rate 0` and capture flags combined with `--list-devices`, `diagnose` refuses `--full` without `--model`, and `export` honors subcommand `-v/--verbose` (#185, #154).
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

@@ -717,3 +717,170 @@ fn no_speech_thold_with_beam_size_accepted_and_range_validated() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn test_subcommand_refuses_unread_demo_and_pipeline_options() {
+    let parse_test = |extra: &[&str]| -> crate::cli::args::TestArgs {
+        let argv = [&["whisper-apr", "test"][..], extra].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let crate::cli::args::Command::Test(args) = given.command else {
+            panic!("not test");
+        };
+        args
+    };
+
+    reject_unread_test_options(&parse_test(&[])).expect("default test args must be accepted");
+
+    let err_demo = run_subcommand_error(&["whisper-apr", "test", "--demo", "jfk"]);
+    assert!(
+        err_demo.contains("--demo"),
+        "expected --demo in error: {err_demo}"
+    );
+
+    let err_pipeline = run_subcommand_error(&["whisper-apr", "test", "--pipeline", "encoder"]);
+    assert!(
+        err_pipeline.contains("--pipeline"),
+        "expected --pipeline in error: {err_pipeline}"
+    );
+
+    let err_both =
+        run_subcommand_error(&["whisper-apr", "test", "--demo", "jfk", "--pipeline", "all"]);
+    assert!(
+        err_both.contains("--demo") && err_both.contains("--pipeline"),
+        "expected both options in error: {err_both}"
+    );
+}
+
+#[test]
+fn parity_refuses_unread_options_and_validates_max_wer() {
+    let parse_parity = |extra: &[&str]| -> crate::cli::args::ParityArgs {
+        let argv = [&["whisper-apr", "parity", "-f", WAV][..], extra].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let crate::cli::args::Command::Parity(args) = given.command else {
+            panic!("not parity");
+        };
+        args
+    };
+
+    reject_unread_parity_options(&parse_parity(&[])).expect("default parity args must be accepted");
+    reject_unread_parity_options(&parse_parity(&[
+        "--max-wer",
+        "0.0",
+        "--timestamp-tolerance",
+        "50",
+    ]))
+    .expect("boundary max-wer 0.0 and default timestamp-tolerance 50 must be accepted");
+    reject_unread_parity_options(&parse_parity(&["--max-wer", "1.0"]))
+        .expect("boundary max-wer 1.0 must be accepted");
+
+    let err_hf = run_subcommand_error(&["whisper-apr", "parity", "-f", WAV, "--include-hf"]);
+    assert!(
+        err_hf.contains("--include-hf"),
+        "expected --include-hf refusal before file check: {err_hf}"
+    );
+
+    let err_ts = run_subcommand_error(&[
+        "whisper-apr",
+        "parity",
+        "-f",
+        WAV,
+        "--timestamp-tolerance",
+        "10",
+    ]);
+    assert!(
+        err_ts.contains("--timestamp-tolerance"),
+        "expected --timestamp-tolerance refusal before file check: {err_ts}"
+    );
+
+    for bad_wer in [-0.1_f64, 1.1, f64::NAN, f64::INFINITY] {
+        let mut args = parse_parity(&[]);
+        args.max_wer = bad_wer;
+        let err = reject_unread_parity_options(&args)
+            .expect_err("invalid --max-wer must fail")
+            .to_string();
+        assert!(
+            err.contains("--max-wer") && err.contains("[0.0, 1.0]"),
+            "unexpected --max-wer error for {bad_wer}: {err}"
+        );
+    }
+}
+
+#[test]
+fn record_refuses_zero_sample_rate_and_unread_flags_with_list_devices() {
+    let parse_record = |extra: &[&str]| -> crate::cli::args::RecordArgs {
+        let argv = [&["whisper-apr", "record"][..], extra].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let crate::cli::args::Command::Record(args) = given.command else {
+            panic!("not record");
+        };
+        args
+    };
+
+    reject_unread_record_options(&parse_record(&["--list-devices"]))
+        .expect("default --list-devices must be accepted");
+    reject_unread_record_options(&parse_record(&[
+        "--duration",
+        "5",
+        "--sample-rate",
+        "48000",
+    ]))
+    .expect("non-list-devices capture args must pass validation to NotImplemented");
+
+    let err_zero = run_subcommand_error(&["whisper-apr", "record", "--sample-rate", "0"]);
+    assert!(
+        err_zero.contains("--sample-rate"),
+        "expected --sample-rate 0 error: {err_zero}"
+    );
+
+    for (flag, extra) in [
+        ("--device", &["--list-devices", "--device", "hw:0"][..]),
+        (
+            "--sample-rate",
+            &["--list-devices", "--sample-rate", "48000"][..],
+        ),
+        ("--duration", &["--list-devices", "--duration", "5"][..]),
+        ("--output", &["--list-devices", "--output", "out.wav"][..]),
+        ("--live", &["--list-devices", "--live"][..]),
+    ] {
+        let argv = [&["whisper-apr", "record"][..], extra].concat();
+        let err = run_subcommand_error(&argv);
+        assert!(
+            err.contains(flag) && err.contains("--list-devices"),
+            "expected {flag} refusal with --list-devices, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn diagnose_refuses_full_without_model() {
+    let parse_diagnose = |extra: &[&str]| -> crate::cli::args::DiagnoseArgs {
+        let argv = [&["whisper-apr", "diagnose"][..], extra].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let crate::cli::args::Command::Diagnose(args) = given.command else {
+            panic!("not diagnose");
+        };
+        args
+    };
+
+    reject_unread_diagnose_options(&parse_diagnose(&[]))
+        .expect("default diagnose args must be accepted");
+    reject_unread_diagnose_options(&parse_diagnose(&["--full", "--model", "tiny.apr"]))
+        .expect("diagnose --full --model must be accepted");
+
+    let err = run_subcommand_error(&["whisper-apr", "diagnose", "--full"]);
+    assert!(
+        err.contains("--full") && err.contains("--model"),
+        "expected --full without --model error: {err}"
+    );
+}
+
+#[test]
+fn export_effective_global_honors_subcommand_verbose_and_respects_quiet() {
+    let base = <Args as clap::Parser>::try_parse_from(["whisper-apr", "tui"]).expect("parse");
+    assert!(!export_effective_global(&base, false).verbose);
+    assert!(export_effective_global(&base, true).verbose);
+
+    let quiet =
+        <Args as clap::Parser>::try_parse_from(["whisper-apr", "--quiet", "tui"]).expect("parse");
+    assert!(!export_effective_global(&quiet, true).verbose);
+}

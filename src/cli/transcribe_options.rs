@@ -6,7 +6,8 @@
 //! model is loaded.
 
 use super::args::{
-    Args, BatchArgs, OutputFormatArg, SummarizeFormat, TranscribeArgs, TranscribeFolderArgs,
+    Args, BatchArgs, DiagnoseArgs, OutputFormatArg, ParityArgs, RecordArgs, SummarizeFormat,
+    TestArgs, TranscribeArgs, TranscribeFolderArgs,
 };
 use super::commands::{CliError, CliResult};
 use crate::format::ModelFamily;
@@ -170,6 +171,15 @@ pub(crate) fn reject_unread_batch_options(args: &BatchArgs) -> CliResult<()> {
     )))
 }
 
+/// The global flags that `export` follows: subcommand `-v/--verbose` enables verbose
+/// output alongside global `--verbose`, while respecting global `--quiet`.
+pub(crate) fn export_effective_global(global: &Args, subcommand_verbose: bool) -> Args {
+    Args {
+        verbose: (global.verbose || subcommand_verbose) && !global.quiet,
+        ..global.clone()
+    }
+}
+
 /// Refuse `transcribe-folder` options that have no effect in this build before any I/O or model load (#185).
 ///
 /// `--cache-dir` is honoured by model loading.
@@ -193,6 +203,108 @@ pub(crate) fn reject_unread_folder_options(args: &TranscribeFolderArgs) -> CliRe
          Remove the option(s); the run is the same without them.",
         refused.join(", ")
     )))
+}
+
+/// Refuse `test` options that have no effect in this build before running any backend test (#185).
+///
+/// # Errors
+/// `InvalidArgument` naming every unread option.
+pub(crate) fn reject_unread_test_options(args: &TestArgs) -> CliResult<()> {
+    let refused: Vec<&'static str> = [
+        ("--demo", args.demo.is_some()),
+        ("--pipeline", args.pipeline.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: test has no effect for it yet (whisper-apr#185, #154). \
+         Remove the option(s); the backend smoke test is the same without them.",
+        refused.join(", ")
+    )))
+}
+
+/// Refuse `parity` options that have no effect or are out of range before any I/O or model load (#185).
+///
+/// `verify_text_parity()` checks text WER only and does not evaluate timestamps; the default
+/// `--timestamp-tolerance 50` is accepted, while non-default overrides and `--include-hf` are
+/// refused so they cannot silently pass without effect.
+///
+/// # Errors
+/// `InvalidArgument` for invalid `--max-wer` or any unread option.
+pub(crate) fn reject_unread_parity_options(args: &ParityArgs) -> CliResult<()> {
+    if !args.max_wer.is_finite() || !(0.0..=1.0).contains(&args.max_wer) {
+        return Err(CliError::InvalidArgument(format!(
+            "--max-wer must be finite and in [0.0, 1.0], got {}",
+            args.max_wer
+        )));
+    }
+    let refused: Vec<&'static str> = [
+        ("--include-hf", args.include_hf),
+        ("--timestamp-tolerance", args.timestamp_tolerance_ms != 50),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported: parity has no effect for it yet (whisper-apr#185, #154). \
+         Remove the option(s); the parity check is the same without them.",
+        refused.join(", ")
+    )))
+}
+
+/// Refuse invalid or unread `record` options before listing devices or starting capture (#185).
+///
+/// # Errors
+/// `InvalidArgument` for `--sample-rate 0` or recording flags combined with `--list-devices`.
+pub(crate) fn reject_unread_record_options(args: &RecordArgs) -> CliResult<()> {
+    if args.sample_rate == 0 {
+        return Err(CliError::InvalidArgument(
+            "--sample-rate must be greater than 0, got 0".to_string(),
+        ));
+    }
+    if !args.list_devices {
+        return Ok(());
+    }
+    let refused: Vec<&'static str> = [
+        ("--device", args.device.is_some()),
+        ("--sample-rate", args.sample_rate != 16000),
+        ("--duration", args.duration.is_some()),
+        ("--output", args.output.is_some()),
+        ("--live", args.live),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgument(format!(
+        "{} not supported with --list-devices: listing audio devices ignores capture options \
+         (whisper-apr#185, #154). Remove the option(s) or omit --list-devices.",
+        refused.join(", ")
+    )))
+}
+
+/// Refuse `diagnose` options that have no effect without their required counterpart (#185).
+///
+/// # Errors
+/// `InvalidArgument` if `--full` is passed without `--model`.
+pub(crate) fn reject_unread_diagnose_options(args: &DiagnoseArgs) -> CliResult<()> {
+    if args.full && args.model.is_none() {
+        return Err(CliError::InvalidArgument(
+            "--full without --model not supported: full model diagnostics require --model <PATH> \
+             (whisper-apr#185, #154)."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Options set on the command line that a Moonshine model cannot act on.

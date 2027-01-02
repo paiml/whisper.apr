@@ -42,8 +42,10 @@ use crate::cli::args::{
 
 use crate::cli::output::{format_output, OutputFormat};
 use crate::cli::transcribe_options::{
-    message_flags, reject_model_options, reject_unread_batch_options, reject_unread_folder_options,
-    reject_unread_options, select_range, transcribe_range,
+    export_effective_global, message_flags, reject_model_options, reject_unread_batch_options,
+    reject_unread_diagnose_options, reject_unread_folder_options, reject_unread_options,
+    reject_unread_parity_options, reject_unread_record_options, reject_unread_test_options,
+    select_range, transcribe_range,
 };
 
 /// CLI error type
@@ -1407,6 +1409,7 @@ fn write_summary_result(
 /// When implemented, this will use:
 /// - `aprender::native` for audio capture from microphone
 pub fn run_record(args: RecordArgs, global: &Args) -> CliResult<CommandResult> {
+    reject_unread_record_options(&args)?;
     if args.list_devices {
         if !global.quiet {
             println!("Audio devices:");
@@ -2717,6 +2720,7 @@ pub fn run_tui(global: &Args) -> CliResult<CommandResult> {
 
 /// Run test command
 pub fn run_test(args: TestArgs, global: &Args) -> CliResult<CommandResult> {
+    reject_unread_test_options(&args)?;
     let backends = match args.backend {
         BackendArg::All => vec![BackendArg::Simd, BackendArg::Wasm, BackendArg::Cuda],
         other => vec![other],
@@ -4068,6 +4072,8 @@ fn display_parity_result(
 pub fn run_parity(args: ParityArgs, global: &Args) -> CliResult<CommandResult> {
     use crate::cli::parity::{ParityConfig, ParityTest};
 
+    reject_unread_parity_options(&args)?;
+
     // Validate input file exists
     if !args.input.exists() {
         return Err(CliError::FileNotFound(args.input.display().to_string()));
@@ -4190,6 +4196,8 @@ pub fn run_command(args: CommandArgs, global: &Args) -> CliResult<CommandResult>
 #[allow(clippy::too_many_lines)]
 pub fn run_diagnose(args: DiagnoseArgs, global: &Args) -> CliResult<CommandResult> {
     use crate::tokenizer::special_tokens::{self, SpecialTokens};
+
+    reject_unread_diagnose_options(&args)?;
 
     let use_json =
         args.json || global.json || args.format == crate::cli::surface::SurfaceFormat::Json;
@@ -4929,12 +4937,13 @@ pub fn run_export(args: ExportArgs, global: &Args) -> CliResult<CommandResult> {
         .map_err(|e| CliError::InvalidArgument(format!("Failed to parse APR: {e}")))?;
 
     let n_tensors = reader.header().tensor_count as usize;
+    let effective_global = export_effective_global(global, args.verbose);
 
-    if global.verbose {
+    if effective_global.verbose {
         println!("\nTensors found: {n_tensors}");
     }
 
-    let tensors = extract_tensors_for_export(&reader, global)?;
+    let tensors = extract_tensors_for_export(&reader, &effective_global)?;
 
     if !global.quiet {
         println!("Exporting {} tensors...", n_tensors);
