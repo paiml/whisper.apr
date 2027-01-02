@@ -2011,7 +2011,9 @@ impl WhisperApr {
             // Process only the tokens we haven't seen yet; skip the expensive
             // vocab projection for intermediate prompt tokens whose logits are unused.
             let mut logits = vec![f32::NEG_INFINITY; n_vocab];
-            let pending = &tokens[already_processed..seq_len];
+            let end = seq_len.min(tokens.len());
+            let start = already_processed.min(end);
+            let pending = &tokens[start..end];
             let pending_len = pending.len();
 
             for (idx, &token) in pending.iter().enumerate() {
@@ -2102,7 +2104,7 @@ impl WhisperApr {
                     return Ok(vec![f32::NEG_INFINITY; n_vocab]);
                 }
                 let mut logits = vec![f32::NEG_INFINITY; n_vocab];
-                let pending = &tokens[state.processed..];
+                let pending = tokens.get(state.processed..).unwrap_or(&[]);
                 let pending_len = pending.len();
                 for (idx, &token) in pending.iter().enumerate() {
                     let need_logits = idx + 1 == pending_len || recorder.needs_raw_logits(token);

@@ -73,10 +73,28 @@ impl HeadMajorKV {
         n_heads: usize,
         seq_len: usize,
         d_head: usize,
-    ) -> Self {
-        let d_model = n_heads * d_head;
-        let head_stride = seq_len * d_head;
-        let total = n_heads * head_stride;
+    ) -> WhisperResult<Self> {
+        if n_heads == 0 || d_head == 0 {
+            return Err(WhisperError::Model(format!(
+                "head-major KV requires non-zero n_heads ({n_heads}) and d_head ({d_head})"
+            )));
+        }
+        let d_model = n_heads
+            .checked_mul(d_head)
+            .ok_or_else(|| WhisperError::Model("head-major KV d_model overflow".into()))?;
+        let head_stride = seq_len
+            .checked_mul(d_head)
+            .ok_or_else(|| WhisperError::Model("head-major KV head_stride overflow".into()))?;
+        let total = n_heads
+            .checked_mul(head_stride)
+            .ok_or_else(|| WhisperError::Model("head-major KV total size overflow".into()))?;
+        if k.len() < total || v.len() < total {
+            return Err(WhisperError::Model(format!(
+                "head-major KV length mismatch: expected >= {total} (n_heads={n_heads}, seq_len={seq_len}, d_head={d_head}), got k={}, v={}",
+                k.len(),
+                v.len()
+            )));
+        }
         let mut key = vec![0.0_f32; total];
         let mut value = vec![0.0_f32; total];
 
@@ -90,13 +108,13 @@ impl HeadMajorKV {
             }
         }
 
-        Self {
+        Ok(Self {
             key,
             value,
             n_heads,
             seq_len,
             d_head,
-        }
+        })
     }
 
     #[inline]
@@ -233,14 +251,28 @@ impl LayerKVCache {
 
     /// Return a cached head-major `[n_heads][seq_len][d_head]` view of K/V,
     /// transposing once and reusing via `Arc::clone` on subsequent calls.
-    pub(crate) fn head_major_kv(&mut self, n_heads: usize, d_head: usize) -> Arc<HeadMajorKV> {
+    pub(crate) fn head_major_kv(
+        &mut self,
+        n_heads: usize,
+        d_head: usize,
+    ) -> WhisperResult<Arc<HeadMajorKV>> {
+        let expected_d_model = n_heads
+            .checked_mul(d_head)
+            .ok_or_else(|| WhisperError::Model("head-major KV d_model overflow".into()))?;
+        if expected_d_model != self.d_model {
+            return Err(WhisperError::Model(format!(
+                "head-major KV d_model mismatch: n_heads({n_heads}) * d_head({d_head}) != d_model({})",
+                self.d_model
+            )));
+        }
         if let Some(ref hm) = self.head_major {
             if hm.seq_len == self.seq_len
                 && hm.n_heads == n_heads
                 && hm.d_head == d_head
                 && hm.key.len() == self.key.len()
+                && hm.value.len() == self.value.len()
             {
-                return Arc::clone(hm);
+                return Ok(Arc::clone(hm));
             }
         }
         let hm = Arc::new(HeadMajorKV::from_interleaved(
@@ -249,9 +281,9 @@ impl LayerKVCache {
             n_heads,
             self.seq_len,
             d_head,
-        ));
+        )?);
         self.head_major = Some(Arc::clone(&hm));
-        hm
+        Ok(hm)
     }
 
     /// Get full cached key tensor
@@ -3506,7 +3538,7 @@ impl Decoder {
 
         // Reuse cached head-major encoder K/V (transposed once per window, zero per-token copy)
         let head_kv = cache.cross_attn_cache[layer_idx]
-            .head_major_kv(block.cross_attn.n_heads(), block.cross_attn.d_head());
+            .head_major_kv(block.cross_attn.n_heads(), block.cross_attn.d_head())?;
 
         block
             .cross_attn
@@ -3516,7 +3548,7 @@ impl Decoder {
             &head_kv,
             &scratch.cross_q,
             &mut scratch.attn,
-        );
+        )?;
         block.cross_attn.w_o().forward_simd_into(
             &scratch.attn.output,
             1,
@@ -4016,6 +4048,47 @@ impl Decoder {
         Ok(())
     }
 
+    /// Validate dimensions and buffer lengths for head-major attention.
+    /// Returns `(n_heads, d_head, kv_len, d_model)` on success.
+    fn validate_head_major_attention_inputs(
+        head_kv: &HeadMajorKV,
+        q: &[f32],
+        attn_scratch: &AttentionScratch,
+    ) -> WhisperResult<(usize, usize, usize, usize)> {
+        let n_heads = head_kv.n_heads;
+        let d_head = head_kv.d_head;
+        let kv_len = head_kv.seq_len;
+        if n_heads == 0 || d_head == 0 {
+            return Err(WhisperError::Model(format!(
+                "head-major attention requires non-zero n_heads ({n_heads}) and d_head ({d_head})"
+            )));
+        }
+        let d_model = n_heads
+            .checked_mul(d_head)
+            .ok_or_else(|| WhisperError::Model("head-major attention d_model overflow".into()))?;
+        let head_stride = kv_len.checked_mul(d_head).ok_or_else(|| {
+            WhisperError::Model("head-major attention head_stride overflow".into())
+        })?;
+        let total_kv = n_heads.checked_mul(head_stride).ok_or_else(|| {
+            WhisperError::Model("head-major attention total KV size overflow".into())
+        })?;
+        if q.len() < d_model || attn_scratch.output.len() < d_model {
+            return Err(WhisperError::Model(format!(
+                "head-major attention query/output too short: q={}, out={}, expected >= {d_model}",
+                q.len(),
+                attn_scratch.output.len()
+            )));
+        }
+        if head_kv.key.len() < total_kv || head_kv.value.len() < total_kv {
+            return Err(WhisperError::Model(format!(
+                "head-major attention KV too short: expected >= {total_kv}, got k={}, v={}",
+                head_kv.key.len(),
+                head_kv.value.len()
+            )));
+        }
+        Ok((n_heads, d_head, kv_len, d_model))
+    }
+
     /// Compute attention directly over a pre-transposed head-major KV cache.
     ///
     /// Eliminates per-token K/V head-extraction copies and parallelizes across
@@ -4024,40 +4097,49 @@ impl Decoder {
         head_kv: &HeadMajorKV,
         q: &[f32],
         attn_scratch: &mut AttentionScratch,
-    ) {
-        let n_heads = head_kv.n_heads;
-        let d_head = head_kv.d_head;
-        let kv_len = head_kv.seq_len;
+    ) -> WhisperResult<()> {
+        let (n_heads, d_head, kv_len, d_model) =
+            Self::validate_head_major_attention_inputs(head_kv, q, attn_scratch)?;
+        if kv_len == 0 {
+            attn_scratch.output[..d_model].fill(0.0);
+            return Ok(());
+        }
+
         let scale = 1.0 / (d_head as f32).sqrt();
 
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         if kv_len >= 256 && n_heads >= 4 {
             use rayon::prelude::*;
-            attn_scratch.output[..n_heads * d_head]
+            let total_scores = n_heads.checked_mul(kv_len).ok_or_else(|| {
+                WhisperError::Model("attention scratch scores size overflow".into())
+            })?;
+            if attn_scratch.scores.len() < total_scores {
+                attn_scratch.scores.resize(total_scores, 0.0);
+            }
+            if attn_scratch.weights.len() < total_scores {
+                attn_scratch.weights.resize(total_scores, 0.0);
+            }
+            attn_scratch.output[..d_model]
                 .par_chunks_mut(d_head)
+                .zip(attn_scratch.scores[..total_scores].par_chunks_mut(kv_len))
+                .zip(attn_scratch.weights[..total_scores].par_chunks_mut(kv_len))
                 .enumerate()
-                .for_each(|(head, out_head)| {
-                    thread_local! {
-                        static HEAD_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
-                            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-                    }
+                .for_each(|(head, ((out_head, scores), weights))| {
                     let q_head = &q[head * d_head..(head + 1) * d_head];
                     let k_head = head_kv.head_k(head);
                     let v_head = head_kv.head_v(head);
-                    HEAD_SCRATCH.with(|cell| {
-                        let mut bufs = cell.borrow_mut();
-                        let (ref mut scores, ref mut weights) = *bufs;
-                        if scores.len() < kv_len {
-                            scores.resize(kv_len, 0.0);
-                            weights.resize(kv_len, 0.0);
-                        }
-                        Self::compute_single_head_attention(
-                            q_head, k_head, v_head, kv_len, d_head, scale, scores, weights,
-                            out_head,
-                        );
-                    });
+                    Self::compute_single_head_attention(
+                        q_head, k_head, v_head, kv_len, d_head, scale, scores, weights, out_head,
+                    );
                 });
-            return;
+            return Ok(());
+        }
+
+        if attn_scratch.scores.len() < kv_len {
+            attn_scratch.scores.resize(kv_len, 0.0);
+        }
+        if attn_scratch.weights.len() < kv_len {
+            attn_scratch.weights.resize(kv_len, 0.0);
         }
 
         for head in 0..n_heads {
@@ -4075,6 +4157,8 @@ impl Decoder {
                 &mut attn_scratch.output[head_offset..head_offset + d_head],
             );
         }
+
+        Ok(())
     }
 
     /// Generate tokens autoregressively with KV cache
@@ -7560,6 +7644,55 @@ mod tests {
         }
     }
 
+    /// Pure-scalar reference multi-head attention over interleaved `[kv_len][n_heads * d_head]` K/V.
+    fn scalar_cross_attention_reference(
+        q: &[f32],
+        k_interleaved: &[f32],
+        v_interleaved: &[f32],
+        n_heads: usize,
+        kv_len: usize,
+        d_head: usize,
+    ) -> Vec<f32> {
+        let d_model = n_heads * d_head;
+        let scale = 1.0 / (d_head as f32).sqrt();
+        let mut out = vec![0.0_f32; d_model];
+
+        for head in 0..n_heads {
+            let h_off = head * d_head;
+            let mut scores = Vec::with_capacity(kv_len);
+            let mut max_score = f32::NEG_INFINITY;
+            for pos in 0..kv_len {
+                let mut dot = 0.0_f32;
+                let base = pos * d_model + h_off;
+                for d in 0..d_head {
+                    dot += q[h_off + d] * k_interleaved[base + d];
+                }
+                let s = dot * scale;
+                if s > max_score {
+                    max_score = s;
+                }
+                scores.push(s);
+            }
+            let mut weights = Vec::with_capacity(kv_len);
+            let mut sum_exp = 0.0_f32;
+            for &s in &scores {
+                let e = (s - max_score).exp();
+                sum_exp += e;
+                weights.push(e);
+            }
+            for w in &mut weights {
+                *w /= sum_exp;
+            }
+            for (pos, &w) in weights.iter().enumerate() {
+                let base = pos * d_model + h_off;
+                for d in 0..d_head {
+                    out[h_off + d] += w * v_interleaved[base + d];
+                }
+            }
+        }
+        out
+    }
+
     #[test]
     fn test_head_major_cross_attn_matches_interleaved_seq_and_parallel() {
         let decoder = shared_tiny_decoder();
@@ -7578,8 +7711,8 @@ mod tests {
 
             let mut layer_cache = LayerKVCache::new(d_model, kv_len + 4);
             layer_cache.append(&k, &v).expect("append kv");
-            let hm1 = layer_cache.head_major_kv(n_heads, d_head);
-            let hm2 = layer_cache.head_major_kv(n_heads, d_head);
+            let hm1 = layer_cache.head_major_kv(n_heads, d_head).expect("hm1");
+            let hm2 = layer_cache.head_major_kv(n_heads, d_head).expect("hm2");
             assert!(
                 Arc::ptr_eq(&hm1, &hm2),
                 "head_major_kv must reuse cached Arc"
@@ -7597,7 +7730,8 @@ mod tests {
                     &mut scratch_ref,
                 )
                 .expect("interleaved attn");
-            Decoder::compute_attention_head_major_with_scratch(&hm1, &q, &mut scratch_hm);
+            Decoder::compute_attention_head_major_with_scratch(&hm1, &q, &mut scratch_hm)
+                .expect("head-major attn");
 
             let max_diff = scratch_ref
                 .output
@@ -7610,9 +7744,21 @@ mod tests {
                 "kv_len={kv_len}: head-major vs interleaved max_diff={max_diff}"
             );
 
+            // Direct SIMD vs pure-scalar parity check
+            let scalar_ref = scalar_cross_attention_reference(&q, &k, &v, n_heads, kv_len, d_head);
+            let scalar_diff = scalar_ref
+                .iter()
+                .zip(scratch_hm.output.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                scalar_diff < 1e-4,
+                "kv_len={kv_len}: head-major vs scalar max_diff={scalar_diff}"
+            );
+
             // Mutation invalidates cached Arc
             layer_cache.truncate(kv_len - 1);
-            let hm3 = layer_cache.head_major_kv(n_heads, d_head);
+            let hm3 = layer_cache.head_major_kv(n_heads, d_head).expect("hm3");
             assert!(
                 !Arc::ptr_eq(&hm1, &hm3),
                 "truncate must invalidate head_major"
@@ -7622,6 +7768,138 @@ mod tests {
             layer_cache.clear();
             assert!(layer_cache.is_empty());
         }
+    }
+
+    #[test]
+    fn test_head_major_attention_resizes_undersized_scratch_seq_and_parallel() {
+        // Test (n_heads=6, kv_len=32 -> sequential), (n_heads=6, kv_len=300 -> parallel if enabled),
+        // and (n_heads=2, kv_len=300 -> forces sequential fallback even when parallel is enabled).
+        for &(n_heads, d_head, kv_len) in
+            &[(6_usize, 16_usize, 32_usize), (6, 16, 300), (2, 16, 300)]
+        {
+            let d_model = n_heads * d_head;
+            let q: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.11).sin()).collect();
+            let k: Vec<f32> = (0..kv_len * d_model)
+                .map(|i| ((i as f32) * 0.09).cos())
+                .collect();
+            let v: Vec<f32> = (0..kv_len * d_model)
+                .map(|i| ((i as f32) * 0.04).sin())
+                .collect();
+
+            let hm = HeadMajorKV::from_interleaved(&k, &v, n_heads, kv_len, d_head)
+                .expect("from_interleaved");
+            // Undersized scratch: max_len=4 << kv_len
+            let mut scratch = DecoderScratch::new_with_attn(d_model, d_model * 4, d_head, 4, 16);
+            assert_eq!(scratch.attn.scores.len(), 4);
+            assert_eq!(scratch.attn.weights.len(), 4);
+
+            Decoder::compute_attention_head_major_with_scratch(&hm, &q, &mut scratch.attn)
+                .expect("undersized scratch must resize instead of panicking");
+
+            let scalar_ref = scalar_cross_attention_reference(&q, &k, &v, n_heads, kv_len, d_head);
+            let max_diff = scalar_ref
+                .iter()
+                .zip(scratch.attn.output.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "n_heads={n_heads} kv_len={kv_len}: max_diff={max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_head_major_kv_and_attention_bounds_and_zero_guards() {
+        // HeadMajorKV::from_interleaved guards
+        assert!(HeadMajorKV::from_interleaved(&[], &[], 0, 1, 8).is_err());
+        assert!(HeadMajorKV::from_interleaved(&[], &[], 4, 1, 0).is_err());
+        assert!(HeadMajorKV::from_interleaved(&[0.0; 7], &[0.0; 8], 2, 1, 4).is_err());
+        assert!(HeadMajorKV::from_interleaved(&[0.0; 8], &[0.0; 7], 2, 1, 4).is_err());
+        assert!(HeadMajorKV::from_interleaved(&[], &[], usize::MAX, 2, 4).is_err());
+
+        // LayerKVCache::head_major_kv dimension mismatch & value-length invalidation
+        let mut cache = LayerKVCache::new(16, 4);
+        cache.append(&[1.0; 16], &[2.0; 16]).expect("append");
+        assert!(cache.head_major_kv(3, 4).is_err());
+        let hm1 = cache.head_major_kv(4, 4).expect("valid hm");
+        cache.value.pop();
+        assert!(cache.head_major_kv(4, 4).is_err());
+        cache.value.push(2.0);
+        let hm2 = cache.head_major_kv(4, 4).expect("rebuilt hm");
+        assert!(Arc::ptr_eq(&hm1, &hm2));
+
+        // compute_attention_head_major_with_scratch guards
+        let mut scratch = DecoderScratch::new_with_attn(16, 64, 4, 4, 16);
+        let bad_zero_dhead = HeadMajorKV {
+            key: vec![],
+            value: vec![],
+            n_heads: 4,
+            seq_len: 1,
+            d_head: 0,
+        };
+        assert!(Decoder::compute_attention_head_major_with_scratch(
+            &bad_zero_dhead,
+            &[0.0; 16],
+            &mut scratch.attn
+        )
+        .is_err());
+
+        let bad_zero_heads = HeadMajorKV {
+            key: vec![],
+            value: vec![],
+            n_heads: 0,
+            seq_len: 1,
+            d_head: 4,
+        };
+        assert!(Decoder::compute_attention_head_major_with_scratch(
+            &bad_zero_heads,
+            &[0.0; 16],
+            &mut scratch.attn
+        )
+        .is_err());
+
+        let valid_hm = HeadMajorKV::from_interleaved(&[1.0; 16], &[2.0; 16], 4, 1, 4).expect("hm");
+        // Undersized q
+        assert!(Decoder::compute_attention_head_major_with_scratch(
+            &valid_hm,
+            &[0.0; 8],
+            &mut scratch.attn
+        )
+        .is_err());
+        // Undersized output
+        let mut small_out = DecoderScratch::new_with_attn(8, 32, 4, 4, 16);
+        assert!(Decoder::compute_attention_head_major_with_scratch(
+            &valid_hm,
+            &[0.0; 16],
+            &mut small_out.attn
+        )
+        .is_err());
+        // Truncated HeadMajorKV buffers
+        let truncated_hm = HeadMajorKV {
+            key: vec![0.0; 8],
+            value: vec![0.0; 16],
+            n_heads: 4,
+            seq_len: 1,
+            d_head: 4,
+        };
+        assert!(Decoder::compute_attention_head_major_with_scratch(
+            &truncated_hm,
+            &[0.0; 16],
+            &mut scratch.attn
+        )
+        .is_err());
+
+        // kv_len == 0 succeeds and zeroes output[..d_model]
+        let empty_hm = HeadMajorKV::from_interleaved(&[], &[], 4, 0, 4).expect("empty hm");
+        scratch.attn.output.fill(42.0);
+        Decoder::compute_attention_head_major_with_scratch(
+            &empty_hm,
+            &[0.0; 16],
+            &mut scratch.attn,
+        )
+        .expect("kv_len == 0 ok");
+        assert!(scratch.attn.output.iter().all(|&x| x == 0.0));
     }
 
     #[test]
