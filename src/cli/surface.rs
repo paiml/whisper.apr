@@ -130,10 +130,9 @@ pub struct SurfaceReport {
 pub fn classify_command_intent(path: &str) -> Option<VerbIntent> {
     match path {
         // Ask: read-only checks, validations, diagnostics, surface introspection
-        "surface" | "diagnose" | "validate" | "selftest" | "apr lint" | "apr validate"
-        | "apr f16-audit" | "apr verify-sig" | "apr he-inspect" | "apr rosetta verify" => {
-            Some(VerbIntent::Ask)
-        }
+        "audio comply" | "surface" | "diagnose" | "validate" | "selftest" | "apr lint"
+        | "apr validate" | "apr f16-audit" | "apr verify-sig" | "apr he-inspect"
+        | "apr rosetta verify" => Some(VerbIntent::Ask),
 
         // Observe: read-only measurements, inspections, diffs, listings, scores
         "test"
@@ -236,6 +235,7 @@ pub fn known_intent_paths() -> Vec<&'static str> {
         "apr tree",
         "apr validate",
         "apr verify-sig",
+        "audio comply",
         "batch",
         "benchmark",
         "command",

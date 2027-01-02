@@ -198,6 +198,7 @@ pub fn run(args: Args) -> CliResult<CommandResult> {
         Command::Score(s) => run_score(s.clone(), &args),
         Command::Align(a) => crate::cli::align_cmd::run_align(a, &args),
         Command::Surface(s) => crate::cli::surface::run_surface(s, &args),
+        Command::Audio(a) => crate::cli::audio_comply::run_audio(a, &args),
         #[cfg(feature = "std")]
         Command::Tdt(t) => crate::cli::tdt_cli::run_tdt(t, &args),
     }
