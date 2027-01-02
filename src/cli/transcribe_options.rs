@@ -57,6 +57,14 @@ fn unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
             "--no-speech-thold with --beam-size",
             args.beam_size > 0 && args.no_speech_thold.is_some(),
         ),
+        (
+            "--draft-file with --beam-size",
+            args.draft_file.is_some() && args.beam_size > 0,
+        ),
+        (
+            "--draft-file with --temperature",
+            args.draft_file.is_some() && args.temperature > 0.0,
+        ),
         ("--suppress-regex", !args.suppress_regex.is_empty()),
         ("--grammar", !args.grammar.is_empty()),
         ("--grammar-rule", !args.grammar_rule.is_empty()),
@@ -199,6 +207,7 @@ fn moonshine_unread_options(args: &TranscribeArgs) -> Vec<&'static str> {
     let other_language = !matches!(args.language.as_str(), "auto" | "en");
     [
         ("--no-speech-thold", args.no_speech_thold.is_some()),
+        ("--draft-file", args.draft_file.is_some()),
         ("--prompt", !args.prompt.is_empty()),
         ("--terms", args.terms.is_some()),
         ("--translate", args.translate),
@@ -225,15 +234,14 @@ fn parakeet_unread_word_options(args: &TranscribeArgs) -> Vec<&'static str> {
     .collect()
 }
 
-fn reject_missing_bpe_merges(
-    has_prompt: bool,
-    has_hotwords: bool,
-    has_terms: bool,
-) -> CliResult<()> {
+fn reject_missing_bpe_merges(args: &TranscribeArgs, has_terms: bool) -> CliResult<()> {
+    let has_prompt = !args.prompt.is_empty();
+    let has_hotwords = args.hotwords.iter().any(|h| !h.trim().is_empty());
     let refused: Vec<&'static str> = [
         ("--prompt", has_prompt),
         ("--hotwords", has_hotwords),
         ("--terms", has_terms),
+        ("--draft-file", args.draft_file.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
@@ -298,6 +306,13 @@ pub(crate) fn reject_model_options(
     }
 
     if model.is_parakeet() {
+        if args.draft_file.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--draft-file is not supported on a Parakeet model: script-as-draft verification \
+                 requires a Whisper decoder."
+                    .to_string(),
+            ));
+        }
         let refused = parakeet_unread_word_options(args);
         if !refused.is_empty() {
             return Err(CliError::InvalidArgument(format!(
@@ -309,11 +324,10 @@ pub(crate) fn reject_model_options(
     }
 
     let has_prompt = !args.prompt.is_empty();
-    let has_hotwords = args.hotwords.iter().any(|h| !h.trim().is_empty());
     let has_terms = !terms.is_empty();
 
     if !model.tokenizer().has_bpe_merges() {
-        reject_missing_bpe_merges(has_prompt, has_hotwords, has_terms)?;
+        reject_missing_bpe_merges(args, has_terms)?;
     }
 
     let effective_prompt = if has_terms {

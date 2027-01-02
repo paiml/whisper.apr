@@ -116,7 +116,8 @@ impl DecodedWindow {
 }
 
 /// Log probability of `token` in `logits`, or `None` if it has none.
-fn logprob(logits: &[f32], token: u32) -> Option<f32> {
+/// Log probability of `token` under `logits` (returns `None` if out of bounds or non-finite).
+pub(crate) fn logprob(logits: &[f32], token: u32) -> Option<f32> {
     let lp = logits.get(token as usize)? - log_sum_exp(logits);
     lp.is_finite().then_some(lp)
 }
@@ -169,6 +170,14 @@ impl StatsRecorder {
                 self.sum += lp;
                 self.count += 1;
             }
+        }
+    }
+
+    /// Record a committed token's log-probability directly (used by script-as-draft verification).
+    pub(crate) fn add_logprob(&mut self, lp: f32) {
+        if lp.is_finite() {
+            self.sum += lp;
+            self.count += 1;
         }
     }
 
