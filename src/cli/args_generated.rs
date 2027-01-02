@@ -353,6 +353,10 @@ pub struct TranscribeArgs {
     #[arg(long)]
     pub terms: Option<PathBuf>,
 
+    /// Prepared script or draft text file for lossless greedy verification (W2X-14, #243)
+    #[arg(long = "draft-file")]
+    pub draft_file: Option<PathBuf>,
+
     /// Regex pattern to suppress tokens (whisper.cpp: --suppress-regex)
     #[arg(long = "suppress-regex", default_value = "")]
     pub suppress_regex: String,

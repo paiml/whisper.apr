@@ -116,6 +116,9 @@ pub struct TranscribeOptions {
     /// probability is dropped (#187); `None` means 0.6. Greedy and sampling only.
     /// A Moonshine model has no `<|nospeech|>` token, so the value has no effect there.
     pub no_speech_thold: Option<f32>,
+    /// Optional prepared script or draft text for lossless greedy verification (`W2X-14`, `#243`).
+    /// Active only under `DecodingStrategy::Greedy`; output is guaranteed identical to plain greedy decoding.
+    pub draft_text: Option<String>,
 }
 
 /// A single word with start/end timestamps (seconds) and alignment probability (#176).
@@ -1945,6 +1948,55 @@ impl WhisperApr {
         let beam = matches!(options.strategy, DecodingStrategy::BeamSearch { .. });
         let recorder = RefCell::new(StatsRecorder::new(n_vocab));
 
+        let apply_post_processors = |tokens: &[u32], logits: &mut [f32]| {
+            // Apply Whisper-specific token suppression via LogitProcessor
+            // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
+            suppressor.apply(logits);
+
+            // Whisper timestamp grammar (#106, #188); Moonshine has no timestamps.
+            if let Some(specials) = whisper_specials {
+                Self::apply_timestamp_rules_with_specials(
+                    logits,
+                    tokens,
+                    initial_tokens.len(),
+                    &specials,
+                );
+            }
+
+            // Apply hotword biasing (WAPR-170, #213) on generated tokens only
+            if let Some(ref booster) = hotword_booster {
+                let generated_ctx = Self::strip_initial_prefix(tokens, initial_tokens.len());
+                booster.apply_bias(logits, generated_ctx);
+            }
+
+            // N-gram repetition suppression (prevents hallucinated loops)
+            Self::suppress_repetitions(logits, tokens, eot, n_vocab, options.repetition_penalty);
+        };
+
+        if matches!(options.strategy, DecodingStrategy::Greedy) {
+            if let Some(draft_tokens) = options
+                .draft_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(&encode_word)
+                .filter(|v| !v.is_empty())
+            {
+                let mut recorder = recorder.into_inner();
+                let tokens = Self::decode_greedy_with_script_draft(
+                    model_decoder,
+                    audio_features,
+                    initial_tokens,
+                    &draft_tokens,
+                    eot,
+                    max_tokens,
+                    &mut recorder,
+                    apply_post_processors,
+                )?;
+                return Ok((tokens, recorder.stats(false)));
+            }
+        }
+
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
             let mut logits = match &mut *cache_state.borrow_mut() {
                 DecodeCacheState::Beam(beam_cache) => {
@@ -1990,34 +2042,7 @@ impl WhisperApr {
                 }
             };
 
-            // Apply Whisper-specific token suppression via LogitProcessor
-            // Suppresses: SOT, language tokens, task tokens, timestamps (if disabled)
-            suppressor.apply(&mut logits);
-
-            // Whisper timestamp grammar (#106, #188); Moonshine has no timestamps.
-            if let Some(specials) = whisper_specials {
-                Self::apply_timestamp_rules_with_specials(
-                    &mut logits,
-                    tokens,
-                    initial_tokens.len(),
-                    &specials,
-                );
-            }
-
-            // Apply hotword biasing (WAPR-170, #213) on generated tokens only
-            if let Some(ref booster) = hotword_booster {
-                let generated_ctx = Self::strip_initial_prefix(tokens, initial_tokens.len());
-                booster.apply_bias(&mut logits, generated_ctx);
-            }
-
-            // N-gram repetition suppression (prevents hallucinated loops)
-            Self::suppress_repetitions(
-                &mut logits,
-                tokens,
-                eot,
-                n_vocab,
-                options.repetition_penalty,
-            );
+            apply_post_processors(tokens, &mut logits);
             if !beam {
                 recorder.borrow_mut().offered(&logits, tokens.len());
             }
@@ -2053,6 +2078,92 @@ impl WhisperApr {
         recorder.chose_last(&tokens, initial_tokens.len());
         let stats = recorder.stats(beam);
         Ok((tokens, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_greedy_with_script_draft<P>(
+        model_decoder: &model::Decoder,
+        audio_features: &[f32],
+        initial_tokens: &[u32],
+        draft_tokens: &[u32],
+        eot: u32,
+        max_tokens: usize,
+        recorder: &mut StatsRecorder,
+        mut apply_post_processors: P,
+    ) -> WhisperResult<Vec<u32>>
+    where
+        P: FnMut(&[u32], &mut [f32]),
+    {
+        let mut cache = model_decoder.create_kv_cache();
+        let mut scratch = model_decoder.create_decoder_scratch();
+        let mut scratch_prefix = Vec::with_capacity(max_tokens);
+        let mut step_lps: Vec<Option<f32>> = vec![None; max_tokens];
+
+        let verifier =
+            inference::ScriptDraftDecoder::new(inference::ScriptDraftConfig::new(max_tokens));
+        let res = verifier.decode(
+            |accepted_prefix, chunk| {
+                let target_cached = accepted_prefix.len() - 1;
+                cache.truncate(target_cached);
+                while cache.seq_len() < target_cached {
+                    let tok = accepted_prefix[cache.seq_len()];
+                    let raw = model_decoder.forward_one_with_scratch(
+                        tok,
+                        audio_features,
+                        &mut cache,
+                        &mut scratch,
+                    )?;
+                    recorder.fed(tok, &raw);
+                }
+
+                scratch_prefix.clear();
+                scratch_prefix.extend_from_slice(accepted_prefix);
+
+                let mut rows = Vec::with_capacity(chunk.len() + 1);
+                let last_accepted = accepted_prefix[target_cached];
+                let mut first = model_decoder.forward_one_with_scratch(
+                    last_accepted,
+                    audio_features,
+                    &mut cache,
+                    &mut scratch,
+                )?;
+                recorder.fed(last_accepted, &first);
+                apply_post_processors(&scratch_prefix, &mut first);
+                if let Some(slot) = step_lps.get_mut(scratch_prefix.len()) {
+                    let chosen = inference::ScriptDraftDecoder::argmax(&first);
+                    *slot = crate::decode_stats::logprob(&first, chosen);
+                }
+                rows.push(first);
+
+                for &draft_tok in chunk {
+                    let mut logits = model_decoder.forward_one_with_scratch(
+                        draft_tok,
+                        audio_features,
+                        &mut cache,
+                        &mut scratch,
+                    )?;
+                    recorder.fed(draft_tok, &logits);
+                    scratch_prefix.push(draft_tok);
+                    apply_post_processors(&scratch_prefix, &mut logits);
+                    if let Some(slot) = step_lps.get_mut(scratch_prefix.len()) {
+                        let chosen = inference::ScriptDraftDecoder::argmax(&logits);
+                        *slot = crate::decode_stats::logprob(&logits, chosen);
+                    }
+                    rows.push(logits);
+                }
+                Ok(rows)
+            },
+            initial_tokens,
+            draft_tokens,
+            eot,
+        )?;
+
+        for pos in initial_tokens.len()..res.tokens.len() {
+            if let Some(lp) = step_lps.get(pos).copied().flatten() {
+                recorder.add_logprob(lp);
+            }
+        }
+        Ok(res.tokens)
     }
 
     /// Apply n-gram repetition suppression to logits
@@ -6338,6 +6449,7 @@ mod tests {
             hotwords: vec!["hotword1".into(), "hotword2".into()],
             repetition_penalty: true,
             no_speech_thold: None,
+            draft_text: None,
         };
 
         assert_eq!(options.language, Some("fr".to_string()));
@@ -8227,5 +8339,108 @@ mod parakeet_hotwords_wiring_tests {
             .transcribe(&pcm, opts)
             .expect("parakeet transcribe with pronunciation hotwords");
         assert_eq!(res.language, "en");
+    }
+
+    #[test]
+    fn decode_features_script_draft_matches_greedy_tokens_and_stats_exactly() {
+        let mut cfg = model::ModelConfig::tiny();
+        cfg.n_audio_layer = 1;
+        cfg.n_text_layer = 1;
+        cfg.n_audio_state = 8;
+        cfg.n_text_state = 8;
+        cfg.n_audio_head = 2;
+        cfg.n_text_head = 2;
+        cfg.n_vocab = 51865;
+        cfg.n_text_ctx = 14;
+
+        let mut decoder = model::Decoder::new(&cfg);
+        for (i, val) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *val = (((i * 19 + 5) % 23) as f32 - 11.0) * 0.05;
+        }
+        decoder.finalize_weights();
+
+        let audio_features: Vec<f32> = (0..4 * 8)
+            .map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.04)
+            .collect();
+        let specials = tokenizer::special_tokens::SpecialTokens::for_vocab_size(51865);
+        let initial = [
+            specials.sot,
+            specials.lang_base,
+            specials.transcribe,
+            specials.no_timestamps,
+        ];
+        let eot = specials.eot;
+
+        let encode_word = |text: &str| -> Option<Vec<u32>> {
+            let toks: Vec<u32> = text
+                .split_whitespace()
+                .filter_map(|w| w.parse::<u32>().ok())
+                .collect();
+            (!toks.is_empty()).then_some(toks)
+        };
+
+        let (greedy_tokens, greedy_stats) = WhisperApr::decode_features(
+            &decoder,
+            &cfg,
+            eot,
+            encode_word,
+            &audio_features,
+            &initial,
+            &TranscribeOptions::default(),
+        )
+        .expect("greedy decode_features");
+        assert!(greedy_stats.no_speech_prob.is_some());
+        assert!(greedy_stats.avg_logprob.is_some());
+
+        let exact_script: String = greedy_tokens[initial.len()..]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let mut perturbed: Vec<u32> = greedy_tokens[initial.len()..].to_vec();
+        if perturbed.len() >= 4 {
+            perturbed[1] = (perturbed[1] + 5) % 50000;
+            perturbed.insert(2, 42);
+            perturbed.remove(4.min(perturbed.len() - 1));
+        }
+        let perturbed_script: String = perturbed
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        for (label, script) in [
+            ("exact", exact_script),
+            ("perturbed", perturbed_script),
+            ("adversarial", "100 200 300 400 500".to_string()),
+        ] {
+            let opts = TranscribeOptions {
+                draft_text: Some(script),
+                ..TranscribeOptions::default()
+            };
+            let (draft_tokens, draft_stats) = WhisperApr::decode_features(
+                &decoder,
+                &cfg,
+                eot,
+                encode_word,
+                &audio_features,
+                &initial,
+                &opts,
+            )
+            .expect("script-draft decode_features");
+            assert_eq!(
+                draft_tokens, greedy_tokens,
+                "decode_features script-draft tokens diverged on {label}"
+            );
+            assert_eq!(
+                draft_stats.no_speech_prob, greedy_stats.no_speech_prob,
+                "no_speech_prob diverged on {label}"
+            );
+            assert_eq!(
+                draft_stats.avg_logprob, greedy_stats.avg_logprob,
+                "avg_logprob diverged on {label}"
+            );
+        }
     }
 }

@@ -257,10 +257,38 @@ fn resolve_gpu_backend(requested: bool, global: &Args) -> CliResult<bool> {
     }
 }
 
+/// Load and validate a UTF-8 prepared draft/script file for W2X-14 verification (#243).
+fn load_draft_file(path: &Path) -> CliResult<String> {
+    if !path.exists() {
+        return Err(CliError::FileNotFound(path.display().to_string()));
+    }
+    if path.is_dir() {
+        return Err(CliError::InvalidArgument(format!(
+            "draft file path is a directory: {}",
+            path.display()
+        )));
+    }
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        CliError::InvalidArgument(format!(
+            "failed to read UTF-8 draft file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidArgument(format!(
+            "draft file is empty: {}",
+            path.display()
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Build transcription options from CLI arguments
 fn build_transcribe_options(
     args: &TranscribeArgs,
     terms: &[crate::cli::terms_file::TermEntry],
+    draft_text: Option<String>,
     _verbose: bool,
 ) -> TranscribeOptions {
     let task = if args.translate {
@@ -300,6 +328,7 @@ fn build_transcribe_options(
         hotwords: merged_hotwords,
         repetition_penalty: args.repetition_penalty,
         no_speech_thold: args.no_speech_thold,
+        draft_text,
         ..Default::default()
     }
 }
@@ -716,6 +745,11 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
         .map(crate::cli::terms_file::load_terms_file)
         .transpose()?
         .unwrap_or_default();
+    let draft_text = args
+        .draft_file
+        .as_deref()
+        .map(load_draft_file)
+        .transpose()?;
     // Messages follow `message_flags`; the transcript follows the --quiet the user gave.
     let print_transcript = !global.quiet;
     let global = &message_flags(global, args.no_prints);
@@ -743,7 +777,7 @@ pub fn run_transcribe(args: TranscribeArgs, global: &Args) -> CliResult<CommandR
 
     // Transcribe
     let transcribe_start = Instant::now();
-    let options = build_transcribe_options(&args, &terms_entries, global.verbose);
+    let options = build_transcribe_options(&args, &terms_entries, draft_text, global.verbose);
 
     #[cfg(feature = "realizar-gpu")]
     let cuda_available = !whisper.is_parakeet()
@@ -1609,6 +1643,7 @@ pub(crate) fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -
         prompt: String::new(),
         hotwords: Vec::new(),
         terms: None,
+        draft_file: None,
         suppress_regex: String::new(),
         grammar: String::new(),
         grammar_rule: String::new(),
@@ -4899,6 +4934,7 @@ mod tests {
             prompt: String::new(),
             hotwords: Vec::new(),
             terms: None,
+            draft_file: None,
             suppress_regex: String::new(),
             grammar: String::new(),
             grammar_rule: String::new(),
@@ -6336,7 +6372,7 @@ mod tests {
     fn no_speech_thold_reaches_the_options() {
         let mut args = default_transcribe_args("test.wav".into());
         args.no_speech_thold = Some(0.3);
-        let options = build_transcribe_options(&args, &[], false);
+        let options = build_transcribe_options(&args, &[], None, false);
         assert_eq!(options.no_speech_thold, Some(0.3));
     }
 
@@ -6355,7 +6391,7 @@ mod tests {
                 pronunciation: None,
             },
         ];
-        let options = build_transcribe_options(&args, &terms, false);
+        let options = build_transcribe_options(&args, &terms, None, false);
         assert_eq!(options.prompt.as_deref(), Some("Context, trueno, CUDA"));
         assert_eq!(options.hotwords, vec!["CUDA", "trueno"]);
     }
@@ -6991,6 +7027,66 @@ mod word_flag_refusal_tests {
     fn plain_transcribe_is_not_refused_by_the_word_gate() {
         let msg = error_text(&[]);
         assert!(!msg.contains("#176"), "plain transcribe was refused: {msg}");
+    }
+
+    #[test]
+    fn draft_file_flag_parses_and_refuses_non_greedy_or_invalid_files() {
+        use clap::Parser;
+        use std::path::PathBuf;
+
+        let parsed = Args::try_parse_from([
+            "whisper-apr",
+            "transcribe",
+            "-f",
+            "sample.wav",
+            "--draft-file",
+            "script.txt",
+        ])
+        .expect("parse transcribe --draft-file");
+        let Command::Transcribe(t_args) = parsed.command else {
+            panic!("expected Command::Transcribe");
+        };
+        assert_eq!(t_args.draft_file, Some(PathBuf::from("script.txt")));
+
+        let beam_err = error_text(&["--draft-file", "script.txt", "--beam-size", "5"]);
+        assert!(
+            beam_err.contains("--draft-file with --beam-size"),
+            "expected beam-size refusal, got: {beam_err}"
+        );
+
+        let temp_err = error_text(&["--draft-file", "script.txt", "--temperature", "0.5"]);
+        assert!(
+            temp_err.contains("--draft-file with --temperature"),
+            "expected temperature refusal, got: {temp_err}"
+        );
+
+        let missing_err = load_draft_file(Path::new("/nonexistent/whisper-243-draft.txt"))
+            .expect_err("missing draft file must fail closed");
+        assert!(matches!(missing_err, CliError::FileNotFound(_)));
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let empty_path = dir.path().join("empty.txt");
+        std::fs::write(&empty_path, "   \n\t  ").expect("write empty draft");
+        let empty_err = load_draft_file(&empty_path).expect_err("empty draft must fail closed");
+        assert!(matches!(empty_err, CliError::InvalidArgument(_)));
+
+        let moonshine = WhisperApr::moonshine_tiny();
+        let mut ms_args = parse(&["--draft-file", "script.txt"]);
+        ms_args.input = PathBuf::from("x.wav");
+        let ms_err = reject_model_options(&ms_args, &[], &moonshine)
+            .expect_err("Moonshine must refuse --draft-file");
+        assert!(
+            ms_err.to_string().contains("--draft-file"),
+            "unexpected Moonshine error: {ms_err}"
+        );
+
+        let whisper_no_bpe = WhisperApr::tiny();
+        let bpe_err = reject_model_options(&ms_args, &[], &whisper_no_bpe)
+            .expect_err("Whisper without BPE merges must refuse --draft-file");
+        assert!(
+            bpe_err.to_string().contains("--draft-file"),
+            "unexpected BPE merges error: {bpe_err}"
+        );
     }
 }
 
