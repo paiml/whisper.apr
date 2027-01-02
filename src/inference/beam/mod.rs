@@ -20,7 +20,21 @@
 use crate::error::WhisperResult;
 
 #[cfg(test)]
+mod state_tests;
+#[cfg(test)]
 mod tests;
+
+/// A hypothesis paired with its independent per-beam decoder state.
+struct StatefulHypothesis<S> {
+    hyp: Hypothesis,
+    state: S,
+}
+
+/// Candidate hypothesis referencing its parent beam index before state cloning.
+struct PendingCandidate {
+    hyp: Hypothesis,
+    parent_idx: usize,
+}
 
 /// A single hypothesis in beam search
 #[derive(Debug, Clone)]
@@ -145,6 +159,9 @@ impl BeamSearchDecoder {
     ///
     /// # Returns
     /// Best token sequence found
+    ///
+    /// # Errors
+    /// Returns an error if `logits_fn` fails or no valid hypothesis is produced.
     pub fn decode<F>(
         &self,
         mut logits_fn: F,
@@ -154,93 +171,215 @@ impl BeamSearchDecoder {
     where
         F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let eot = eot_token;
+        self.decode_with_state(
+            (),
+            |tokens, ()| logits_fn(tokens),
+            initial_tokens,
+            eot_token,
+        )
+    }
 
-        // Initialize with single hypothesis
-        let mut hypotheses = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
-        let mut completed: Vec<Hypothesis> = Vec::new();
-
-        // Loop until all hypotheses reach max_tokens (total length, not new tokens)
-        loop {
-            // Check if shortest hypothesis has reached max_tokens
-            let min_len = hypotheses
-                .iter()
-                .map(|h| h.tokens.len())
-                .min()
-                .unwrap_or(self.max_tokens);
-            if min_len >= self.max_tokens {
-                break;
-            }
-
-            let mut all_candidates: Vec<Hypothesis> = Vec::new();
-
-            // Expand each hypothesis
-            for hyp in &hypotheses {
-                if hyp.is_complete || hyp.tokens.len() >= self.max_tokens {
-                    // Don't expand hypotheses at max length
-                    continue;
-                }
-
-                // Get logits for this hypothesis
-                let logits = logits_fn(&hyp.tokens)?;
-                let log_probs = self.log_softmax(&logits);
-
-                // Get top-K candidates for this hypothesis
-                let top_k = Self::top_k_indices(&log_probs, self.beam_size);
-
-                for (token, log_prob) in top_k {
-                    let mut new_tokens = hyp.tokens.clone();
-                    new_tokens.push(token);
-
-                    let mut new_hyp = Hypothesis::new(new_tokens, hyp.score + log_prob);
-
-                    if token == eot {
-                        new_hyp.is_complete = true;
-                        completed.push(new_hyp);
-                    } else {
-                        all_candidates.push(new_hyp);
-                    }
-                }
-            }
-
-            // Keep top beam_size hypotheses
-            all_candidates.sort_by(|a, b| {
-                b.normalized_score(self.length_penalty)
-                    .partial_cmp(&a.normalized_score(self.length_penalty))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            hypotheses = all_candidates.into_iter().take(self.beam_size).collect();
-
-            // Early stopping with patience
-            if self.should_stop_early(&completed, &hypotheses) {
-                break;
-            }
-
-            // All hypotheses completed
-            if hypotheses.is_empty() {
-                break;
-            }
-        }
-
-        // Add remaining incomplete hypotheses to completed (if any)
-        for hyp in hypotheses {
-            if !hyp.is_complete {
-                completed.push(hyp);
-            }
-        }
-
-        // Return best hypothesis
-        completed.sort_by(|a, b| {
-            b.normalized_score(self.length_penalty)
-                .partial_cmp(&a.normalized_score(self.length_penalty))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
+    /// Run beam search decoding with independent per-hypothesis decoder state.
+    ///
+    /// Each active beam owns its own `S` instance (for example, a decoder KV
+    /// cache and processed-token cursor). State is mutated in place for that
+    /// hypothesis during expansion and cloned only when multiple surviving
+    /// children branch from the same parent; pruned hypotheses never clone.
+    ///
+    /// # Arguments
+    /// * `initial_state` - Initial decoder state shared as the root of the search
+    /// * `step_fn` - Function that advances one hypothesis's state and returns next-token logits
+    /// * `initial_tokens` - Initial tokens (e.g., `[SOT, language, task]`)
+    /// * `eot_token` - End-of-transcription token ID (model-specific)
+    ///
+    /// # Returns
+    /// Best token sequence found
+    ///
+    /// # Errors
+    /// Returns an error if `step_fn` fails or no valid hypothesis is produced.
+    pub fn decode_with_state<S, F>(
+        &self,
+        initial_state: S,
+        step_fn: F,
+        initial_tokens: &[u32],
+        eot_token: u32,
+    ) -> WhisperResult<Vec<u32>>
+    where
+        S: Clone,
+        F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
+    {
+        let completed =
+            self.run_stateful_search(initial_state, step_fn, initial_tokens, eot_token, true)?;
         completed
             .into_iter()
             .next()
             .map(|h| h.tokens)
             .ok_or_else(|| crate::error::WhisperError::Inference("no valid hypothesis".into()))
+    }
+
+    /// Sort hypotheses descending by length-normalized score.
+    fn sort_hypotheses(&self, hypotheses: &mut [Hypothesis]) {
+        hypotheses.sort_by(|a, b| {
+            b.normalized_score(self.length_penalty)
+                .partial_cmp(&a.normalized_score(self.length_penalty))
+                .unwrap_or(core::cmp::Ordering::Equal)
+        });
+    }
+
+    /// Sort pending candidates descending by length-normalized score and keep top `beam_size`.
+    fn prune_candidates(&self, candidates: &mut Vec<PendingCandidate>) {
+        candidates.sort_by(|a, b| {
+            b.hyp
+                .normalized_score(self.length_penalty)
+                .partial_cmp(&a.hyp.normalized_score(self.length_penalty))
+                .unwrap_or(core::cmp::Ordering::Equal)
+        });
+        candidates.truncate(self.beam_size);
+    }
+
+    /// Run stateful beam search and return all completed hypotheses sorted best-first.
+    fn run_stateful_search<S, F>(
+        &self,
+        initial_state: S,
+        mut step_fn: F,
+        initial_tokens: &[u32],
+        eot_token: u32,
+        early_stop: bool,
+    ) -> WhisperResult<Vec<Hypothesis>>
+    where
+        S: Clone,
+        F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
+    {
+        let mut hypotheses = vec![StatefulHypothesis {
+            hyp: Hypothesis::new(initial_tokens.to_vec(), 0.0),
+            state: initial_state,
+        }];
+        let mut completed: Vec<Hypothesis> = Vec::new();
+
+        while hypotheses
+            .iter()
+            .map(|h| h.hyp.tokens.len())
+            .min()
+            .unwrap_or(self.max_tokens)
+            < self.max_tokens
+        {
+            let mut all_candidates = self.expand_stateful_step(
+                &mut hypotheses,
+                &mut step_fn,
+                eot_token,
+                &mut completed,
+            )?;
+            self.prune_candidates(&mut all_candidates);
+            hypotheses = Self::materialize_next_beams(hypotheses, all_candidates);
+
+            if hypotheses.is_empty()
+                || (early_stop && self.should_stop_early_stateful(&completed, &hypotheses))
+            {
+                break;
+            }
+        }
+
+        completed.extend(
+            hypotheses
+                .into_iter()
+                .filter(|entry| !entry.hyp.is_complete)
+                .map(|entry| entry.hyp),
+        );
+        self.sort_hypotheses(&mut completed);
+        Ok(completed)
+    }
+
+    /// Expand every active hypothesis by one step using its own mutable state.
+    fn expand_stateful_step<S, F>(
+        &self,
+        hypotheses: &mut [StatefulHypothesis<S>],
+        step_fn: &mut F,
+        eot_token: u32,
+        completed: &mut Vec<Hypothesis>,
+    ) -> WhisperResult<Vec<PendingCandidate>>
+    where
+        F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
+    {
+        let mut all_candidates = Vec::new();
+        for (parent_idx, entry) in hypotheses.iter_mut().enumerate() {
+            if entry.hyp.is_complete || entry.hyp.tokens.len() >= self.max_tokens {
+                continue;
+            }
+
+            let logits = step_fn(&entry.hyp.tokens, &mut entry.state)?;
+            let log_probs = self.log_softmax(&logits);
+            let top_k = Self::top_k_indices(&log_probs, self.beam_size);
+
+            for (token, log_prob) in top_k {
+                let mut new_tokens = entry.hyp.tokens.clone();
+                new_tokens.push(token);
+                let mut new_hyp = Hypothesis::new(new_tokens, entry.hyp.score + log_prob);
+
+                if token == eot_token {
+                    new_hyp.is_complete = true;
+                    completed.push(new_hyp);
+                } else {
+                    all_candidates.push(PendingCandidate {
+                        hyp: new_hyp,
+                        parent_idx,
+                    });
+                }
+            }
+        }
+        Ok(all_candidates)
+    }
+
+    /// Pair surviving candidates with their parent states, moving on last use
+    /// and cloning only when multiple surviving children share a parent.
+    fn materialize_next_beams<S: Clone>(
+        hypotheses: Vec<StatefulHypothesis<S>>,
+        candidates: Vec<PendingCandidate>,
+    ) -> Vec<StatefulHypothesis<S>> {
+        let mut uses = vec![0usize; hypotheses.len()];
+        for cand in &candidates {
+            uses[cand.parent_idx] += 1;
+        }
+        let mut states: Vec<Option<S>> = hypotheses.into_iter().map(|h| Some(h.state)).collect();
+        let mut next = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let idx = cand.parent_idx;
+            uses[idx] -= 1;
+            let state = if uses[idx] == 0 {
+                states[idx].take()
+            } else {
+                states[idx].clone()
+            };
+            if let Some(state) = state {
+                next.push(StatefulHypothesis {
+                    hyp: cand.hyp,
+                    state,
+                });
+            }
+        }
+        next
+    }
+
+    /// Early-stopping check over stateful active hypotheses.
+    fn should_stop_early_stateful<S>(
+        &self,
+        completed: &[Hypothesis],
+        candidates: &[StatefulHypothesis<S>],
+    ) -> bool {
+        if completed.is_empty() || candidates.is_empty() {
+            return false;
+        }
+
+        let best_completed = completed
+            .iter()
+            .map(|h| h.normalized_score(self.length_penalty))
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let worst_candidate = candidates
+            .iter()
+            .map(|entry| entry.hyp.normalized_score(self.length_penalty))
+            .fold(f32::INFINITY, f32::min);
+
+        best_completed > worst_candidate * self.patience
     }
 
     /// Compute log softmax of logits
@@ -306,6 +445,7 @@ impl BeamSearchDecoder {
     }
 
     /// Check if we should stop early based on patience
+    #[cfg(test)]
     pub(crate) fn should_stop_early(
         &self,
         completed: &[Hypothesis],
@@ -332,6 +472,9 @@ impl BeamSearchDecoder {
     }
 
     /// Get N-best hypotheses from beam search
+    ///
+    /// # Errors
+    /// Returns an error if `logits_fn` fails.
     pub fn decode_nbest<F>(
         &self,
         mut logits_fn: F,
@@ -342,74 +485,43 @@ impl BeamSearchDecoder {
     where
         F: FnMut(&[u32]) -> WhisperResult<Vec<f32>>,
     {
-        let eot = eot_token;
-        let mut hypotheses = vec![Hypothesis::new(initial_tokens.to_vec(), 0.0)];
-        let mut completed: Vec<Hypothesis> = Vec::new();
+        self.decode_nbest_with_state(
+            (),
+            |tokens, ()| logits_fn(tokens),
+            initial_tokens,
+            eot_token,
+            n,
+        )
+    }
 
-        // Loop until all hypotheses reach max_tokens (total length, not new tokens)
-        loop {
-            // Check if shortest hypothesis has reached max_tokens
-            let min_len = hypotheses
-                .iter()
-                .map(|h| h.tokens.len())
-                .min()
-                .unwrap_or(self.max_tokens);
-            if min_len >= self.max_tokens {
-                break;
-            }
-
-            let mut all_candidates: Vec<Hypothesis> = Vec::new();
-
-            for hyp in &hypotheses {
-                if hyp.is_complete || hyp.tokens.len() >= self.max_tokens {
-                    continue;
-                }
-
-                let logits = logits_fn(&hyp.tokens)?;
-                let log_probs = self.log_softmax(&logits);
-                let top_k = Self::top_k_indices(&log_probs, self.beam_size);
-
-                for (token, log_prob) in top_k {
-                    let mut new_tokens = hyp.tokens.clone();
-                    new_tokens.push(token);
-
-                    let mut new_hyp = Hypothesis::new(new_tokens, hyp.score + log_prob);
-
-                    if token == eot {
-                        new_hyp.is_complete = true;
-                        completed.push(new_hyp);
-                    } else {
-                        all_candidates.push(new_hyp);
-                    }
-                }
-            }
-
-            all_candidates.sort_by(|a, b| {
-                b.normalized_score(self.length_penalty)
-                    .partial_cmp(&a.normalized_score(self.length_penalty))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            hypotheses = all_candidates.into_iter().take(self.beam_size).collect();
-
-            if hypotheses.is_empty() {
-                break;
-            }
-        }
-
-        // Add remaining incomplete hypotheses
-        for hyp in hypotheses {
-            if !hyp.is_complete {
-                completed.push(hyp);
-            }
-        }
-
-        // Sort and return top n
-        completed.sort_by(|a, b| {
-            b.normalized_score(self.length_penalty)
-                .partial_cmp(&a.normalized_score(self.length_penalty))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
+    /// Get N-best hypotheses from beam search with independent per-hypothesis state.
+    ///
+    /// # Arguments
+    /// * `initial_state` - Initial decoder state shared as the root of the search
+    /// * `step_fn` - Function that advances one hypothesis's state and returns next-token logits
+    /// * `initial_tokens` - Initial tokens (e.g., `[SOT, language, task]`)
+    /// * `eot_token` - End-of-transcription token ID (model-specific)
+    /// * `n` - Maximum number of top hypotheses to return
+    ///
+    /// # Returns
+    /// Up to `n` highest-scoring token sequences ordered best-first.
+    ///
+    /// # Errors
+    /// Returns an error if `step_fn` fails.
+    pub fn decode_nbest_with_state<S, F>(
+        &self,
+        initial_state: S,
+        step_fn: F,
+        initial_tokens: &[u32],
+        eot_token: u32,
+        n: usize,
+    ) -> WhisperResult<Vec<Vec<u32>>>
+    where
+        S: Clone,
+        F: FnMut(&[u32], &mut S) -> WhisperResult<Vec<f32>>,
+    {
+        let completed =
+            self.run_stateful_search(initial_state, step_fn, initial_tokens, eot_token, false)?;
         Ok(completed.into_iter().take(n).map(|h| h.tokens).collect())
     }
 }
