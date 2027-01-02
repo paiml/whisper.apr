@@ -136,11 +136,16 @@ pub(crate) fn reject_unread_options(args: &TranscribeArgs) -> CliResult<()> {
 /// # Errors
 /// `InvalidArgument` naming every unread option.
 pub(crate) fn reject_unread_batch_options(args: &BatchArgs) -> CliResult<()> {
+    if args.parallel == Some(0) {
+        return Err(CliError::InvalidArgument(
+            "--parallel must be at least 1, got 0".to_string(),
+        ));
+    }
     let refused: Vec<&'static str> = [
         ("--zram-optimized", args.zram_optimized),
         (
             "--parallel",
-            matches!(args.parallel, Some(workers) if workers != 1),
+            matches!(args.parallel, Some(workers) if workers > 1),
         ),
     ]
     .into_iter()

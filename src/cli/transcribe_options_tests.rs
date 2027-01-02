@@ -426,20 +426,45 @@ fn batch_refuses_unread_options_and_accepts_cache_dir_and_parallel_one() {
         "{zram_msg}"
     );
 
-    for bad_p in ["0", "4"] {
-        let par_msg = run_subcommand_error(&[
-            "whisper-apr",
-            "--quiet",
-            "batch",
-            "/nonexistent/a.wav",
-            "--parallel",
-            bad_p,
-        ]);
-        assert!(
-            par_msg.contains("--parallel") && par_msg.contains("not supported"),
-            "{par_msg}"
-        );
-    }
+    let zero_msg = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "batch",
+        "/nonexistent/a.wav",
+        "--parallel",
+        "0",
+    ]);
+    assert!(
+        zero_msg.contains("--parallel must be at least 1") && !zero_msg.contains("not supported"),
+        "{zero_msg}"
+    );
+
+    let par_msg = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "batch",
+        "/nonexistent/a.wav",
+        "--parallel",
+        "4",
+    ]);
+    assert!(
+        par_msg.contains("--parallel") && par_msg.contains("not supported"),
+        "{par_msg}"
+    );
+
+    let multi_msg = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "batch",
+        "/nonexistent/a.wav",
+        "--zram-optimized",
+        "--parallel",
+        "4",
+    ]);
+    assert!(
+        multi_msg.contains("--zram-optimized, --parallel") && multi_msg.contains("not supported"),
+        "{multi_msg}"
+    );
 
     let ok_gate = run_subcommand_error(&[
         "whisper-apr",
@@ -452,8 +477,8 @@ fn batch_refuses_unread_options_and_accepts_cache_dir_and_parallel_one() {
         "/tmp/whisper-custom-cache",
     ]);
     assert!(
-        !ok_gate.contains("not supported"),
-        "expected --parallel 1 and --cache-dir to pass gate: {ok_gate}"
+        !ok_gate.contains("not supported") && ok_gate.contains("No audio files found"),
+        "expected --parallel 1 and --cache-dir to reach audio discovery: {ok_gate}"
     );
 }
 
@@ -481,6 +506,24 @@ fn transcribe_folder_refuses_unread_options_and_accepts_cache_dir() {
         );
     }
 
+    let multi_msg = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "transcribe-folder",
+        "--input-dir",
+        "/nonexistent/in",
+        "--output-dir",
+        "/nonexistent/out",
+        "--zram-optimized",
+        "--gpu",
+        "--trace-anomalies",
+    ]);
+    assert!(
+        multi_msg.contains("--zram-optimized, --gpu, --trace-anomalies")
+            && multi_msg.contains("not supported"),
+        "{multi_msg}"
+    );
+
     let ok_gate = run_subcommand_error(&[
         "whisper-apr",
         "--quiet",
@@ -493,7 +536,101 @@ fn transcribe_folder_refuses_unread_options_and_accepts_cache_dir() {
         "/tmp/whisper-custom-cache",
     ]);
     assert!(
-        !ok_gate.contains("not supported"),
-        "expected --cache-dir to pass gate: {ok_gate}"
+        !ok_gate.contains("not supported") && ok_gate.contains("/nonexistent/in"),
+        "expected --cache-dir to reach input-dir check: {ok_gate}"
+    );
+}
+
+#[test]
+fn batch_and_transcribe_folder_consult_custom_cache_dir_for_model_loading() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!(
+        "wapr_185_cache_probe_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _guard = TempDirGuard(root.clone());
+    let cache_dir = root.join("cache");
+    let input_dir = root.join("in");
+    let output_dir = root.join("out");
+    std::fs::create_dir_all(&cache_dir).expect("create cache_dir");
+    std::fs::create_dir_all(&input_dir).expect("create input_dir");
+    std::fs::create_dir_all(&output_dir).expect("create output_dir");
+
+    // Place a non-empty sentinel file at the exact model filename inside --cache-dir.
+    // If --cache-dir is honored, load_model_from_path reads this sentinel and fails
+    // with an APR format/magic error (never "not cached" / auto-download / default cache).
+    let probe_model = cache_dir.join(crate::cli::model_loader::get_model_filename(
+        crate::cli::args::ModelSize::Tiny,
+    ));
+    std::fs::write(&probe_model, b"NOT_A_VALID_APR_PROBE_185").expect("write probe model");
+    std::fs::copy(WAV, input_dir.join("clip.wav")).expect("copy wav");
+
+    let cache_str = cache_dir.to_string_lossy().into_owned();
+    let in_str = input_dir.to_string_lossy().into_owned();
+    let out_str = output_dir.to_string_lossy().into_owned();
+
+    // 1. Batch forwarding chain: BatchArgs -> build_batch_transcribe_args -> run_transcribe_internal
+    let parsed_batch = <Args as clap::Parser>::try_parse_from([
+        "whisper-apr",
+        "--quiet",
+        "batch",
+        WAV,
+        "--model",
+        "tiny",
+        "--cache-dir",
+        &cache_str,
+    ])
+    .expect("parse batch");
+    let crate::cli::args::Command::Batch(ref batch_args) = parsed_batch.command else {
+        panic!("expected batch command");
+    };
+    let t_args =
+        crate::cli::commands::build_batch_transcribe_args(std::path::Path::new(WAV), batch_args);
+    assert_eq!(t_args.cache_dir.as_deref(), Some(cache_dir.as_path()));
+    let batch_err = match crate::cli::commands::run_transcribe_internal(&t_args, &parsed_batch) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("sentinel probe model must fail APR parsing"),
+    };
+    assert!(
+        !batch_err.contains("not cached") && !batch_err.contains("auto-download"),
+        "batch ignored --cache-dir and fell back to cache miss/download: {batch_err}"
+    );
+    assert!(
+        batch_err.to_lowercase().contains("magic")
+            || batch_err.to_lowercase().contains("format")
+            || batch_err.to_lowercase().contains("apr"),
+        "expected APR format error from --cache-dir probe, got: {batch_err}"
+    );
+
+    // 2. transcribe-folder end-to-end: run_transcribe_folder -> load_folder_whisper_model
+    let folder_err = run_subcommand_error(&[
+        "whisper-apr",
+        "--quiet",
+        "transcribe-folder",
+        "--input-dir",
+        &in_str,
+        "--output-dir",
+        &out_str,
+        "--model",
+        "tiny",
+        "--cache-dir",
+        &cache_str,
+    ]);
+    assert!(
+        !folder_err.contains("not cached") && !folder_err.contains("auto-download"),
+        "transcribe-folder ignored --cache-dir and fell back to cache miss/download: {folder_err}"
+    );
+    assert!(
+        folder_err.to_lowercase().contains("magic")
+            || folder_err.to_lowercase().contains("format")
+            || folder_err.to_lowercase().contains("apr"),
+        "expected APR format error from --cache-dir probe, got: {folder_err}"
     );
 }

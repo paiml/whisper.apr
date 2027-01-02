@@ -1588,7 +1588,7 @@ enum BatchFileResult {
 }
 
 /// Build TranscribeArgs for batch processing a single file
-fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> TranscribeArgs {
+pub(crate) fn build_batch_transcribe_args(input_path: &Path, args: &BatchArgs) -> TranscribeArgs {
     TranscribeArgs {
         input: input_path.to_path_buf(),
         model: args.model,
@@ -1932,6 +1932,20 @@ pub fn run_transcribe_folder(
     )))
 }
 
+/// Load a Whisper model from an explicit path or an optional `--cache-dir` (defaulting to `get_cache_dir()`).
+fn load_model_with_optional_cache_dir(
+    size: crate::cli::args::ModelSize,
+    model_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+    verbose: bool,
+) -> CliResult<WhisperApr> {
+    let resolved = cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::cli::model_loader::get_cache_dir);
+    crate::cli::model_loader::load_model_from_cache_dir(size, model_path, &resolved, true, verbose)
+        .map_err(|e| CliError::InvalidArgument(e.to_string()))
+}
+
 /// Load Whisper model for folder transcription
 fn load_folder_whisper_model(args: &TranscribeFolderArgs, global: &Args) -> CliResult<WhisperApr> {
     if global.verbose {
@@ -1942,18 +1956,12 @@ fn load_folder_whisper_model(args: &TranscribeFolderArgs, global: &Args) -> CliR
         }
     }
 
-    let cache_dir = args
-        .cache_dir
-        .clone()
-        .unwrap_or_else(crate::cli::model_loader::get_cache_dir);
-    crate::cli::model_loader::load_model_from_cache_dir(
+    load_model_with_optional_cache_dir(
         args.model,
         args.model_path.as_deref(),
-        &cache_dir,
-        true,
+        args.cache_dir.as_deref(),
         global.verbose,
     )
-    .map_err(|e| CliError::InvalidArgument(e.to_string()))
 }
 
 /// Write report and print profiling summary for folder transcription
@@ -2382,14 +2390,14 @@ fn print_folder_profile_summary(entries: &[FolderProfileEntry], total_elapsed_se
 }
 
 /// Internal transcription result for batch processing
-struct BatchTranscribeResult {
-    text: String,
+pub(crate) struct BatchTranscribeResult {
+    pub(crate) text: String,
     #[allow(dead_code)]
-    segments: Vec<String>,
+    pub(crate) segments: Vec<String>,
 }
 
 /// Run transcription and return result (for batch mode)
-fn run_transcribe_internal(
+pub(crate) fn run_transcribe_internal(
     args: &TranscribeArgs,
     global: &Args,
 ) -> CliResult<BatchTranscribeResult> {
@@ -2432,18 +2440,12 @@ fn run_transcribe_internal(
     };
 
     // Load model using the shared loader (honoring --cache-dir when provided)
-    let cache_dir = args
-        .cache_dir
-        .clone()
-        .unwrap_or_else(crate::cli::model_loader::get_cache_dir);
-    let whisper = crate::cli::model_loader::load_model_from_cache_dir(
+    let whisper = load_model_with_optional_cache_dir(
         args.model,
         args.model_path.as_deref(),
-        &cache_dir,
-        true,
+        args.cache_dir.as_deref(),
         global.verbose,
-    )
-    .map_err(|e| CliError::InvalidArgument(e.to_string()))?;
+    )?;
 
     let result = whisper.transcribe(&samples, options)?;
 
