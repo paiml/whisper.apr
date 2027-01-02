@@ -21,8 +21,12 @@ use crate::cli::args::Args;
 use crate::cli::commands::{CliError, CliResult, CommandResult};
 use crate::cli::gpu_fit::{available_memory_bytes, gpu_fit_refusal, gpu_upload_bytes_needed};
 use crate::cli::surface::SurfaceFormat;
-use crate::format::validation::validate_apr_bytes;
-use crate::format::{precheck_apr_bytes, AprV2Metadata, AprV2ReaderRef, AprV2Writer};
+use crate::format::{
+    metadata_to_model_config, precheck_apr_bytes, AprV2Metadata, AprV2ReaderRef, AprV2Writer,
+    TensorDType,
+};
+use crate::model::{AudioFrontend, ModelConfig};
+use aprender::format::AprV2DequantExt;
 
 /// Canonical order of pre-act compliance rules / score dimensions.
 pub(crate) const CANONICAL_RULE_IDS: [&str; 4] = [
@@ -304,31 +308,221 @@ fn read_model_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn summarize_validation_report(
-    report: &crate::format::ValidationReport,
-    parameter_count: u64,
-) -> Result<String, String> {
-    if report.passed && report.critical_failures.is_empty() {
-        return Ok(format!(
-            "valid APR v2 ({}/{} checks passed, {} params)",
-            report.score, report.max_score, parameter_count
+fn expected_whisper_tensor_count(config: &ModelConfig) -> usize {
+    let n_enc = config.n_audio_layer as usize;
+    let n_dec = config.n_text_layer as usize;
+    2 + 4 + (n_enc * 8) + (n_dec * 12) + 4
+}
+
+fn verify_apr_v2_inventory(
+    reader: &AprV2ReaderRef<'_>,
+    config: &ModelConfig,
+) -> Result<usize, String> {
+    let version = reader.header().version.0;
+    if version > 2 {
+        return Err(format!("unsupported APR header version {version}"));
+    }
+    let count = reader.header().tensor_count as usize;
+    if count == 0 {
+        return Err("APR file contains 0 tensors".to_string());
+    }
+    if config.audio_frontend == AudioFrontend::MelFilterbank
+        && reader.get_tensor("encoder.conv1.weight").is_some()
+    {
+        let expected = expected_whisper_tensor_count(config);
+        if count < expected {
+            return Err(format!(
+                "incomplete Whisper APR: {count} tensors (expected >= {expected})"
+            ));
+        }
+    }
+    Ok(count)
+}
+
+fn verify_tensor_shape(
+    reader: &AprV2ReaderRef<'_>,
+    candidates: &[&str],
+    expected: &[usize],
+    label: &str,
+    required: bool,
+) -> Result<(), String> {
+    let found = candidates
+        .iter()
+        .find_map(|&name| reader.get_tensor(name).map(|entry| (name, entry)));
+    match found {
+        Some((name, entry)) if entry.shape.as_slice() != expected => Err(format!(
+            "{label} ({name}) shape {:?} != expected {expected:?}",
+            entry.shape
+        )),
+        None if required => Err(format!("missing required {label} tensor")),
+        _ => Ok(()),
+    }
+}
+
+fn verify_apr_v2_shapes(reader: &AprV2ReaderRef<'_>, config: &ModelConfig) -> Result<(), String> {
+    let vocab = config.n_vocab as usize;
+    let d_text = config.n_text_state as usize;
+    let d_audio = config.n_audio_state as usize;
+    let n_mels = config.n_mels as usize;
+
+    verify_tensor_shape(
+        reader,
+        &[
+            "decoder.embed_tokens.weight",
+            "decoder.token_embedding.weight",
+            "decoder.token_embedding",
+        ],
+        &[vocab, d_text],
+        "token embedding",
+        true,
+    )?;
+    verify_tensor_shape(
+        reader,
+        &["encoder.conv1.weight"],
+        &[d_audio, n_mels, 3],
+        "encoder conv1",
+        false,
+    )?;
+    verify_tensor_shape(
+        reader,
+        &[
+            "encoder.embed_positions.weight",
+            "encoder.positional_embedding",
+        ],
+        &[config.n_audio_ctx as usize, d_audio],
+        "encoder positional embedding",
+        false,
+    )?;
+    verify_tensor_shape(
+        reader,
+        &[
+            "decoder.embed_positions.weight",
+            "decoder.positional_embedding",
+        ],
+        &[config.n_text_ctx as usize, d_text],
+        "decoder positional embedding",
+        false,
+    )
+}
+
+fn scan_f32_raw_health(name: &str, raw: &[u8], expected_elems: usize) -> Result<(), String> {
+    let expected_bytes = expected_elems.saturating_mul(4);
+    if raw.len() != expected_bytes {
+        return Err(format!(
+            "tensor '{name}' byte length {} != expected {expected_bytes}",
+            raw.len()
         ));
     }
-    let first = report
-        .critical_failures
-        .first()
-        .cloned()
-        .or_else(|| {
-            report
-                .checks
-                .iter()
-                .find(|c| !c.passed)
-                .map(|c| format!("{}: {}", c.name, c.message))
-        })
-        .unwrap_or_else(|| "validation threshold not met".to_string());
-    Err(format!(
-        "model contract failed ({}/{} checks): {first}",
-        report.score, report.max_score
+    let mut any_nonzero = false;
+    for chunk in raw.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if v.is_nan() {
+            return Err(format!("tensor '{name}' contains NaN"));
+        }
+        if v.is_infinite() {
+            return Err(format!("tensor '{name}' contains Inf"));
+        }
+        any_nonzero |= v != 0.0;
+    }
+    if !any_nonzero {
+        return Err(format!("tensor '{name}' is all zeros"));
+    }
+    Ok(())
+}
+
+fn scan_f16_raw_health(name: &str, raw: &[u8], expected_elems: usize) -> Result<(), String> {
+    let expected_bytes = expected_elems.saturating_mul(2);
+    if raw.len() != expected_bytes {
+        return Err(format!(
+            "tensor '{name}' byte length {} != expected {expected_bytes}",
+            raw.len()
+        ));
+    }
+    let mut any_nonzero = false;
+    for chunk in raw.chunks_exact(2) {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if (bits & 0x7C00) == 0x7C00 {
+            let kind = if (bits & 0x03FF) != 0 { "NaN" } else { "Inf" };
+            return Err(format!("tensor '{name}' contains {kind}"));
+        }
+        any_nonzero |= (bits & 0x7FFF) != 0;
+    }
+    if !any_nonzero {
+        return Err(format!("tensor '{name}' is all zeros"));
+    }
+    Ok(())
+}
+
+fn scan_dequant_f32_health(
+    reader: &AprV2ReaderRef<'_>,
+    name: &str,
+    expected_elems: usize,
+) -> Result<(), String> {
+    let data = reader
+        .get_tensor_as_f32(name)
+        .ok_or_else(|| format!("tensor '{name}' payload unreadable"))?;
+    if data.len() != expected_elems {
+        return Err(format!(
+            "tensor '{name}' element count {} != expected {expected_elems}",
+            data.len()
+        ));
+    }
+    let mut any_nonzero = false;
+    for &v in &data {
+        if v.is_nan() {
+            return Err(format!("tensor '{name}' contains NaN"));
+        }
+        if v.is_infinite() {
+            return Err(format!("tensor '{name}' contains Inf"));
+        }
+        any_nonzero |= v != 0.0;
+    }
+    if !any_nonzero {
+        return Err(format!("tensor '{name}' is all zeros"));
+    }
+    Ok(())
+}
+
+fn verify_single_tensor_health(reader: &AprV2ReaderRef<'_>, name: &str) -> Result<(), String> {
+    let entry = reader
+        .get_tensor(name)
+        .ok_or_else(|| format!("tensor '{name}' missing from index"))?;
+    let expected_elems = entry
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("tensor '{name}' shape overflow: {:?}", entry.shape))?;
+    if expected_elems == 0 {
+        return Err(format!("tensor '{name}' has 0 elements"));
+    }
+    let raw = reader
+        .get_tensor_data(name)
+        .ok_or_else(|| format!("tensor '{name}' raw payload missing"))?;
+    if name.starts_with("__") {
+        if raw.is_empty() {
+            return Err(format!("metadata tensor '{name}' is empty"));
+        }
+        return Ok(());
+    }
+    match entry.dtype {
+        TensorDType::F32 => scan_f32_raw_health(name, raw, expected_elems),
+        TensorDType::F16 => scan_f16_raw_health(name, raw, expected_elems),
+        _ => scan_dequant_f32_health(reader, name, expected_elems),
+    }
+}
+
+fn verify_apr_v2_model_contract(
+    reader: &AprV2ReaderRef<'_>,
+    parameter_count: u64,
+) -> Result<String, String> {
+    let config = metadata_to_model_config(reader.metadata());
+    let tensor_count = verify_apr_v2_inventory(reader, &config)?;
+    verify_apr_v2_shapes(reader, &config)?;
+    for name in reader.tensor_names() {
+        verify_single_tensor_health(reader, name)?;
+    }
+    Ok(format!(
+        "valid APR v2 ({tensor_count} tensors, {parameter_count} params, CRC32 + shapes + finite/non-zero verified)"
     ))
 }
 
@@ -415,10 +609,7 @@ fn check_apr_v2_model_contract(
         file_bytes,
     };
 
-    let res = match validate_apr_bytes(bytes) {
-        Ok(report) => summarize_validation_report(&report, parameter_count),
-        Err(e) => Err(format!("model contract validation error: {e}")),
-    };
+    let res = verify_apr_v2_model_contract(&reader, parameter_count);
     (res, sizing)
 }
 
