@@ -381,3 +381,82 @@ fn test_beam_nbest_with_state_and_error_propagation() {
         .expect_err("step_fn error must propagate");
     assert!(err.to_string().contains("boom"));
 }
+
+#[test]
+fn test_beam_outcome_avg_logprob_unscaled_and_temperature_invariant() {
+    let initial = [SOT];
+    let beam_unscaled = BeamSearchDecoder::new(2, 10);
+    let outcome_t0 = beam_unscaled
+        .decode_with_state_outcome(
+            IncrementalStandInState::default(),
+            second_best_prefix_step,
+            &initial,
+            EOT,
+        )
+        .expect("beam_size=2 outcome at temperature=0");
+    assert_eq!(outcome_t0.tokens, vec![SOT, 20, 21, EOT]);
+
+    // Recompute exact expected unscaled avg_logprob along the winning path [SOT] -> 20 -> 21 -> EOT.
+    let mut manual_sum = 0.0_f32;
+    let mut state = IncrementalStandInState::default();
+    for (prefix, chosen) in [
+        (&[SOT][..], 20_u32),
+        (&[SOT, 20][..], 21_u32),
+        (&[SOT, 20, 21][..], EOT),
+    ] {
+        let logits = second_best_prefix_step(prefix, &mut state).expect("manual step");
+        let lps = beam_unscaled.log_softmax(&logits);
+        manual_sum += lps[chosen as usize];
+    }
+    let expected_avg = manual_sum / 3.0;
+    let actual_avg = outcome_t0
+        .avg_logprob
+        .expect("winning beam with 3 generated tokens must have avg_logprob");
+    assert!(
+        (actual_avg - expected_avg).abs() < 1e-5,
+        "avg_logprob mismatch: actual={actual_avg} expected={expected_avg}"
+    );
+    assert!(
+        (outcome_t0.score - manual_sum).abs() < 1e-5,
+        "at temperature=0, score must equal unscaled logprob sum"
+    );
+
+    // With temperature > 0, search score is temperature-scaled, while avg_logprob
+    // remains the unscaled mean log probability of the winning hypothesis.
+    let beam_temp = BeamSearchDecoder::new(2, 10).with_temperature(0.5);
+    let outcome_t = beam_temp
+        .decode_with_state_outcome(
+            IncrementalStandInState::default(),
+            second_best_prefix_step,
+            &initial,
+            EOT,
+        )
+        .expect("beam_size=2 outcome at temperature=0.5");
+    assert_eq!(outcome_t.tokens, vec![SOT, 20, 21, EOT]);
+    let actual_avg_t = outcome_t
+        .avg_logprob
+        .expect("temperature-scaled beam must still report unscaled avg_logprob");
+    assert!(
+        (actual_avg_t - expected_avg).abs() < 1e-5,
+        "temperature-scaled avg_logprob must match unscaled mean: actual={actual_avg_t} expected={expected_avg}"
+    );
+    assert!(
+        (outcome_t.score - outcome_t0.score).abs() > 1e-3,
+        "anti-vacuity: temperature=0.5 should change temperature-scaled search score"
+    );
+}
+
+#[test]
+fn test_beam_outcome_avg_logprob_none_when_no_tokens_generated() {
+    let beam = BeamSearchDecoder::new(2, 1);
+    let outcome = beam
+        .decode_with_state_outcome(
+            IncrementalStandInState::default(),
+            second_best_prefix_step,
+            &[SOT],
+            EOT,
+        )
+        .expect("zero-generation beam decode");
+    assert_eq!(outcome.tokens, vec![SOT]);
+    assert_eq!(outcome.avg_logprob, None);
+}

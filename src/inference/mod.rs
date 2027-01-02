@@ -34,7 +34,7 @@ pub mod tdt_lora;
 #[cfg(feature = "std")]
 pub mod tdt_trainer;
 
-pub use beam::{BeamSearchDecoder, Hypothesis};
+pub use beam::{BeamSearchDecoder, BeamSearchOutcome, Hypothesis};
 pub use greedy::GreedyDecoder;
 pub use prefix_cache::PrefixKvCache;
 pub use processors::WhisperTokenSuppressor;

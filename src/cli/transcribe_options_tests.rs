@@ -115,7 +115,6 @@ fn every_unread_option_is_refused_by_name() {
         &["--no-timestamps", "-o", "srt"],
         &["--entropy-thold", "2.4"],
         &["--logprob-thold=-1.0"],
-        &["--no-speech-thold", "0.6", "--beam-size", "5"],
         &["--suppress-regex", "x"],
         &["--grammar", "x"],
         &["--grammar-rule", "x"],
@@ -174,6 +173,7 @@ fn options_that_have_their_effect_are_not_refused() {
         &["--offset-t", "1000", "--duration", "1000"],
         &["--temperature", "0"],
         &["--no-speech-thold", "0.6"],
+        &["--no-speech-thold", "0.6", "--beam-size", "5"],
         &["--temperature", "0.2", "--beam-size", "5"],
         &["--prompt", "x", "--hotwords", "x", "--beam-size", "5"],
         &["--language", "en", "--translate", "--profile"],
@@ -689,5 +689,31 @@ fn batch_and_transcribe_folder_consult_custom_cache_dir_for_model_loading() {
             || folder_err.to_lowercase().contains("format")
             || folder_err.to_lowercase().contains("apr"),
         "expected APR format error from --cache-dir probe, got: {folder_err}"
+    );
+}
+
+#[test]
+fn no_speech_thold_with_beam_size_accepted_and_range_validated() {
+    let parse_transcribe = |extra: &[&str]| -> crate::cli::args::TranscribeArgs {
+        let argv = [&["whisper-apr", "transcribe", "-f", WAV][..], extra].concat();
+        let given = <Args as clap::Parser>::try_parse_from(argv).expect("parse");
+        let crate::cli::args::Command::Transcribe(args) = given.command else {
+            panic!("not transcribe");
+        };
+        args
+    };
+
+    let valid = parse_transcribe(&["--no-speech-thold", "0.6", "--beam-size", "5"]);
+    reject_unread_options(&valid).expect(
+        "--no-speech-thold 0.6 --beam-size 5 must be accepted now that beam records avg_logprob",
+    );
+
+    let invalid = parse_transcribe(&["--no-speech-thold", "1.5", "--beam-size", "5"]);
+    let err = reject_unread_options(&invalid)
+        .expect_err("out-of-range --no-speech-thold with --beam-size must still fail")
+        .to_string();
+    assert!(
+        err.contains("--no-speech-thold") && err.contains("[0.0, 1.0]"),
+        "unexpected error: {err}"
     );
 }
