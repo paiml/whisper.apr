@@ -666,23 +666,12 @@ impl WhisperCuda {
         let mut total_bytes = 0_usize;
 
         // Upload the most expensive weight: token embedding for output projection
-        // This is [n_vocab × d_model] = [51865 × 384] ≈ 80MB for tiny model
-        // WAPR-PERF-014 FIX: GEMV kernel expects [K × N] but token_emb is [N × K]
-        // Must transpose from [n_vocab × d_model] to [d_model × n_vocab]
-        let token_emb = self.decoder.token_embedding();
-        let n_vocab = self.config.n_vocab as usize;
-        let d_model = self.config.n_text_state as usize;
-        let mut token_emb_transposed = vec![0.0f32; n_vocab * d_model];
-        for row in 0..n_vocab {
-            for col in 0..d_model {
-                // Source: [row, col] = row * d_model + col
-                // Dest: [col, row] = col * n_vocab + row
-                token_emb_transposed[col * n_vocab + row] = token_emb[row * d_model + col];
-            }
-        }
+        // This is [n_vocab × d_model] = [51865 × 384] ≈ 80MB for tiny model.
+        // Post-SHIP-007 GemvKernel reads row-major [N × K] = [n_vocab × d_model] directly.
+        let token_emb = self.decoder.dense_token_embedding();
         let bytes = self
             .executor
-            .load_weights("whisper_output_proj", &token_emb_transposed)
+            .load_weights("whisper_output_proj", &token_emb)
             .map_err(|e| {
                 WhisperError::Inference(format!("Failed to upload output projection: {e}"))
             })?;
@@ -1582,8 +1571,10 @@ impl WhisperCuda {
             )
             .map_err(|e| WhisperError::Inference(format!("LN1: {e}")))?;
 
-        // Q/K/V projections (use matmul_with_stream internally via linear)
-        // Note: linear() creates its own stream, but we can still capture the sequence
+        // Q/K/V projections (linear() uses its own stream; sync `stream` so `normed` is ready)
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("LN1 sync: {e}")))?;
         let q = normed
             .linear(
                 ctx,
@@ -1655,7 +1646,10 @@ impl WhisperCuda {
         )
         .map_err(|e| WhisperError::Inference(format!("Self attention: {e}")))?;
 
-        // Output projection
+        // Output projection (sync `stream` so `attn_out` is ready for linear's stream)
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("Self attention sync: {e}")))?;
         let attn_proj = attn_out
             .linear(
                 ctx,
@@ -1695,7 +1689,10 @@ impl WhisperCuda {
                     )
                     .map_err(|e| WhisperError::Inference(format!("LN2: {e}")))?;
 
-                // Cross-attention Q from decoder hidden state
+                // Cross-attention Q from decoder hidden state (sync `stream` so `normed2` is ready)
+                stream
+                    .synchronize()
+                    .map_err(|e| WhisperError::Inference(format!("LN2 sync: {e}")))?;
                 let q_cross = normed2
                     .linear(
                         ctx,
@@ -1722,7 +1719,10 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("Cross attention: {e}")))?;
 
-                // Output projection
+                // Output projection (sync `stream` so `cross_attn_out` is ready)
+                stream
+                    .synchronize()
+                    .map_err(|e| WhisperError::Inference(format!("Cross attention sync: {e}")))?;
                 let cross_proj = cross_attn_out
                     .linear(
                         ctx,
@@ -1757,7 +1757,10 @@ impl WhisperCuda {
             )
             .map_err(|e| WhisperError::Inference(format!("LN3: {e}")))?;
 
-        // FFN up projection + GELU
+        // FFN up projection + GELU (sync `stream` so `normed3` is ready)
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("LN3 sync: {e}")))?;
         let ffn_up = normed3
             .linear(
                 ctx,
@@ -1772,7 +1775,10 @@ impl WhisperCuda {
             .gelu_with_stream(ctx, stream)
             .map_err(|e| WhisperError::Inference(format!("GELU: {e}")))?;
 
-        // FFN down projection
+        // FFN down projection (sync `stream` so `ffn_gelu` is ready)
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("GELU sync: {e}")))?;
         let ffn_down = ffn_gelu
             .linear(
                 ctx,
@@ -2071,11 +2077,9 @@ impl WhisperCuda {
             return Ok(start.elapsed().as_millis() as u64);
         }
 
-        // Step 1: Upload all weights
+        // Step 1: Upload encoder weights (skip unused decoder uploads unless GPU decoder is enabled)
         self.upload_encoder_weights_to_gpu()?;
         self.upload_conv_weights_to_gpu()?;
-        self.upload_decoder_weights_to_gpu()?;
-        self.init_gpu_decoder_kv_cache_head_first()?;
 
         // Step 2: Run encoder to compile kernels - match actual transcribe_gpu path
         // WAPR-PERF-020: Check which encoder path will be used in transcribe_gpu
@@ -2096,10 +2100,13 @@ impl WhisperCuda {
         };
         let enc_seq_len = enc_output.len() / d_model;
 
-        // Only warm up decoder kernels if GPU decoder will be used
+        // Only upload & warm up decoder weights/kernels if GPU decoder will be used
         if !use_gpu_decoder {
             return Ok(start.elapsed().as_millis() as u64);
         }
+
+        self.upload_decoder_weights_to_gpu()?;
+        self.init_gpu_decoder_kv_cache_head_first()?;
 
         // Step 3: Get context and stream for GPU operations
         let ctx = self.executor.context();
@@ -3099,7 +3106,7 @@ impl WhisperCuda {
         }
 
         let emb_start = (token as usize) * d_model;
-        let token_emb = self.decoder.token_embedding();
+        let token_emb = self.decoder.dense_token_embedding();
         let pos_emb = self.decoder.positional_embedding();
         let max_len = self.config.n_text_ctx as usize;
 
@@ -3257,7 +3264,7 @@ impl WhisperCuda {
         }
 
         let emb_start = (token as usize) * d_model;
-        let token_emb = self.decoder.token_embedding();
+        let token_emb = self.decoder.dense_token_embedding();
         let pos_emb = self.decoder.positional_embedding();
         let max_len = self.config.n_text_ctx as usize;
 
@@ -3290,11 +3297,11 @@ impl WhisperCuda {
         self.project_to_vocab_gpu(&hidden)
     }
 
-    /// GPU-accelerated output projection using direct gemm.
+    /// GPU-accelerated output projection using cached row-major `[n_vocab × d_model]` GEMV.
     ///
-    /// FIX 1 (WAPR-PERF-004): Use `executor.gemm()` directly instead of
-    /// the buggy `gemv_cached`. This allocates fresh GPU buffers per call
-    /// but produces correct results.
+    /// Lazily uploads `"whisper_output_proj"` on first call (in `[N × K]` row-major
+    /// layout matching post-SHIP-007 `GemvKernel`) so subsequent tokens avoid per-call
+    /// H2D weight transfers.
     ///
     /// # Arguments
     ///
@@ -3318,24 +3325,22 @@ impl WhisperCuda {
 
         let mut output = vec![0.0f32; n_vocab];
 
-        // WAPR-PERF-014: Try cached weights first, fall back to direct gemm
-        // GEMV: y[n] = W[n,k] @ x[k] where W = token_embedding [n_vocab × d_model]
+        // GEMV: y[n] = W[n,k] @ x[k] where W = token_embedding [n_vocab × d_model] (row-major [N, K])
         let k = d_model as u32;
         let n = n_vocab as u32;
 
-        if self.executor.has_weights("whisper_output_proj") {
-            // Fast path: use cached weights (persistent GPU buffer, no allocation)
+        if !self.executor.has_weights("whisper_output_proj") {
+            let weights = self.decoder.dense_token_embedding();
             self.executor
-                .gemv_cached("whisper_output_proj", hidden, &mut output, k, n)
-                .map_err(|e| WhisperError::Inference(format!("GPU gemv_cached failed: {e}")))?;
-        } else {
-            // Fallback: allocate per-call (GPU path before executor weights uploaded)
-            let weights = self.decoder.token_embedding();
-            let m = n_vocab as u32;
-            self.executor
-                .gemm(weights, hidden, &mut output, m, 1, k)
-                .map_err(|e| WhisperError::Inference(format!("GPU gemm failed: {e}")))?;
+                .load_weights("whisper_output_proj", &weights)
+                .map_err(|e| {
+                    WhisperError::Inference(format!("Failed to upload output projection: {e}"))
+                })?;
         }
+
+        self.executor
+            .gemv_cached("whisper_output_proj", hidden, &mut output, k, n)
+            .map_err(|e| WhisperError::Inference(format!("GPU gemv_cached failed: {e}")))?;
 
         if std::env::var("WHISPER_DEBUG_GPU").is_ok() {
             let max_val = output.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -3701,30 +3706,19 @@ impl WhisperCuda {
     /// - `dec.L0.ffn_fc1` - FFN first layer
     #[cfg(feature = "cuda")]
     pub fn upload_decoder_weights_to_executor(&mut self) -> WhisperResult<usize> {
-        let d_model = self.config.n_text_state as usize;
         let n_layers = self.config.n_text_layer as usize;
-        let d_ff = d_model * 4;
         let mut total_bytes = 0;
-
-        // Helper to transpose weight matrix from [rows, cols] to [cols, rows]
-        fn transpose_weights(weights: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-            let mut transposed = vec![0.0_f32; weights.len()];
-            for r in 0..rows {
-                for c in 0..cols {
-                    transposed[c * rows + r] = weights[r * cols + c];
-                }
-            }
-            transposed
-        }
 
         for layer_idx in 0..n_layers {
             let block = &self.decoder.blocks()[layer_idx];
 
-            // Self-attention Q/K/V/O (transposed for GPU: [in, out])
-            let w_q_t = transpose_weights(&block.self_attn.w_q().dense_weight(), d_model, d_model);
+            // Self-attention Q/K/V/O (row-major [out, in] = [N, K] for post-SHIP-007 gemv_cached)
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.self_w_q"), &w_q_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.self_w_q"),
+                    &block.self_attn.w_q().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec self_w_q L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3734,10 +3728,12 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec self_b_q L{layer_idx}: {e}")))?;
 
-            let w_k_t = transpose_weights(&block.self_attn.w_k().dense_weight(), d_model, d_model);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.self_w_k"), &w_k_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.self_w_k"),
+                    &block.self_attn.w_k().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec self_w_k L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3747,10 +3743,12 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec self_b_k L{layer_idx}: {e}")))?;
 
-            let w_v_t = transpose_weights(&block.self_attn.w_v().dense_weight(), d_model, d_model);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.self_w_v"), &w_v_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.self_w_v"),
+                    &block.self_attn.w_v().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec self_w_v L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3760,10 +3758,12 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec self_b_v L{layer_idx}: {e}")))?;
 
-            let w_o_t = transpose_weights(&block.self_attn.w_o().dense_weight(), d_model, d_model);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.self_w_o"), &w_o_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.self_w_o"),
+                    &block.self_attn.w_o().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec self_w_o L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3773,12 +3773,13 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec self_b_o L{layer_idx}: {e}")))?;
 
-            // Cross-attention Q/K/V/O
-            let cross_w_q_t =
-                transpose_weights(&block.cross_attn.w_q().dense_weight(), d_model, d_model);
+            // Cross-attention Q/K/V/O (row-major [out, in] = [N, K])
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.cross_w_q"), &cross_w_q_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.cross_w_q"),
+                    &block.cross_attn.w_q().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_w_q L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3788,11 +3789,12 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_b_q L{layer_idx}: {e}")))?;
 
-            let cross_w_k_t =
-                transpose_weights(&block.cross_attn.w_k().dense_weight(), d_model, d_model);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.cross_w_k"), &cross_w_k_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.cross_w_k"),
+                    &block.cross_attn.w_k().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_w_k L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3802,11 +3804,12 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_b_k L{layer_idx}: {e}")))?;
 
-            let cross_w_v_t =
-                transpose_weights(&block.cross_attn.w_v().dense_weight(), d_model, d_model);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.cross_w_v"), &cross_w_v_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.cross_w_v"),
+                    &block.cross_attn.w_v().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_w_v L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3816,11 +3819,12 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_b_v L{layer_idx}: {e}")))?;
 
-            let cross_w_o_t =
-                transpose_weights(&block.cross_attn.w_o().dense_weight(), d_model, d_model);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.cross_w_o"), &cross_w_o_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.cross_w_o"),
+                    &block.cross_attn.w_o().dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_w_o L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3830,21 +3834,25 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("dec cross_b_o L{layer_idx}: {e}")))?;
 
-            // FFN weights (fc1: d_model -> d_ff, fc2: d_ff -> d_model)
-            let fc1_t = transpose_weights(&block.ffn.fc1.dense_weight(), d_ff, d_model);
+            // FFN weights (row-major [out, in] = [N, K])
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.ffn_fc1"), &fc1_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.ffn_fc1"),
+                    &block.ffn.fc1.dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec ffn_fc1 L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
                 .load_weights(&format!("dec.L{layer_idx}.ffn_b1"), &block.ffn.fc1.bias)
                 .map_err(|e| WhisperError::Inference(format!("dec ffn_b1 L{layer_idx}: {e}")))?;
 
-            let fc2_t = transpose_weights(&block.ffn.fc2.dense_weight(), d_model, d_ff);
             total_bytes += self
                 .executor
-                .load_weights(&format!("dec.L{layer_idx}.ffn_fc2"), &fc2_t)
+                .load_weights(
+                    &format!("dec.L{layer_idx}.ffn_fc2"),
+                    &block.ffn.fc2.dense_weight(),
+                )
                 .map_err(|e| WhisperError::Inference(format!("dec ffn_fc2 L{layer_idx}: {e}")))?;
             total_bytes += self
                 .executor
@@ -3880,15 +3888,11 @@ impl WhisperCuda {
                 .map_err(|e| WhisperError::Inference(format!("dec ln3_beta L{layer_idx}: {e}")))?;
         }
 
-        // Output projection weights (token embedding)
-        // WAPR-PERF-014: Token embedding is [n_vocab, d_model] but GEMV kernel expects [k, n]
-        // where k=d_model (input) and n=n_vocab (output), so transpose to [d_model, n_vocab]
-        let n_vocab = self.config.n_vocab as usize;
-        let token_emb = self.decoder.token_embedding();
-        let token_emb_t = transpose_weights(token_emb, n_vocab, d_model);
+        // Output projection weights (token embedding, row-major [n_vocab, d_model] = [N, K])
+        let token_emb = self.decoder.dense_token_embedding();
         total_bytes += self
             .executor
-            .load_weights("dec.output_proj", &token_emb_t)
+            .load_weights("dec.output_proj", &token_emb)
             .map_err(|e| WhisperError::Inference(format!("dec output_proj: {e}")))?;
 
         // Final layer norm

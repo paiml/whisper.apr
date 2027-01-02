@@ -26,8 +26,12 @@
 //! - Radford et al. (2023): "Robust Speech Recognition via Large-Scale Weak Supervision"
 //! - Hansen et al. (2024): "Moonshine: Speech Recognition for Live Transcription and Voice Commands"
 
+#[cfg(all(not(feature = "std"), any(test, feature = "realizar-gpu")))]
+use alloc::borrow::Cow;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
+#[cfg(all(feature = "std", any(test, feature = "realizar-gpu")))]
+use std::borrow::Cow;
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
@@ -2890,6 +2894,21 @@ impl Decoder {
     #[must_use]
     pub fn token_embedding(&self) -> &[f32] {
         &self.token_embedding
+    }
+
+    /// Return token embeddings as dense `[n_vocab * d_model]` f32, dequantizing
+    /// from `token_embedding_f16` when the f32 table was released after fp16 conversion.
+    #[cfg(any(test, feature = "realizar-gpu"))]
+    #[must_use]
+    pub(crate) fn dense_token_embedding(&self) -> Cow<'_, [f32]> {
+        match self.token_embedding_f16 {
+            Some(ref half) if self.token_embedding.is_empty() => {
+                let mut full = vec![0.0_f32; half.len()];
+                crate::simd::dequant_f16_row(half, &mut full);
+                Cow::Owned(full)
+            }
+            _ => Cow::Borrowed(&self.token_embedding),
+        }
     }
 
     /// Get fp16 token embedding reference if converted to fp16
@@ -7953,5 +7972,35 @@ mod tests {
                 cache_opt.self_attn_cache[layer].get_value()
             );
         }
+    }
+
+    #[test]
+    fn test_dense_token_embedding_f32_and_f16_parity() {
+        let config = ModelConfig::tiny();
+        let mut decoder = Decoder::new(&config);
+        let n_elems = decoder.token_embedding().len();
+        for (i, val) in decoder.token_embedding_mut().iter_mut().enumerate() {
+            *val = ((i % 97) as f32 - 48.0) * 0.03125;
+        }
+        let expected = decoder.dense_token_embedding().into_owned();
+        assert_eq!(expected.len(), n_elems);
+
+        // Exercise the unloaded + fp16-only path (empty f32 table, populated token_embedding_f16)
+        let mut f16_decoder = Decoder::new_unloaded(&config);
+        f16_decoder.set_token_embedding_f16_owned(crate::simd::quant_f32_to_f16(&expected));
+        assert!(f16_decoder.token_embedding().is_empty());
+        assert!(f16_decoder.token_embedding_f16().is_some());
+
+        let dequanted = f16_decoder.dense_token_embedding();
+        assert_eq!(dequanted.len(), n_elems);
+        let max_diff = expected
+            .iter()
+            .zip(dequanted.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-3,
+            "fp16 dense_token_embedding max_diff={max_diff}"
+        );
     }
 }
