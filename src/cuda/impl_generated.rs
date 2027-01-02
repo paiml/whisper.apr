@@ -1571,7 +1571,13 @@ impl WhisperCuda {
             )
             .map_err(|e| WhisperError::Inference(format!("LN1: {e}")))?;
 
-        // Q/K/V projections (linear() uses its own stream; sync `stream` so `normed` is ready)
+        // Q/K/V projections:
+        // Bidirectional cross-stream ordering invariant:
+        // 1. `stream -> linear()`: `stream.synchronize()` ensures `normed` is complete before
+        //    `linear()` reads it on its private stream.
+        // 2. `linear() -> stream`: `GpuResidentTensor::linear()` calls `matmul()` and
+        //    `bias_add()`, each of which synchronizes its private stream before returning, so
+        //    returned tensors are complete in device memory before subsequent kernels on `stream`.
         stream
             .synchronize()
             .map_err(|e| WhisperError::Inference(format!("LN1 sync: {e}")))?;
@@ -1646,7 +1652,7 @@ impl WhisperCuda {
         )
         .map_err(|e| WhisperError::Inference(format!("Self attention: {e}")))?;
 
-        // Output projection (sync `stream` so `attn_out` is ready for linear's stream)
+        // Output projection (sync `stream` before `linear()`; `linear()` syncs its own stream on return)
         stream
             .synchronize()
             .map_err(|e| WhisperError::Inference(format!("Self attention sync: {e}")))?;
@@ -1689,7 +1695,7 @@ impl WhisperCuda {
                     )
                     .map_err(|e| WhisperError::Inference(format!("LN2: {e}")))?;
 
-                // Cross-attention Q from decoder hidden state (sync `stream` so `normed2` is ready)
+                // Cross-attention Q (sync `stream` before `linear()`; `linear()` syncs its own stream on return)
                 stream
                     .synchronize()
                     .map_err(|e| WhisperError::Inference(format!("LN2 sync: {e}")))?;
@@ -1719,7 +1725,7 @@ impl WhisperCuda {
                 )
                 .map_err(|e| WhisperError::Inference(format!("Cross attention: {e}")))?;
 
-                // Output projection (sync `stream` so `cross_attn_out` is ready)
+                // Output projection (sync `stream` before `linear()`; `linear()` syncs its own stream on return)
                 stream
                     .synchronize()
                     .map_err(|e| WhisperError::Inference(format!("Cross attention sync: {e}")))?;
@@ -1757,7 +1763,7 @@ impl WhisperCuda {
             )
             .map_err(|e| WhisperError::Inference(format!("LN3: {e}")))?;
 
-        // FFN up projection + GELU (sync `stream` so `normed3` is ready)
+        // FFN up projection + GELU (sync `stream` before `linear()`; `linear()` syncs its own stream on return)
         stream
             .synchronize()
             .map_err(|e| WhisperError::Inference(format!("LN3 sync: {e}")))?;
@@ -1775,7 +1781,7 @@ impl WhisperCuda {
             .gelu_with_stream(ctx, stream)
             .map_err(|e| WhisperError::Inference(format!("GELU: {e}")))?;
 
-        // FFN down projection (sync `stream` so `ffn_gelu` is ready)
+        // FFN down projection (sync `stream` before `linear()`; `linear()` syncs its own stream on return)
         stream
             .synchronize()
             .map_err(|e| WhisperError::Inference(format!("GELU sync: {e}")))?;
@@ -2260,6 +2266,12 @@ impl WhisperCuda {
             .gpu_cross_v_head_first
             .as_mut()
             .ok_or_else(|| WhisperError::Inference("Cross V cache not initialized".into()))?;
+
+        // Ensure any prior work on `stream` producing `encoder_output_gpu` completes before
+        // `linear()` reads it on its private stream (`linear()` syncs its own stream on return).
+        stream
+            .synchronize()
+            .map_err(|e| WhisperError::Inference(format!("cross KV pre-sync: {e}")))?;
 
         // For each layer, project encoder output and reshape to head-first
         for layer_idx in 0..n_layers {
@@ -3105,8 +3117,7 @@ impl WhisperCuda {
             )));
         }
 
-        let emb_start = (token as usize) * d_model;
-        let token_emb = self.decoder.dense_token_embedding();
+        let token_row = self.decoder.token_embedding_row(token as usize)?;
         let pos_emb = self.decoder.positional_embedding();
         let max_len = self.config.n_text_ctx as usize;
 
@@ -3118,7 +3129,7 @@ impl WhisperCuda {
         }
 
         let pos_start = pos * d_model;
-        let token_embedding: Vec<f32> = token_emb[emb_start..emb_start + d_model]
+        let token_embedding: Vec<f32> = token_row
             .iter()
             .zip(&pos_emb[pos_start..pos_start + d_model])
             .map(|(t, p)| t + p)
@@ -3263,8 +3274,7 @@ impl WhisperCuda {
             )));
         }
 
-        let emb_start = (token as usize) * d_model;
-        let token_emb = self.decoder.dense_token_embedding();
+        let token_row = self.decoder.token_embedding_row(token as usize)?;
         let pos_emb = self.decoder.positional_embedding();
         let max_len = self.config.n_text_ctx as usize;
 
@@ -3276,7 +3286,7 @@ impl WhisperCuda {
         }
 
         let pos_start = pos * d_model;
-        let mut x: Vec<f32> = token_emb[emb_start..emb_start + d_model]
+        let mut x: Vec<f32> = token_row
             .iter()
             .zip(&pos_emb[pos_start..pos_start + d_model])
             .map(|(t, p)| t + p)
