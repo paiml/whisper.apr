@@ -24,6 +24,23 @@ use crate::cli::surface::SurfaceFormat;
 use crate::format::validation::validate_apr_bytes;
 use crate::format::{precheck_apr_bytes, AprV2Metadata, AprV2ReaderRef, AprV2Writer};
 
+/// Canonical order of pre-act compliance rules / score dimensions.
+pub(crate) const CANONICAL_RULE_IDS: [&str; 4] = [
+    "model_contract",
+    "audio_input",
+    "memory_plan",
+    "output_contract",
+];
+
+/// Prefix indicating a rule could not be measured (e.g. missing model sizing).
+pub(crate) const UNMEASURED_PREFIX: &str = "unmeasured:";
+
+/// Marker indicating host memory availability could not be read.
+pub(crate) const MEMORY_UNREADABLE_MARKER: &str = "host memory availability unreadable";
+
+/// Marker indicating a rule was reverted in a falsification mask.
+pub(crate) const SKIPPED_RULE_MARKER: &str = "skipped (rule reverted)";
+
 /// Canonical allowed output formats for transcription results.
 const VALID_OUTPUT_FORMATS: &[&str] = &[
     "txt",
@@ -43,7 +60,7 @@ static SELF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Arguments for the `audio` noun (`whisper-apr audio <verb>`).
 #[derive(clap::Args, Debug, Clone)]
 pub struct AudioArgs {
-    /// Audio verb to execute (`comply`).
+    /// Audio verb to execute (`comply`, `score`).
     #[command(subcommand)]
     pub action: AudioAction,
 }
@@ -53,6 +70,8 @@ pub struct AudioArgs {
 pub enum AudioAction {
     /// Check model, audio, memory plan, and output path/format before transcribing.
     Comply(AudioComplyArgs),
+    /// Compute 0-100 per-dimension pre-act readiness score from the comply ledger.
+    Score(crate::cli::audio_score::AudioScoreArgs),
 }
 
 /// Arguments for `whisper-apr audio comply`.
@@ -415,12 +434,12 @@ fn check_memory_plan(sizing: ModelSizing, gpu: bool, env: ComplyEnv) -> Result<S
     };
 
     if need == 0 {
-        return Ok("unmeasured: model sizing unavailable".to_string());
+        return Ok(format!("{UNMEASURED_PREFIX} model sizing unavailable"));
     }
 
     let Some(avail) = env.available_memory_bytes else {
         return Ok(format!(
-            "estimated need {need} bytes (host memory availability unreadable)"
+            "estimated need {need} bytes ({MEMORY_UNREADABLE_MARKER})"
         ));
     };
 
@@ -534,7 +553,7 @@ pub(crate) fn evaluate_comply_with_mask(
         check_model_contract(args.model.as_deref())
     } else {
         (
-            Ok("skipped (rule reverted)".to_string()),
+            Ok(SKIPPED_RULE_MARKER.to_string()),
             ModelSizing {
                 parameter_count: 100_000,
                 file_bytes: 400_000,
@@ -547,7 +566,7 @@ pub(crate) fn evaluate_comply_with_mask(
     let audio_res = if enabled_rules[1] {
         check_audio_input(target)
     } else {
-        Ok("skipped (rule reverted)".to_string())
+        Ok(SKIPPED_RULE_MARKER.to_string())
     };
     record_rule(&mut rules, &mut violations, "audio_input", audio_res);
 
@@ -555,7 +574,7 @@ pub(crate) fn evaluate_comply_with_mask(
     let mem_res = if enabled_rules[2] {
         check_memory_plan(sizing, args.gpu, env)
     } else {
-        Ok("skipped (rule reverted)".to_string())
+        Ok(SKIPPED_RULE_MARKER.to_string())
     };
     record_rule(&mut rules, &mut violations, "memory_plan", mem_res);
 
@@ -563,7 +582,7 @@ pub(crate) fn evaluate_comply_with_mask(
     let out_res = if enabled_rules[3] {
         check_output_contract(args.output.as_deref(), &args.output_format)
     } else {
-        Ok("skipped (rule reverted)".to_string())
+        Ok(SKIPPED_RULE_MARKER.to_string())
     };
     record_rule(&mut rules, &mut violations, "output_contract", out_res);
 
@@ -580,6 +599,17 @@ pub(crate) fn evaluate_comply_with_mask(
         rules,
         violations,
     )
+}
+
+/// Return whether a compliance rule result represents an actual measurement.
+///
+/// Unmeasured rules (e.g. missing model sizing, unreadable host memory, or a
+/// reverted rule) return `false` so `audio score` scores them as `0`.
+#[must_use]
+pub(crate) fn is_rule_measured(rule: &ComplyRuleResult) -> bool {
+    !rule.detail.starts_with(UNMEASURED_PREFIX)
+        && !rule.detail.contains(MEMORY_UNREADABLE_MARKER)
+        && rule.detail != SKIPPED_RULE_MARKER
 }
 
 /// Evaluate `whisper-apr audio comply` against a target with all rules active.
@@ -1044,6 +1074,7 @@ pub fn render_comply_human(report: &ComplyReport) -> String {
 pub fn run_audio(args: &AudioArgs, global: &Args) -> CliResult<CommandResult> {
     match &args.action {
         AudioAction::Comply(comply) => run_audio_comply(comply, global),
+        AudioAction::Score(score) => crate::cli::audio_score::run_audio_score(score, global),
     }
 }
 

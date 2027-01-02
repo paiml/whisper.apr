@@ -135,7 +135,8 @@ pub fn classify_command_intent(path: &str) -> Option<VerbIntent> {
         | "apr rosetta verify" => Some(VerbIntent::Ask),
 
         // Observe: read-only measurements, inspections, diffs, listings, scores
-        "test"
+        "audio score"
+        | "test"
         | "benchmark"
         | "parity"
         | "score"
@@ -236,6 +237,7 @@ pub fn known_intent_paths() -> Vec<&'static str> {
         "apr validate",
         "apr verify-sig",
         "audio comply",
+        "audio score",
         "batch",
         "benchmark",
         "command",
