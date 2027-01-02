@@ -3288,7 +3288,6 @@ impl WhisperCuda {
         encoder_output: &[f32],
         stream: &trueno_gpu::driver::CudaStream,
     ) -> WhisperResult<usize> {
-        let _sync_guard = StreamSyncGuard(stream);
         let d_model = self.config.n_text_state as usize;
         if d_model == 0 || encoder_output.is_empty() || encoder_output.len() % d_model != 0 {
             return Err(WhisperError::Inference(format!(
@@ -3316,6 +3315,9 @@ impl WhisperCuda {
         let ctx = self.executor.context();
         let enc_gpu = GpuResidentTensor::from_host(ctx, encoder_output)
             .map_err(|e| WhisperError::Inference(format!("enc upload: {e}")))?;
+        // Declared after `enc_gpu` so LIFO drop order synchronizes `stream` before
+        // `enc_gpu` is freed if `populate_cross_kv_caches_gpu` returns an error.
+        let _sync_guard = StreamSyncGuard(stream);
         self.populate_cross_kv_caches_gpu(&enc_gpu, stream)?;
         stream
             .synchronize()
