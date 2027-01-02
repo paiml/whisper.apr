@@ -138,6 +138,36 @@ impl LinearWeights {
         }
     }
 
+    /// Create linear weights without pre-allocating the dense f32 weight buffer.
+    ///
+    /// Used by `.apr` model loading so fp16 and owned f32 weight loads avoid
+    /// allocating and zero-touching gigabytes of buffers that are immediately
+    /// replaced or dropped.
+    #[must_use]
+    pub fn new_unloaded(in_features: usize, out_features: usize) -> Self {
+        Self {
+            weight: Vec::new(),
+            bias: vec![0.0; out_features],
+            in_features,
+            out_features,
+            finalized: false,
+            weight_f16: None,
+            weight_i8: None,
+            weight_i8_scales: None,
+            weight_i4: None,
+            weight_i4_scales: None,
+            weight_prepacked_b: None,
+        }
+    }
+
+    /// Ensure a zero-initialized f32 weight buffer exists if neither f32 nor fp16 weights were loaded.
+    pub fn ensure_weight_allocated(&mut self) {
+        if self.weight.is_empty() && self.weight_f16.is_none() {
+            self.weight
+                .resize(self.out_features * self.in_features, 0.0);
+        }
+    }
+
     /// Dense f32 view of the weight matrix, whichever way it is stored.
     ///
     /// The fp16 path frees `weight`, so GPU uploads must read through this
@@ -221,9 +251,25 @@ impl LinearWeights {
     /// Note: This invalidates any cached transposed weights.
     /// Call `finalize_weights()` after setting all weights.
     pub fn set_weight(&mut self, values: &[f32]) {
+        if self.weight.is_empty() {
+            self.weight
+                .resize(self.out_features * self.in_features, 0.0);
+        }
         let len = values.len().min(self.weight.len());
         self.weight[..len].copy_from_slice(&values[..len]);
         self.invalidate_cache();
+    }
+
+    /// Set weight values from an owned f32 buffer without copying when dimensions match.
+    pub fn set_weight_owned(&mut self, values: Vec<f32>) {
+        let expected = self.out_features * self.in_features;
+        if values.len() == expected {
+            self.weight = values;
+            self.invalidate_cache();
+        } else {
+            self.ensure_weight_allocated();
+            self.set_weight(&values);
+        }
     }
 
     /// Set bias values from a slice
@@ -239,6 +285,13 @@ impl LinearWeights {
     pub fn set_weight_f16(&mut self, values: &[u16]) {
         self.weight_f16 = Some(values.to_vec());
         // Free f32 weight memory — fp16 path doesn't need it
+        self.weight = Vec::new();
+        self.invalidate_cache();
+    }
+
+    /// Set weight values from an owned fp16 (u16 bit pattern) buffer without cloning.
+    pub fn set_weight_f16_owned(&mut self, values: Vec<u16>) {
+        self.weight_f16 = Some(values);
         self.weight = Vec::new();
         self.invalidate_cache();
     }
@@ -1150,6 +1203,30 @@ impl MultiHeadAttention {
         }
     }
 
+    /// Create a multi-head attention module with deferred linear weight buffers.
+    #[must_use]
+    pub fn new_unloaded(n_heads: usize, d_model: usize) -> Self {
+        assert!(
+            d_model % n_heads == 0,
+            "d_model ({d_model}) must be divisible by n_heads ({n_heads})"
+        );
+
+        let d_head = d_model / n_heads;
+
+        Self {
+            n_heads,
+            d_model,
+            d_head,
+            w_q: LinearWeights::new_unloaded(d_model, d_model),
+            w_k: LinearWeights::new_unloaded(d_model, d_model),
+            w_v: LinearWeights::new_unloaded(d_model, d_model),
+            w_o: LinearWeights::new_unloaded(d_model, d_model),
+            scale: 1.0 / (d_head as f32).sqrt(),
+            w_qkv_f16: None,
+            b_qkv: None,
+        }
+    }
+
     /// Compute scaled dot-product attention
     ///
     /// Attention(Q, K, V) = softmax(QK^T / sqrt(d_k)) V
@@ -2042,6 +2119,26 @@ impl MultiHeadAttention {
         self.w_o.set_weight(values);
     }
 
+    /// Set query weights from an owned f32 buffer without copying
+    pub fn set_query_weight_owned(&mut self, values: Vec<f32>) {
+        self.w_q.set_weight_owned(values);
+    }
+
+    /// Set key weights from an owned f32 buffer without copying
+    pub fn set_key_weight_owned(&mut self, values: Vec<f32>) {
+        self.w_k.set_weight_owned(values);
+    }
+
+    /// Set value weights from an owned f32 buffer without copying
+    pub fn set_value_weight_owned(&mut self, values: Vec<f32>) {
+        self.w_v.set_weight_owned(values);
+    }
+
+    /// Set output weights from an owned f32 buffer without copying
+    pub fn set_out_weight_owned(&mut self, values: Vec<f32>) {
+        self.w_o.set_weight_owned(values);
+    }
+
     /// Set query bias from a slice
     pub fn set_query_bias(&mut self, values: &[f32]) {
         self.w_q.set_bias(values);
@@ -2080,6 +2177,34 @@ impl MultiHeadAttention {
     /// Set output weights from fp16 (u16 bit patterns)
     pub fn set_out_weight_f16(&mut self, values: &[u16]) {
         self.w_o.set_weight_f16(values);
+    }
+
+    /// Set query weights from owned fp16 (u16 bit patterns) without cloning
+    pub fn set_query_weight_f16_owned(&mut self, values: Vec<u16>) {
+        self.w_q.set_weight_f16_owned(values);
+    }
+
+    /// Set key weights from owned fp16 (u16 bit patterns) without cloning
+    pub fn set_key_weight_f16_owned(&mut self, values: Vec<u16>) {
+        self.w_k.set_weight_f16_owned(values);
+    }
+
+    /// Set value weights from owned fp16 (u16 bit patterns) without cloning
+    pub fn set_value_weight_f16_owned(&mut self, values: Vec<u16>) {
+        self.w_v.set_weight_f16_owned(values);
+    }
+
+    /// Set output weights from owned fp16 (u16 bit patterns) without cloning
+    pub fn set_out_weight_f16_owned(&mut self, values: Vec<u16>) {
+        self.w_o.set_weight_f16_owned(values);
+    }
+
+    /// Ensure all four linear projections have allocated fallback f32 buffers if unloaded
+    pub fn ensure_weights_allocated(&mut self) {
+        self.w_q.ensure_weight_allocated();
+        self.w_k.ensure_weight_allocated();
+        self.w_v.ensure_weight_allocated();
+        self.w_o.ensure_weight_allocated();
     }
 
     /// Convert all linear layer weights to fp16 in-place
@@ -2180,16 +2305,16 @@ impl MultiHeadAttention {
     /// After calling this, `forward_qkv_into` will use a single matvec instead of three.
     /// Must be called after weights are loaded (e.g., after `set_*_weight_f16`).
     pub fn fuse_qkv_weights(&mut self) {
-        // Fuse fp16 QKV weights
+        // Fuse fp16 QKV weights without cloning each projection first
         if let (Some(wq), Some(wk), Some(wv)) = (
-            self.w_q.weight_f16().map(|s| s.to_vec()),
-            self.w_k.weight_f16().map(|s| s.to_vec()),
-            self.w_v.weight_f16().map(|s| s.to_vec()),
+            self.w_q.weight_f16(),
+            self.w_k.weight_f16(),
+            self.w_v.weight_f16(),
         ) {
             let mut fused = Vec::with_capacity(wq.len() + wk.len() + wv.len());
-            fused.extend_from_slice(&wq);
-            fused.extend_from_slice(&wk);
-            fused.extend_from_slice(&wv);
+            fused.extend_from_slice(wq);
+            fused.extend_from_slice(wk);
+            fused.extend_from_slice(wv);
             self.w_qkv_f16 = Some(fused);
         }
 
@@ -3655,6 +3780,71 @@ mod tests {
             assert!(k_sum > 0.0, "d={d}: K all zero");
             assert!(v_sum > 0.0, "d={d}: V all zero");
             let _ = n_heads;
+        }
+    }
+
+    #[test]
+    fn test_linear_weights_unloaded_owned_and_fallback() {
+        // Unloaded starts with empty weight buffer
+        let mut lw = LinearWeights::new_unloaded(4, 3);
+        assert!(lw.weight.is_empty());
+        assert!(lw.weight_f16().is_none());
+
+        // set_weight on unloaded allocates on demand
+        lw.set_weight(&[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(lw.weight.len(), 12);
+        assert_eq!(&lw.weight[..4], &[1.0, 2.0, 3.0, 4.0]);
+
+        // set_weight_owned moves matching buffer without copying
+        let owned: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
+        let owned_ptr = owned.as_ptr();
+        let mut lw_owned = LinearWeights::new_unloaded(4, 3);
+        lw_owned.set_weight_owned(owned);
+        assert_eq!(lw_owned.weight.as_ptr(), owned_ptr);
+
+        // set_weight_f16_owned moves matching fp16 buffer and keeps f32 empty
+        let f16_owned: Vec<u16> = (0..12)
+            .map(|i| half::f16::from_f32(i as f32 * 0.25).to_bits())
+            .collect();
+        let f16_ptr = f16_owned.as_ptr();
+        let mut lw_f16 = LinearWeights::new_unloaded(4, 3);
+        lw_f16.set_weight_f16_owned(f16_owned);
+        assert!(lw_f16.weight.is_empty());
+        assert_eq!(lw_f16.weight_f16().unwrap().as_ptr(), f16_ptr);
+
+        // ensure_weight_allocated allocates zeros only when neither f32 nor f16 is present
+        let mut lw_fallback = LinearWeights::new_unloaded(4, 3);
+        lw_fallback.ensure_weight_allocated();
+        assert_eq!(lw_fallback.weight.len(), 12);
+        assert!(lw_fallback.weight.iter().all(|&v| v == 0.0));
+        // Calling ensure_weight_allocated on an f16 layer must NOT reallocate f32
+        lw_f16.ensure_weight_allocated();
+        assert!(lw_f16.weight.is_empty());
+
+        // MultiHeadAttention::new_unloaded + owned f16 + fuse_qkv_weights matches separate projections
+        let d = 16;
+        let mut attn = MultiHeadAttention::new_unloaded(2, d);
+        let mk = |offset: f32| -> Vec<u16> {
+            (0..d * d)
+                .map(|i| half::f16::from_f32(((i % 13) as f32 + offset) * 0.05).to_bits())
+                .collect()
+        };
+        attn.set_query_weight_f16_owned(mk(1.0));
+        attn.set_key_weight_f16_owned(mk(2.0));
+        attn.set_value_weight_f16_owned(mk(3.0));
+        attn.set_out_weight_f16_owned(mk(4.0));
+        attn.fuse_qkv_weights();
+        assert!(attn.has_fused_qkv());
+        let input: Vec<f32> = (0..d).map(|i| (i as f32 + 1.0) * 0.1).collect();
+        let mut qkv = vec![0.0_f32; 3 * d];
+        attn.forward_qkv_into(&input, &mut qkv).unwrap();
+        let q_sep = attn.w_q.forward_simd(&input, 1).unwrap();
+        let k_sep = attn.w_k.forward_simd(&input, 1).unwrap();
+        let v_sep = attn.w_v.forward_simd(&input, 1).unwrap();
+        for i in 0..d {
+            assert!((qkv[i] - q_sep[i]).abs() < 1e-4);
+            assert!((qkv[d + i] - k_sep[i]).abs() < 1e-4);
+            assert!((qkv[2 * d + i] - v_sep[i]).abs() < 1e-4);
         }
     }
 }

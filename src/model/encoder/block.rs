@@ -44,6 +44,23 @@ impl EncoderBlock {
         }
     }
 
+    /// Create encoder block with deferred linear weight buffers
+    #[must_use]
+    pub fn new_unloaded(d_model: usize, n_heads: usize, d_ff: usize) -> Self {
+        Self {
+            self_attn: MultiHeadAttention::new_unloaded(n_heads, d_model),
+            ln1: LayerNorm::new(d_model),
+            ffn: FeedForward::new_unloaded(d_model, d_ff),
+            ln2: LayerNorm::new(d_model),
+        }
+    }
+
+    /// Ensure all linear layers in this block have fallback f32 buffers if unloaded
+    pub fn ensure_weights_allocated(&mut self) {
+        self.self_attn.ensure_weights_allocated();
+        self.ffn.ensure_weights_allocated();
+    }
+
     /// Forward pass: x + Attention(LN(x)) then x + FFN(LN(x))
     pub fn forward(&self, x: &[f32]) -> WhisperResult<Vec<f32>> {
         // Pre-norm self-attention with residual

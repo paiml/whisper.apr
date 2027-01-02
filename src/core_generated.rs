@@ -2514,7 +2514,7 @@ impl WhisperApr {
 
         // Phase 2: Loading encoder
         callback(&tracker.to_progress());
-        let mut encoder = model::Encoder::new(&config);
+        let mut encoder = model::Encoder::new_unloaded(&config);
         if is_f16 {
             Self::load_encoder_weights_f16(&reader, &mut encoder, &mut tracker, callback);
         } else {
@@ -2527,7 +2527,7 @@ impl WhisperApr {
 
         // Phase 3: Loading decoder
         callback(&tracker.to_progress());
-        let mut decoder = model::Decoder::new(&config);
+        let mut decoder = model::Decoder::new_unloaded(&config);
         if is_f16 {
             // fp16 model: load decoder weights as raw fp16 u16 for fast inference
             Self::load_decoder_weights_f16(&reader, &mut decoder, &mut tracker, callback);
@@ -2537,7 +2537,7 @@ impl WhisperApr {
             // memory-bound single-token inference and enables fused QKV projection
             decoder.convert_to_f16();
         }
-        // Finalize decoder — cache transposed weights + fuse QKV for fast inference
+        // Finalize decoder once — cache transposed embeddings + fuse QKV for fast inference
         decoder.finalize_weights();
         tracker.next_phase();
 
@@ -2628,14 +2628,33 @@ impl WhisperApr {
         }
     }
 
-    /// Load tensor as raw fp16 u16 bit patterns
+    /// Load tensor as raw fp16 u16 bit patterns (only when stored as `TensorDType::F16`).
     fn load_f16_raw(reader: &format::AprV2ReaderRef<'_>, name: &str) -> Option<Vec<u16>> {
+        let entry = reader.get_tensor(name)?;
+        if entry.dtype != format::TensorDType::F16 {
+            return None;
+        }
         let raw = reader.get_tensor_data(name)?;
         Some(
             raw.chunks_exact(2)
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect(),
         )
+    }
+
+    /// Dequantize a raw fp16 slice into an owned `Vec<f32>` (parallel for large tensors).
+    fn dequant_f16_to_f32_vec(f16_data: &[u16]) -> Vec<f32> {
+        let mut out = vec![0.0_f32; f16_data.len()];
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        if f16_data.len() >= 65_536 {
+            use rayon::prelude::*;
+            out.par_chunks_mut(4096)
+                .zip(f16_data.par_chunks(4096))
+                .for_each(|(dst, src)| crate::simd::dequant_f16_row(src, dst));
+            return out;
+        }
+        crate::simd::dequant_f16_row(f16_data, &mut out);
+        out
     }
 
     /// Populate SentencePiece tokenizer from APR vocabulary
@@ -2740,6 +2759,43 @@ impl WhisperApr {
             }
         } else {
             // Whisper encoder: MHA + GELU + LayerNorm (HuggingFace naming: encoder.layers.N.*)
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                use rayon::prelude::*;
+                let _ = n_layers;
+                tracker.update_phase_progress(0.0);
+                callback(&tracker.to_progress());
+                encoder
+                    .blocks_mut()
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(layer_idx, block)| {
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}.self_attn_layer_norm"),
+                            &mut block.ln1,
+                        );
+                        Self::load_attention_weights(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}.self_attn"),
+                            &mut block.self_attn,
+                        );
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}.final_layer_norm"),
+                            &mut block.ln2,
+                        );
+                        Self::load_ffn_weights(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}"),
+                            &mut block.ffn,
+                        );
+                        block.ensure_weights_allocated();
+                    });
+                tracker.update_phase_progress(1.0);
+                callback(&tracker.to_progress());
+            }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
             for layer_idx in 0..n_layers {
                 let progress = layer_idx as f32 / n_layers as f32;
                 tracker.update_phase_progress(progress);
@@ -2774,6 +2830,7 @@ impl WhisperApr {
                     &format!("encoder.layers.{layer_idx}"),
                     &mut block.ffn,
                 );
+                block.ensure_weights_allocated();
             }
         }
 
@@ -2855,6 +2912,43 @@ impl WhisperApr {
                 );
             }
         } else {
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                use rayon::prelude::*;
+                let _ = n_layers;
+                tracker.update_phase_progress(0.0);
+                callback(&tracker.to_progress());
+                encoder
+                    .blocks_mut()
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(layer_idx, block)| {
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}.self_attn_layer_norm"),
+                            &mut block.ln1,
+                        );
+                        Self::load_attention_weights_f16(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}.self_attn"),
+                            &mut block.self_attn,
+                        );
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}.final_layer_norm"),
+                            &mut block.ln2,
+                        );
+                        Self::load_ffn_weights_f16(
+                            reader,
+                            &format!("encoder.layers.{layer_idx}"),
+                            &mut block.ffn,
+                        );
+                        block.ensure_weights_allocated();
+                    });
+                tracker.update_phase_progress(1.0);
+                callback(&tracker.to_progress());
+            }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
             for layer_idx in 0..n_layers {
                 let progress = layer_idx as f32 / n_layers as f32;
                 tracker.update_phase_progress(progress);
@@ -2880,6 +2974,7 @@ impl WhisperApr {
                     &format!("encoder.layers.{layer_idx}"),
                     &mut block.ffn,
                 );
+                block.ensure_weights_allocated();
             }
         }
 
@@ -2908,9 +3003,9 @@ impl WhisperApr {
             .or_else(|| reader.get_tensor_as_f32("decoder.token_embedding.weight"))
             .or_else(|| reader.get_tensor_as_f32("decoder.token_embedding"));
         if let Some(te) = te_result {
-            let target = decoder.token_embedding_mut();
-            let len = te.len().min(target.len());
-            target[..len].copy_from_slice(&te[..len]);
+            decoder.set_token_embedding_owned(te);
+        } else {
+            decoder.ensure_token_embedding_allocated();
         }
 
         // Load positional embedding if available (HF uses embed_positions.weight)
@@ -2982,6 +3077,53 @@ impl WhisperApr {
             }
         } else {
             // Whisper decoder: MHA + GELU + LayerNorm
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                use rayon::prelude::*;
+                let _ = n_layers;
+                tracker.update_phase_progress(0.0);
+                callback(&tracker.to_progress());
+                decoder
+                    .blocks_mut()
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(layer_idx, block)| {
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("decoder.layers.{layer_idx}.self_attn_layer_norm"),
+                            &mut block.ln1,
+                        );
+                        Self::load_attention_weights(
+                            reader,
+                            &format!("decoder.layers.{layer_idx}.self_attn"),
+                            &mut block.self_attn,
+                        );
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("decoder.layers.{layer_idx}.encoder_attn_layer_norm"),
+                            &mut block.ln2,
+                        );
+                        Self::load_attention_weights(
+                            reader,
+                            &format!("decoder.layers.{layer_idx}.encoder_attn"),
+                            &mut block.cross_attn,
+                        );
+                        Self::load_layer_norm_weights(
+                            reader,
+                            &format!("decoder.layers.{layer_idx}.final_layer_norm"),
+                            &mut block.ln3,
+                        );
+                        Self::load_ffn_weights(
+                            reader,
+                            &format!("decoder.layers.{layer_idx}"),
+                            &mut block.ffn,
+                        );
+                        block.ensure_weights_allocated();
+                    });
+                tracker.update_phase_progress(1.0);
+                callback(&tracker.to_progress());
+            }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
             for layer_idx in 0..n_layers {
                 let progress = layer_idx as f32 / n_layers as f32;
                 tracker.update_phase_progress(progress);
@@ -3030,23 +3172,21 @@ impl WhisperApr {
                     &format!("decoder.layers.{layer_idx}"),
                     &mut block.ffn,
                 );
+                block.ensure_weights_allocated();
             }
 
             // Load Whisper final layer norm
             Self::load_layer_norm_weights(reader, "decoder.layer_norm", decoder.ln_post_mut());
         }
-
-        // Finalize decoder - recompute cached transpose for token embeddings
-        decoder.finalize_weights();
     }
 
     /// Load decoder weights from fp16 .apr reader
     ///
     /// For fp16 models, decoder linear layer weights are loaded as raw u16 fp16
     /// bit patterns (no dequant) for the fp16 inference path. Token embeddings
-    /// are loaded as f32 (needed for embedding lookup), then converted to fp16
-    /// for fast project_to_vocab. LayerNorm weights/biases are loaded as f32
-    /// (negligible size, need full precision).
+    /// stored as fp16 are loaded directly as raw u16 for `project_to_vocab` and
+    /// dequantized once into f32 for embedding lookup (avoiding f16->f32->f16
+    /// re-quantization). LayerNorm weights/biases are loaded as f32.
     fn load_decoder_weights_f16(
         reader: &format::AprV2ReaderRef<'_>,
         decoder: &mut model::Decoder,
@@ -3055,15 +3195,27 @@ impl WhisperApr {
     ) {
         let n_layers = decoder.n_layers();
 
-        // Token embedding: load as f32 (needed for embedding lookup), then convert to fp16
-        let te_result = reader
-            .get_tensor_as_f32("decoder.embed_tokens.weight")
-            .or_else(|| reader.get_tensor_as_f32("decoder.token_embedding.weight"))
-            .or_else(|| reader.get_tensor_as_f32("decoder.token_embedding"));
-        if let Some(te) = te_result {
-            let target = decoder.token_embedding_mut();
-            let len = te.len().min(target.len());
-            target[..len].copy_from_slice(&te[..len]);
+        // Token embedding: preserve raw fp16 directly when stored as F16
+        let te_name = [
+            "decoder.embed_tokens.weight",
+            "decoder.token_embedding.weight",
+            "decoder.token_embedding",
+        ]
+        .into_iter()
+        .find(|name| reader.get_tensor(name).is_some());
+        if let Some(name) = te_name {
+            if let Some(f16_emb) = Self::load_f16_raw(reader, name) {
+                let f32_emb = Self::dequant_f16_to_f32_vec(&f16_emb);
+                decoder.set_token_embedding_owned(f32_emb);
+                decoder.set_token_embedding_f16_owned(f16_emb);
+            } else if let Some(te) = reader.get_tensor_as_f32(name) {
+                decoder.set_token_embedding_owned(te);
+                decoder.convert_embeddings_to_f16();
+            } else {
+                decoder.ensure_token_embedding_allocated();
+            }
+        } else {
+            decoder.ensure_token_embedding_allocated();
         }
 
         // Positional embedding (f32 — small, need full precision)
@@ -3077,6 +3229,53 @@ impl WhisperApr {
         }
 
         // Whisper decoder blocks: load weights as fp16, biases/norms as f32
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            use rayon::prelude::*;
+            let _ = n_layers;
+            tracker.update_phase_progress(0.0);
+            callback(&tracker.to_progress());
+            decoder
+                .blocks_mut()
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(layer_idx, block)| {
+                    Self::load_layer_norm_weights(
+                        reader,
+                        &format!("decoder.layers.{layer_idx}.self_attn_layer_norm"),
+                        &mut block.ln1,
+                    );
+                    Self::load_attention_weights_f16(
+                        reader,
+                        &format!("decoder.layers.{layer_idx}.self_attn"),
+                        &mut block.self_attn,
+                    );
+                    Self::load_layer_norm_weights(
+                        reader,
+                        &format!("decoder.layers.{layer_idx}.encoder_attn_layer_norm"),
+                        &mut block.ln2,
+                    );
+                    Self::load_attention_weights_f16(
+                        reader,
+                        &format!("decoder.layers.{layer_idx}.encoder_attn"),
+                        &mut block.cross_attn,
+                    );
+                    Self::load_layer_norm_weights(
+                        reader,
+                        &format!("decoder.layers.{layer_idx}.final_layer_norm"),
+                        &mut block.ln3,
+                    );
+                    Self::load_ffn_weights_f16(
+                        reader,
+                        &format!("decoder.layers.{layer_idx}"),
+                        &mut block.ffn,
+                    );
+                    block.ensure_weights_allocated();
+                });
+            tracker.update_phase_progress(1.0);
+            callback(&tracker.to_progress());
+        }
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         for layer_idx in 0..n_layers {
             let progress = layer_idx as f32 / n_layers as f32;
             tracker.update_phase_progress(progress);
@@ -3123,14 +3322,11 @@ impl WhisperApr {
                 &format!("decoder.layers.{layer_idx}"),
                 &mut block.ffn,
             );
+            block.ensure_weights_allocated();
         }
 
         // Final layer norm (f32)
         Self::load_layer_norm_weights(reader, "decoder.layer_norm", decoder.ln_post_mut());
-
-        // Finalize and convert token embeddings to fp16 for project_to_vocab
-        decoder.finalize_weights();
-        decoder.convert_embeddings_to_f16();
     }
 
     /// Load layer norm weights
@@ -3157,25 +3353,25 @@ impl WhisperApr {
     ) {
         // Load query, key, value projections - weights and biases
         if let Some(q_weight) = reader.get_tensor_as_f32(&format!("{prefix}.q_proj.weight")) {
-            attn.set_query_weight(&q_weight);
+            attn.set_query_weight_owned(q_weight);
         }
         if let Some(q_bias) = reader.get_tensor_as_f32(&format!("{prefix}.q_proj.bias")) {
             attn.set_query_bias(&q_bias);
         }
         if let Some(k_weight) = reader.get_tensor_as_f32(&format!("{prefix}.k_proj.weight")) {
-            attn.set_key_weight(&k_weight);
+            attn.set_key_weight_owned(k_weight);
         }
         if let Some(k_bias) = reader.get_tensor_as_f32(&format!("{prefix}.k_proj.bias")) {
             attn.set_key_bias(&k_bias);
         }
         if let Some(v_weight) = reader.get_tensor_as_f32(&format!("{prefix}.v_proj.weight")) {
-            attn.set_value_weight(&v_weight);
+            attn.set_value_weight_owned(v_weight);
         }
         if let Some(v_bias) = reader.get_tensor_as_f32(&format!("{prefix}.v_proj.bias")) {
             attn.set_value_bias(&v_bias);
         }
         if let Some(out_weight) = reader.get_tensor_as_f32(&format!("{prefix}.out_proj.weight")) {
-            attn.set_out_weight(&out_weight);
+            attn.set_out_weight_owned(out_weight);
         }
         if let Some(out_bias) = reader.get_tensor_as_f32(&format!("{prefix}.out_proj.bias")) {
             attn.set_out_bias(&out_bias);
@@ -3189,13 +3385,13 @@ impl WhisperApr {
         ffn: &mut model::FeedForward,
     ) {
         if let Some(fc1_weight) = reader.get_tensor_as_f32(&format!("{prefix}.fc1.weight")) {
-            ffn.fc1.set_weight(&fc1_weight);
+            ffn.fc1.set_weight_owned(fc1_weight);
         }
         if let Some(fc1_bias) = reader.get_tensor_as_f32(&format!("{prefix}.fc1.bias")) {
             ffn.fc1.set_bias(&fc1_bias);
         }
         if let Some(fc2_weight) = reader.get_tensor_as_f32(&format!("{prefix}.fc2.weight")) {
-            ffn.fc2.set_weight(&fc2_weight);
+            ffn.fc2.set_weight_owned(fc2_weight);
         }
         if let Some(fc2_bias) = reader.get_tensor_as_f32(&format!("{prefix}.fc2.bias")) {
             ffn.fc2.set_bias(&fc2_bias);
@@ -3205,24 +3401,37 @@ impl WhisperApr {
     /// Load attention weights as raw fp16 (u16 bit patterns) for fp16 models.
     ///
     /// Biases are loaded as f32 (negligible size). Weights are loaded as raw u16
-    /// to enable the fp16 inference path (tiled_matvec_f16).
+    /// to enable the fp16 inference path (tiled_matvec_f16), falling back to f32
+    /// if a mixed-dtype file stores a projection as f32.
     fn load_attention_weights_f16(
         reader: &format::AprV2ReaderRef<'_>,
         prefix: &str,
         attn: &mut model::MultiHeadAttention,
     ) {
-        // Weights: load as raw fp16 u16 bit patterns
-        if let Some(q_weight) = Self::load_f16_raw(reader, &format!("{prefix}.q_proj.weight")) {
-            attn.set_query_weight_f16(&q_weight);
+        // Weights: load as raw fp16 u16 bit patterns (owned, zero clone)
+        let q_name = format!("{prefix}.q_proj.weight");
+        if let Some(q_weight) = Self::load_f16_raw(reader, &q_name) {
+            attn.set_query_weight_f16_owned(q_weight);
+        } else if let Some(q_weight) = reader.get_tensor_as_f32(&q_name) {
+            attn.set_query_weight_owned(q_weight);
         }
-        if let Some(k_weight) = Self::load_f16_raw(reader, &format!("{prefix}.k_proj.weight")) {
-            attn.set_key_weight_f16(&k_weight);
+        let k_name = format!("{prefix}.k_proj.weight");
+        if let Some(k_weight) = Self::load_f16_raw(reader, &k_name) {
+            attn.set_key_weight_f16_owned(k_weight);
+        } else if let Some(k_weight) = reader.get_tensor_as_f32(&k_name) {
+            attn.set_key_weight_owned(k_weight);
         }
-        if let Some(v_weight) = Self::load_f16_raw(reader, &format!("{prefix}.v_proj.weight")) {
-            attn.set_value_weight_f16(&v_weight);
+        let v_name = format!("{prefix}.v_proj.weight");
+        if let Some(v_weight) = Self::load_f16_raw(reader, &v_name) {
+            attn.set_value_weight_f16_owned(v_weight);
+        } else if let Some(v_weight) = reader.get_tensor_as_f32(&v_name) {
+            attn.set_value_weight_owned(v_weight);
         }
-        if let Some(out_weight) = Self::load_f16_raw(reader, &format!("{prefix}.out_proj.weight")) {
-            attn.set_out_weight_f16(&out_weight);
+        let out_name = format!("{prefix}.out_proj.weight");
+        if let Some(out_weight) = Self::load_f16_raw(reader, &out_name) {
+            attn.set_out_weight_f16_owned(out_weight);
+        } else if let Some(out_weight) = reader.get_tensor_as_f32(&out_name) {
+            attn.set_out_weight_owned(out_weight);
         }
         // Biases: always load as f32 (negligible size, needed at full precision)
         if let Some(q_bias) = reader.get_tensor_as_f32(&format!("{prefix}.q_proj.bias")) {
@@ -3247,14 +3456,20 @@ impl WhisperApr {
         prefix: &str,
         ffn: &mut model::FeedForward,
     ) {
-        if let Some(fc1_weight) = Self::load_f16_raw(reader, &format!("{prefix}.fc1.weight")) {
-            ffn.fc1.set_weight_f16(&fc1_weight);
+        let fc1_name = format!("{prefix}.fc1.weight");
+        if let Some(fc1_weight) = Self::load_f16_raw(reader, &fc1_name) {
+            ffn.fc1.set_weight_f16_owned(fc1_weight);
+        } else if let Some(fc1_weight) = reader.get_tensor_as_f32(&fc1_name) {
+            ffn.fc1.set_weight_owned(fc1_weight);
         }
         if let Some(fc1_bias) = reader.get_tensor_as_f32(&format!("{prefix}.fc1.bias")) {
             ffn.fc1.set_bias(&fc1_bias);
         }
-        if let Some(fc2_weight) = Self::load_f16_raw(reader, &format!("{prefix}.fc2.weight")) {
-            ffn.fc2.set_weight_f16(&fc2_weight);
+        let fc2_name = format!("{prefix}.fc2.weight");
+        if let Some(fc2_weight) = Self::load_f16_raw(reader, &fc2_name) {
+            ffn.fc2.set_weight_f16_owned(fc2_weight);
+        } else if let Some(fc2_weight) = reader.get_tensor_as_f32(&fc2_name) {
+            ffn.fc2.set_weight_owned(fc2_weight);
         }
         if let Some(fc2_bias) = reader.get_tensor_as_f32(&format!("{prefix}.fc2.bias")) {
             ffn.fc2.set_bias(&fc2_bias);
@@ -5028,6 +5243,160 @@ mod tests {
         assert!(
             msg.contains("checksum"),
             "refusal must name a checksum failure, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_load_from_apr_f16_owned_and_bit_exact_embedding() {
+        // Minimal 1-layer Whisper config with tiny dimensions for fast f16 round-trip verification
+        let cfg = model::ModelConfig {
+            model_type: ModelType::Tiny,
+            n_vocab: 32,
+            n_audio_ctx: 8,
+            n_audio_state: 8,
+            n_audio_head: 2,
+            n_audio_layer: 1,
+            n_text_ctx: 8,
+            n_text_state: 8,
+            n_text_head: 2,
+            n_text_layer: 1,
+            n_mels: 80,
+            audio_frontend: model::AudioFrontend::MelFilterbank,
+            positional_encoding: model::PositionalEncoding::Sinusoidal,
+            ffn_activation: format::FfnActivation::Gelu,
+            attention_type: model::AttentionType::Mha,
+            model_family: format::ModelFamily::Whisper,
+        };
+        let meta = format::build_whisper_metadata(&cfg, "test-f16");
+        let mut writer = format::AprV2Writer::new(meta);
+
+        let f16_bytes = |bits: &[u16]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(bits.len() * 2);
+            for &b in bits {
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            out
+        };
+        let mk_f16 = |len: usize, seed: usize| -> Vec<u16> {
+            (0..len)
+                .map(|i| {
+                    let v = (((i + seed) % 19) as f32 - 9.0) * 0.05;
+                    half::f16::from_f32(v).to_bits()
+                })
+                .collect()
+        };
+
+        let d = cfg.n_audio_state as usize;
+        let d_ff = d * 4;
+        let n_vocab = cfg.n_vocab as usize;
+
+        // First .weight tensor determines is_f16
+        let emb_bits = mk_f16(n_vocab * d, 7);
+        writer.add_tensor(
+            "decoder.embed_tokens.weight",
+            format::TensorDType::F16,
+            vec![n_vocab, d],
+            f16_bytes(&emb_bits),
+        );
+
+        // Encoder layer 0 f16 projections
+        for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            writer.add_tensor(
+                format!("encoder.layers.0.self_attn.{proj}.weight"),
+                format::TensorDType::F16,
+                vec![d, d],
+                f16_bytes(&mk_f16(d * d, proj.len())),
+            );
+        }
+        writer.add_tensor(
+            "encoder.layers.0.fc1.weight",
+            format::TensorDType::F16,
+            vec![d_ff, d],
+            f16_bytes(&mk_f16(d_ff * d, 11)),
+        );
+        writer.add_tensor(
+            "encoder.layers.0.fc2.weight",
+            format::TensorDType::F16,
+            vec![d, d_ff],
+            f16_bytes(&mk_f16(d * d_ff, 13)),
+        );
+
+        // Decoder layer 0 f16 projections
+        for attn in ["self_attn", "encoder_attn"] {
+            for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                writer.add_tensor(
+                    format!("decoder.layers.0.{attn}.{proj}.weight"),
+                    format::TensorDType::F16,
+                    vec![d, d],
+                    f16_bytes(&mk_f16(d * d, attn.len() + proj.len())),
+                );
+            }
+        }
+        writer.add_tensor(
+            "decoder.layers.0.fc1.weight",
+            format::TensorDType::F16,
+            vec![d_ff, d],
+            f16_bytes(&mk_f16(d_ff * d, 17)),
+        );
+        writer.add_tensor(
+            "decoder.layers.0.fc2.weight",
+            format::TensorDType::F16,
+            vec![d, d_ff],
+            f16_bytes(&mk_f16(d * d_ff, 19)),
+        );
+
+        let bytes = writer.write().expect("writer should succeed");
+        let whisper = WhisperApr::load_from_apr(&bytes).expect("f16 apr should load");
+
+        // Encoder & decoder weights stored as fp16 with empty f32 buffers
+        let enc_blk = &whisper.encoder().blocks()[0];
+        assert!(enc_blk.self_attn.w_q().weight.is_empty());
+        assert!(enc_blk.self_attn.w_q().weight_f16().is_some());
+        assert!(enc_blk.ffn.fc1.weight.is_empty());
+        assert!(enc_blk.ffn.fc1.weight_f16().is_some());
+
+        let dec_blk = &whisper.decoder().blocks()[0];
+        assert!(dec_blk.self_attn.w_q().weight.is_empty());
+        assert!(dec_blk.self_attn.w_q().weight_f16().is_some());
+        assert!(dec_blk.self_attn.has_fused_qkv());
+        assert!(dec_blk.cross_attn.has_fused_qkv());
+
+        // Token embedding fp16 is bit-exact to the stored APR tensor (zero f16->f32->f16 re-quant)
+        assert_eq!(
+            whisper.decoder().token_embedding_f16(),
+            Some(emb_bits.as_slice())
+        );
+        assert_eq!(whisper.decoder().token_embedding().len(), n_vocab * d);
+
+        // Single-token and multi-token forward passes run cleanly with finite logits
+        let enc_out = vec![0.1_f32; 4 * d];
+        let logits_1 = whisper
+            .decoder()
+            .forward(&[1], &enc_out)
+            .expect("single-token decode");
+        assert_eq!(logits_1.len(), n_vocab);
+        assert!(logits_1.iter().all(|v| v.is_finite()));
+
+        let logits_2 = whisper
+            .decoder()
+            .forward(&[1, 2], &enc_out)
+            .expect("multi-token decode");
+        assert_eq!(logits_2.len(), 2 * n_vocab);
+        assert!(logits_2.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_load_from_apr_partial_fixture_still_runnable() {
+        // create_test_apr() has no layer weight tensors; ensure fallback allocation keeps it runnable
+        let data = format::create_test_apr();
+        let whisper = WhisperApr::load_from_apr(&data).expect("partial fixture should load");
+        let enc_blk = &whisper.encoder().blocks()[0];
+        assert!(!enc_blk.self_attn.w_q().weight.is_empty());
+        let dec_blk = &whisper.decoder().blocks()[0];
+        assert!(dec_blk.self_attn.w_q().weight_f16().is_some());
+        assert_eq!(
+            whisper.decoder().token_embedding().len(),
+            whisper.decoder().n_vocab() * whisper.decoder().d_model()
         );
     }
 

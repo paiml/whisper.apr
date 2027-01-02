@@ -305,15 +305,61 @@ pub fn matmul_raw(
     output
 }
 
-/// SIMD-accelerated matrix transpose
+/// Transpose column strip `c0..c_end` of `a` (`rows × cols`) into `strip` (`(c_end - c0) × rows`).
+fn transpose_tile_strip(
+    a: &[f32],
+    rows: usize,
+    cols: usize,
+    c0: usize,
+    c_end: usize,
+    strip: &mut [f32],
+) {
+    const TILE: usize = 32;
+    let mut r0 = 0;
+    while r0 < rows {
+        let r_end = (r0 + TILE).min(rows);
+        for r in r0..r_end {
+            let src_row = &a[r * cols..];
+            for c in c0..c_end {
+                strip[(c - c0) * rows + r] = src_row[c];
+            }
+        }
+        r0 += TILE;
+    }
+}
+
+/// Cache-blocked (and rayon-parallel for large matrices) matrix transpose.
+///
+/// Single allocation with zero extra copies.
 #[must_use]
 pub fn transpose(a: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    const TILE: usize = 32;
     assert_eq!(a.len(), rows * cols, "dimensions mismatch");
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
 
-    let Ok(ma) = Matrix::from_vec(rows, cols, a.to_vec()) else {
-        return vec![0.0; rows * cols];
-    };
-    ma.transpose().as_slice().to_vec()
+    let mut out = vec![0.0_f32; rows * cols];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if rows * cols >= 65_536 && cols >= TILE {
+        use rayon::prelude::*;
+        out.par_chunks_mut(TILE * rows)
+            .enumerate()
+            .for_each(|(strip_idx, strip)| {
+                let c0 = strip_idx * TILE;
+                let c_end = (c0 + TILE).min(cols);
+                transpose_tile_strip(a, rows, cols, c0, c_end, strip);
+            });
+        return out;
+    }
+
+    for (strip_idx, strip) in out.chunks_mut(TILE * rows).enumerate() {
+        let c0 = strip_idx * TILE;
+        let c_end = (c0 + TILE).min(cols);
+        transpose_tile_strip(a, rows, cols, c0, c_end, strip);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -435,6 +481,32 @@ mod tests {
         let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let result = transpose(&a, 3, 2);
         assert!(vec_approx_eq(&result, &[1.0, 3.0, 5.0, 2.0, 4.0, 6.0]));
+    }
+
+    #[test]
+    fn test_transpose_blocked_and_parallel_matches_reference() {
+        // Empty edges
+        assert!(transpose(&[], 0, 0).is_empty());
+        assert!(transpose(&[], 0, 17).is_empty());
+        assert!(transpose(&[], 17, 0).is_empty());
+
+        // Edge shapes + non-multiple-of-32 + large parallel threshold (>= 65_536)
+        for &(rows, cols) in &[(1, 7), (7, 1), (37, 53), (64, 64), (300, 250)] {
+            let input: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i % 997) as f32) * 0.125 - 40.0)
+                .collect();
+            let got = transpose(&input, rows, cols);
+            assert_eq!(got.len(), rows * cols, "shape ({rows}, {cols})");
+            for r in 0..rows {
+                for c in 0..cols {
+                    assert_eq!(
+                        got[c * rows + r],
+                        input[r * cols + c],
+                        "mismatch at ({r}, {c}) for ({rows}, {cols})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
