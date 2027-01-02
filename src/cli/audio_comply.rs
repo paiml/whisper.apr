@@ -332,30 +332,69 @@ fn summarize_validation_report(
     ))
 }
 
-fn check_model_contract(model_path: Option<&Path>) -> (Result<String, String>, ModelSizing) {
-    let Some(path) = model_path else {
-        return (
-            Err("model file is required (--model <path.apr>)".to_string()),
-            ModelSizing::default(),
-        );
-    };
-    let bytes = match read_model_file(path) {
-        Ok(b) => b,
-        Err(msg) => return (Err(msg), ModelSizing::default()),
-    };
-    let file_bytes = bytes.len() as u64;
+fn check_parakeet_model_contract(
+    bytes: &[u8],
+    file_bytes: u64,
+) -> (Result<String, String>, ModelSizing) {
     let fallback_sizing = ModelSizing {
         parameter_count: 0,
         file_bytes,
     };
+    match crate::format::parakeet_apr_io::read_parakeet_apr_bytes(bytes) {
+        Ok(bundle) => {
+            let f32_params: u64 = bundle
+                .f32_tensors
+                .iter()
+                .map(|(_, shape, _)| {
+                    shape
+                        .iter()
+                        .fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
+                })
+                .fold(0u64, u64::saturating_add);
+            let int4_params: u64 = bundle
+                .int4_tensors
+                .iter()
+                .map(|(_, tensor)| {
+                    tensor
+                        .shape
+                        .iter()
+                        .fold(1u64, |acc, &d| acc.saturating_mul(d as u64))
+                })
+                .fold(0u64, u64::saturating_add);
+            let parameter_count = f32_params.saturating_add(int4_params);
+            (
+                Ok(format!(
+                    "valid Parakeet APR2_TDT ({}, {} tensors, {} params)",
+                    bundle.metadata.arch, bundle.metadata.num_tensors, parameter_count
+                )),
+                ModelSizing {
+                    parameter_count,
+                    file_bytes,
+                },
+            )
+        }
+        Err(e) => (
+            Err(format!("model Parakeet APR2_TDT parse failed: {e}")),
+            fallback_sizing,
+        ),
+    }
+}
 
-    if let Err(e) = precheck_apr_bytes(&bytes) {
+fn check_apr_v2_model_contract(
+    bytes: &[u8],
+    file_bytes: u64,
+) -> (Result<String, String>, ModelSizing) {
+    let fallback_sizing = ModelSizing {
+        parameter_count: 0,
+        file_bytes,
+    };
+    if let Err(e) = precheck_apr_bytes(bytes) {
         return (
             Err(format!("model APR precheck failed: {e}")),
             fallback_sizing,
         );
     }
-    let reader = match AprV2ReaderRef::from_bytes(&bytes) {
+    let reader = match AprV2ReaderRef::from_bytes(bytes) {
         Ok(r) => r,
         Err(e) => return (Err(format!("model APR parse failed: {e}")), fallback_sizing),
     };
@@ -376,14 +415,51 @@ fn check_model_contract(model_path: Option<&Path>) -> (Result<String, String>, M
         file_bytes,
     };
 
-    let res = match validate_apr_bytes(&bytes) {
+    let res = match validate_apr_bytes(bytes) {
         Ok(report) => summarize_validation_report(&report, parameter_count),
         Err(e) => Err(format!("model contract validation error: {e}")),
     };
     (res, sizing)
 }
 
-fn check_audio_input(target: &Path) -> Result<String, String> {
+fn check_model_contract(model_path: Option<&Path>) -> (Result<String, String>, ModelSizing) {
+    let Some(path) = model_path else {
+        return (
+            Err("model file is required (--model <path.apr>)".to_string()),
+            ModelSizing::default(),
+        );
+    };
+    let bytes = match read_model_file(path) {
+        Ok(b) => b,
+        Err(msg) => return (Err(msg), ModelSizing::default()),
+    };
+    let file_bytes = bytes.len() as u64;
+
+    if bytes.starts_with(crate::format::parakeet_apr_io::PARAKEET_APR_MAGIC) {
+        return check_parakeet_model_contract(&bytes, file_bytes);
+    }
+
+    #[cfg(feature = "converter")]
+    if bytes.len() >= 4
+        && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0x4655_4747
+    {
+        return (
+            Ok(format!("valid GGUF model ({file_bytes} bytes)")),
+            ModelSizing {
+                parameter_count: 0,
+                file_bytes,
+            },
+        );
+    }
+
+    check_apr_v2_model_contract(&bytes, file_bytes)
+}
+
+fn check_single_audio_file(
+    target: &Path,
+    offset_ms: u32,
+    duration_ms: u32,
+) -> Result<(String, usize, f64), String> {
     if !target.exists() {
         return Err(format!("audio file not found: {}", target.display()));
     }
@@ -406,17 +482,58 @@ fn check_audio_input(target: &Path) -> Result<String, String> {
             target.display()
         )),
         Ok(samples) => {
+            crate::cli::transcribe_options::select_range(&samples, offset_ms, duration_ms)
+                .map_err(|e| e.to_string())?;
             let duration_secs = samples.len() as f64 / 16_000.0;
-            Ok(format!(
-                "readable {ext} audio ({} samples, {duration_secs:.3}s)",
-                samples.len()
-            ))
+            Ok((ext.to_string(), samples.len(), duration_secs))
         }
         Err(e) => Err(format!(
             "failed to decode audio '{}': {e}",
             target.display()
         )),
     }
+}
+
+fn check_audio_directory(dir: &Path) -> Result<String, String> {
+    let mut audio_files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read audio directory '{}': {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(is_supported_extension)
+        })
+        .collect();
+    audio_files.sort();
+    if audio_files.is_empty() {
+        return Err(format!(
+            "audio directory '{}' contains no supported audio files",
+            dir.display()
+        ));
+    }
+    let mut total_secs = 0.0_f64;
+    for file in &audio_files {
+        let (_, _, duration_secs) = check_single_audio_file(file, 0, 0)?;
+        total_secs += duration_secs;
+    }
+    Ok(format!(
+        "readable audio directory ({} file(s), {total_secs:.3}s total)",
+        audio_files.len()
+    ))
+}
+
+fn check_audio_input(target: &Path, offset_ms: u32, duration_ms: u32) -> Result<String, String> {
+    if target.is_dir() {
+        return check_audio_directory(target);
+    }
+    let (ext, sample_count, duration_secs) =
+        check_single_audio_file(target, offset_ms, duration_ms)?;
+    Ok(format!(
+        "readable {ext} audio ({sample_count} samples, {duration_secs:.3}s)"
+    ))
 }
 
 fn check_memory_plan(sizing: ModelSizing, gpu: bool, env: ComplyEnv) -> Result<String, String> {
@@ -514,6 +631,16 @@ pub(crate) fn evaluate_comply_with_mask(
     env: ComplyEnv,
     enabled_rules: [bool; 4],
 ) -> ComplyReport {
+    evaluate_comply_with_mask_and_range(args, env, enabled_rules, 0, 0)
+}
+
+fn evaluate_comply_with_mask_and_range(
+    args: &AudioComplyArgs,
+    env: ComplyEnv,
+    enabled_rules: [bool; 4],
+    offset_ms: u32,
+    duration_ms: u32,
+) -> ComplyReport {
     if let Some(reason) = is_empty_target(args.target.as_deref()) {
         let target_label = args
             .target
@@ -564,7 +691,7 @@ pub(crate) fn evaluate_comply_with_mask(
 
     // 2. Audio input contract
     let audio_res = if enabled_rules[1] {
-        check_audio_input(target)
+        check_audio_input(target, offset_ms, duration_ms)
     } else {
         Ok(SKIPPED_RULE_MARKER.to_string())
     };
@@ -1064,7 +1191,165 @@ pub fn render_comply_human(report: &ComplyReport) -> String {
             let _ = writeln!(out, "  - {}: {}", v.rule_id, v.message);
         }
     }
+    if !report.after_act.is_empty() {
+        let _ = writeln!(out, "After act: {}", report.after_act.join(", "));
+    }
     out
+}
+
+/// Resolve the model file path an act command will load.
+#[must_use]
+pub(crate) fn resolve_act_model_path(
+    model: crate::cli::args::ModelSize,
+    model_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = model_path {
+        return path.to_path_buf();
+    }
+    let base_dir =
+        cache_dir.map_or_else(crate::cli::model_loader::get_cache_dir, Path::to_path_buf);
+    base_dir.join(crate::cli::model_loader::get_model_filename(model))
+}
+
+/// Build [`AudioComplyArgs`] for `whisper-apr transcribe` (#161 UG-S4).
+#[must_use]
+pub(crate) fn comply_args_for_transcribe(
+    args: &crate::cli::args::TranscribeArgs,
+    use_gpu: bool,
+    global: &Args,
+) -> AudioComplyArgs {
+    AudioComplyArgs {
+        target: Some(args.input.clone()),
+        model: Some(resolve_act_model_path(
+            args.model,
+            args.model_path.as_deref(),
+            args.cache_dir.as_deref(),
+        )),
+        output: args.output.clone(),
+        output_format: args.format.to_string(),
+        gpu: use_gpu,
+        format: if global.json {
+            SurfaceFormat::Json
+        } else {
+            SurfaceFormat::Human
+        },
+        self_test: false,
+    }
+}
+
+/// Build [`AudioComplyArgs`] for one entry of `whisper-apr batch` (#161 UG-S4).
+#[must_use]
+pub(crate) fn comply_args_for_batch_entry(
+    input: &Path,
+    args: &crate::cli::args::BatchArgs,
+    global: &Args,
+) -> AudioComplyArgs {
+    AudioComplyArgs {
+        target: Some(input.to_path_buf()),
+        model: Some(resolve_act_model_path(
+            args.model,
+            None,
+            args.cache_dir.as_deref(),
+        )),
+        output: None,
+        output_format: args.format.to_string(),
+        gpu: false,
+        format: if global.json {
+            SurfaceFormat::Json
+        } else {
+            SurfaceFormat::Human
+        },
+        self_test: false,
+    }
+}
+
+/// Build [`AudioComplyArgs`] for `whisper-apr transcribe-folder` (#161 UG-S4).
+#[must_use]
+pub(crate) fn comply_args_for_folder(
+    args: &crate::cli::args::TranscribeFolderArgs,
+    global: &Args,
+) -> AudioComplyArgs {
+    AudioComplyArgs {
+        target: Some(args.input_dir.clone()),
+        model: Some(resolve_act_model_path(
+            args.model,
+            args.model_path.as_deref(),
+            args.cache_dir.as_deref(),
+        )),
+        output: None,
+        output_format: args.format.to_string(),
+        gpu: args.gpu,
+        format: if global.json {
+            SurfaceFormat::Json
+        } else {
+            SurfaceFormat::Human
+        },
+        self_test: false,
+    }
+}
+
+fn enforce_report(report: &ComplyReport, use_json: bool) -> CliResult<()> {
+    if report.exit_code == 0 {
+        return Ok(());
+    }
+    let rendered = if use_json {
+        render_comply_json(report)?
+    } else {
+        render_comply_human(report)
+    };
+    Err(CliError::ComplianceFailed {
+        exit_code: report.exit_code,
+        report: rendered,
+    })
+}
+
+/// Enforce `whisper-apr audio comply` with an explicit [`ComplyEnv`] before an act (#161 UG-S4).
+///
+/// Calls the exact same [`evaluate_comply`] function as `whisper-apr audio comply`.
+/// Only `exit_code == 0` proceeds; any non-zero verdict returns
+/// `CliError::ComplianceFailed` carrying the exact rendered `paiml-comply/v1` report.
+///
+/// # Errors
+/// Returns `CliError::ComplianceFailed` when compliance does not exit `0`, or
+/// `CliError::InvalidArgument` if JSON rendering fails.
+pub fn enforce_audio_comply_with_env(
+    args: &AudioComplyArgs,
+    env: ComplyEnv,
+    use_json: bool,
+) -> CliResult<()> {
+    let report = evaluate_comply(args, env);
+    enforce_report(&report, use_json)
+}
+
+/// Enforce `whisper-apr audio comply` against the live host environment before an act (#161 UG-S4).
+///
+/// # Errors
+/// Returns `CliError::ComplianceFailed` when compliance does not exit `0`, or
+/// `CliError::InvalidArgument` if JSON rendering fails.
+pub fn enforce_audio_comply(args: &AudioComplyArgs, global: &Args) -> CliResult<()> {
+    enforce_audio_comply_with_env(args, ComplyEnv::live(), global.json)
+}
+
+/// Enforce `whisper-apr audio comply` including `--offset-t`/`--duration` range validation (#161 UG-S4).
+///
+/// # Errors
+/// Returns `CliError::ComplianceFailed` when compliance does not exit `0`, or
+/// `CliError::InvalidArgument` if JSON rendering fails.
+pub(crate) fn enforce_audio_comply_with_range(
+    args: &AudioComplyArgs,
+    global: &Args,
+    offset_ms: u32,
+    duration_ms: u32,
+) -> CliResult<()> {
+    let report = evaluate_comply_with_mask_and_range(
+        args,
+        ComplyEnv::live(),
+        [true, true, true, true],
+        offset_ms,
+        duration_ms,
+    );
+    enforce_report(&report, global.json)
 }
 
 /// Execute `whisper-apr audio <verb>`.

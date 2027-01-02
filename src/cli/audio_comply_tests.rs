@@ -220,3 +220,344 @@ fn cli_parses_audio_comply_and_global_json_alias() {
         .expect_err("unknown flag must fail");
     assert_eq!(unknown.exit_code(), 2);
 }
+
+#[test]
+fn act_transcribe_refusal_matches_audio_comply_report_byte_for_byte() {
+    let dir = TempDir::new().expect("tempdir");
+    let mut bad_apr = build_self_test_valid_apr().expect("build valid apr");
+    let last = bad_apr.len() - 1;
+    bad_apr[last] ^= 0xFF;
+
+    let bad_apr_path = dir.path().join("corrupt.apr");
+    let bad_audio_path = dir.path().join("bad.xyz");
+    let bad_out_path = dir.path().join("no-such-subdir").join("out.txt");
+    std::fs::write(&bad_apr_path, &bad_apr).expect("write bad apr");
+    std::fs::write(&bad_audio_path, b"not audio").expect("write bad audio");
+
+    let apr_str = bad_apr_path.to_string_lossy().into_owned();
+    let audio_str = bad_audio_path.to_string_lossy().into_owned();
+    let out_str = bad_out_path.to_string_lossy().into_owned();
+    let fixed_env = ComplyEnv {
+        available_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+    };
+
+    for use_json in [true, false] {
+        let mut comply_argv = vec!["whisper-apr"];
+        let mut act_argv = vec!["whisper-apr"];
+        if use_json {
+            comply_argv.push("--json");
+            act_argv.push("--json");
+        }
+        comply_argv.extend_from_slice(&[
+            "audio",
+            "comply",
+            &audio_str,
+            "--model",
+            &apr_str,
+            "--output",
+            &out_str,
+            "--output-format",
+            "txt",
+        ]);
+        act_argv.extend_from_slice(&[
+            "transcribe",
+            "-f",
+            &audio_str,
+            "--model-path",
+            &apr_str,
+            "--output-file",
+            &out_str,
+            "--format",
+            "txt",
+        ]);
+
+        let parsed_comply = Args::try_parse_from(comply_argv).expect("parse audio comply");
+        let Command::Audio(audio_args) = &parsed_comply.command else {
+            panic!("expected Command::Audio");
+        };
+        let AudioAction::Comply(ref direct_comply_args) = audio_args.action else {
+            panic!("expected AudioAction::Comply");
+        };
+        let comply_res = run_audio(audio_args, &parsed_comply).expect("run_audio comply");
+        assert_eq!(comply_res.exit_code, Some(1));
+
+        let parsed_act = Args::try_parse_from(act_argv).expect("parse transcribe");
+        let Command::Transcribe(t_args) = &parsed_act.command else {
+            panic!("expected Command::Transcribe");
+        };
+
+        // 1. Deterministic fixed-env byte-for-byte parity (immune to live /proc/meminfo jitter)
+        let fixed_direct = evaluate_comply(direct_comply_args, fixed_env);
+        let expected_fixed = if use_json {
+            render_comply_json(&fixed_direct).expect("render fixed json")
+        } else {
+            render_comply_human(&fixed_direct)
+        };
+        let act_comply_args = comply_args_for_transcribe(t_args, false, &parsed_act);
+        let fixed_err = enforce_audio_comply_with_env(&act_comply_args, fixed_env, use_json)
+            .expect_err("fixed-env gate must refuse");
+        match fixed_err {
+            CliError::ComplianceFailed { exit_code, report } => {
+                assert_eq!(exit_code, fixed_direct.exit_code);
+                assert_eq!(
+                    report, expected_fixed,
+                    "pre-act gate report must match audio comply byte-for-byte (json={use_json})"
+                );
+            }
+            other => panic!("expected ComplianceFailed, got {other:?}"),
+        }
+
+        // 2. End-to-end live run_transcribe refusal matches run_audio_comply
+        let err = crate::cli::commands::run_transcribe(t_args.clone(), &parsed_act)
+            .expect_err("transcribe must refuse when comply fails");
+        match err {
+            CliError::ComplianceFailed { exit_code, report } => {
+                assert_eq!(exit_code, 1);
+                if use_json {
+                    let act_val: serde_json::Value =
+                        serde_json::from_str(&report).expect("valid act comply JSON");
+                    let direct_val: serde_json::Value =
+                        serde_json::from_str(&comply_res.message).expect("valid comply JSON");
+                    assert_eq!(act_val["schema"], "paiml-comply/v1");
+                    assert_eq!(act_val["verdict"], direct_val["verdict"]);
+                    assert_eq!(act_val["exit_code"], direct_val["exit_code"]);
+                    assert_eq!(act_val["target"], direct_val["target"]);
+                    assert_eq!(act_val["violations"], direct_val["violations"]);
+                    assert_eq!(
+                        act_val["after_act"],
+                        serde_json::json!(["transcription_wer", "rtf_latency"])
+                    );
+                    let rule_status = |v: &serde_json::Value| -> Vec<(String, bool)> {
+                        v["rules"]
+                            .as_array()
+                            .expect("rules array")
+                            .iter()
+                            .map(|r| {
+                                (
+                                    r["rule_id"].as_str().expect("rule_id").to_string(),
+                                    r["passed"].as_bool().expect("passed"),
+                                )
+                            })
+                            .collect()
+                    };
+                    assert_eq!(rule_status(&act_val), rule_status(&direct_val));
+                } else {
+                    assert!(
+                        report.contains("After act: transcription_wer, rtf_latency"),
+                        "human report must list after_act: {report}"
+                    );
+                    assert!(report.contains("Violations (3):"), "{report}");
+                }
+            }
+            other => panic!("expected ComplianceFailed, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn act_batch_and_transcribe_folder_refuse_with_comply_report_and_write_nothing() {
+    let dir = TempDir::new().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let input_dir = dir.path().join("in");
+    let output_dir = dir.path().join("out");
+    std::fs::create_dir_all(&cache_dir).expect("create cache");
+    std::fs::create_dir_all(&input_dir).expect("create in");
+    std::fs::create_dir_all(&output_dir).expect("create out");
+
+    let wav_path = input_dir.join("clip.wav");
+    std::fs::write(&wav_path, build_self_test_valid_wav()).expect("write wav");
+    let bad_model = cache_dir.join(crate::cli::model_loader::get_model_filename(
+        crate::cli::args::ModelSize::Tiny,
+    ));
+    std::fs::write(&bad_model, b"CORRUPT_APR_UG_S4").expect("write corrupt model");
+
+    let wav_str = wav_path.to_string_lossy().into_owned();
+    let cache_str = cache_dir.to_string_lossy().into_owned();
+    let in_str = input_dir.to_string_lossy().into_owned();
+    let out_str = output_dir.to_string_lossy().into_owned();
+
+    // 1. batch
+    let parsed_batch = Args::try_parse_from([
+        "whisper-apr",
+        "--json",
+        "batch",
+        &wav_str,
+        "--model",
+        "tiny",
+        "--cache-dir",
+        &cache_str,
+        "--output-dir",
+        &out_str,
+    ])
+    .expect("parse batch");
+    let Command::Batch(b_args) = &parsed_batch.command else {
+        panic!("expected Command::Batch");
+    };
+    let batch_err = crate::cli::commands::run_batch(b_args.clone(), &parsed_batch)
+        .expect_err("batch must refuse corrupt model");
+    match batch_err {
+        CliError::ComplianceFailed { exit_code, report } => {
+            assert_eq!(exit_code, 1);
+            let parsed: serde_json::Value = serde_json::from_str(&report).expect("batch JSON");
+            assert_eq!(parsed["schema"], "paiml-comply/v1");
+            assert!(report.contains("model_contract"));
+            assert_eq!(
+                parsed["after_act"],
+                serde_json::json!(["transcription_wer", "rtf_latency"])
+            );
+        }
+        other => panic!("expected ComplianceFailed from batch, got {other:?}"),
+    }
+
+    // 2. transcribe-folder
+    let parsed_folder = Args::try_parse_from([
+        "whisper-apr",
+        "--json",
+        "transcribe-folder",
+        "--input-dir",
+        &in_str,
+        "--output-dir",
+        &out_str,
+        "--model",
+        "tiny",
+        "--cache-dir",
+        &cache_str,
+    ])
+    .expect("parse transcribe-folder");
+    let Command::TranscribeFolder(tf_args) = &parsed_folder.command else {
+        panic!("expected Command::TranscribeFolder");
+    };
+    let folder_err = crate::cli::commands::run_transcribe_folder(tf_args.clone(), &parsed_folder)
+        .expect_err("transcribe-folder must refuse corrupt model");
+    match folder_err {
+        CliError::ComplianceFailed { exit_code, report } => {
+            assert_eq!(exit_code, 1);
+            let parsed: serde_json::Value = serde_json::from_str(&report).expect("folder JSON");
+            assert_eq!(parsed["schema"], "paiml-comply/v1");
+            assert!(report.contains("model_contract"));
+            assert_eq!(
+                parsed["after_act"],
+                serde_json::json!(["transcription_wer", "rtf_latency"])
+            );
+        }
+        other => panic!("expected ComplianceFailed from transcribe-folder, got {other:?}"),
+    }
+
+    // Anti-act assertion: zero output files written
+    let written: Vec<_> = std::fs::read_dir(&output_dir)
+        .expect("read output_dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        written.is_empty(),
+        "refused act must not write any output files, found {written:?}"
+    );
+}
+
+#[test]
+fn act_transcribe_folder_empty_dir_exits_2_no_verdict() {
+    let dir = TempDir::new().expect("tempdir");
+    let empty_in = dir.path().join("empty_in");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&empty_in).expect("create empty_in");
+    std::fs::create_dir_all(&out_dir).expect("create out");
+
+    let in_str = empty_in.to_string_lossy().into_owned();
+    let out_str = out_dir.to_string_lossy().into_owned();
+    let parsed = Args::try_parse_from([
+        "whisper-apr",
+        "--json",
+        "transcribe-folder",
+        "--input-dir",
+        &in_str,
+        "--output-dir",
+        &out_str,
+    ])
+    .expect("parse transcribe-folder");
+    let Command::TranscribeFolder(tf_args) = &parsed.command else {
+        panic!("expected Command::TranscribeFolder");
+    };
+    let err = crate::cli::commands::run_transcribe_folder(tf_args.clone(), &parsed)
+        .expect_err("empty folder must refuse with exit 2");
+    match err {
+        CliError::ComplianceFailed { exit_code, report } => {
+            assert_eq!(exit_code, 2);
+            let parsed_json: serde_json::Value =
+                serde_json::from_str(&report).expect("valid comply JSON");
+            assert_eq!(parsed_json["verdict"], "no_verdict");
+            assert_eq!(parsed_json["exit_code"], 2);
+        }
+        other => panic!("expected ComplianceFailed(exit_code=2), got {other:?}"),
+    }
+}
+
+#[test]
+fn audio_comply_accepts_valid_directory_and_parakeet_apr() {
+    let dir = TempDir::new().expect("tempdir");
+    let audio_dir = dir.path().join("audio");
+    std::fs::create_dir_all(&audio_dir).expect("create audio dir");
+    let wav_path = audio_dir.join("clip.wav");
+    std::fs::write(&wav_path, build_self_test_valid_wav()).expect("write wav");
+
+    let good_apr = dir.path().join("good.apr");
+    std::fs::write(&good_apr, build_self_test_valid_apr().expect("valid apr")).expect("write apr");
+
+    let env = ComplyEnv {
+        available_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+    };
+
+    // 1. Directory target with valid Whisper APR passes
+    let dir_args = AudioComplyArgs {
+        target: Some(audio_dir),
+        model: Some(good_apr),
+        output: None,
+        output_format: "txt".to_string(),
+        gpu: false,
+        format: SurfaceFormat::Json,
+        self_test: false,
+    };
+    let dir_rep = evaluate_comply(&dir_args, env);
+    assert_eq!(
+        dir_rep.exit_code, 0,
+        "valid directory must comply: {:?}",
+        dir_rep.violations
+    );
+
+    // 2. Valid Parakeet APR2_TDT bundle passes
+    let bundle = crate::format::parakeet_apr_io::ParakeetAprBundle {
+        metadata: crate::format::parakeet_apr_io::ParakeetAprMetadata {
+            arch: "parakeet-tdt-0.6b-v3".to_string(),
+            license: "CC-BY-4.0".to_string(),
+            attribution: "NVIDIA NeMo".to_string(),
+            quant: "fp32".to_string(),
+            num_tensors: 1,
+        },
+        f32_tensors: vec![(
+            "encoder.w".to_string(),
+            vec![2, 2],
+            vec![0.1, 0.2, 0.3, 0.4],
+        )],
+        int4_tensors: Vec::new(),
+        vocab: vec!["<blk>".to_string(), "hi".to_string()],
+    };
+    let parakeet_bytes =
+        crate::format::parakeet_apr_io::write_parakeet_apr_bytes(&bundle).expect("write parakeet");
+    let parakeet_path = dir.path().join("parakeet.apr");
+    std::fs::write(&parakeet_path, &parakeet_bytes).expect("write parakeet file");
+
+    let pk_args = AudioComplyArgs {
+        target: Some(wav_path),
+        model: Some(parakeet_path),
+        output: None,
+        output_format: "txt".to_string(),
+        gpu: false,
+        format: SurfaceFormat::Json,
+        self_test: false,
+    };
+    let pk_rep = evaluate_comply(&pk_args, env);
+    assert_eq!(
+        pk_rep.exit_code, 0,
+        "valid Parakeet APR2_TDT must comply: {:?}",
+        pk_rep.violations
+    );
+}

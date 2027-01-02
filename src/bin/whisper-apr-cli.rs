@@ -21,6 +21,7 @@ fn command_exit_code(is_align: bool, result: &CliResult<CommandResult>) -> u8 {
     } else {
         match result {
             Ok(res) => res.exit_code.unwrap_or(u8::from(!res.success)),
+            Err(whisper_apr::cli::CliError::ComplianceFailed { exit_code, .. }) => *exit_code,
             Err(_) => 1,
         }
     }
@@ -42,8 +43,10 @@ fn main() {
 
     // Run CLI and handle errors with Jidoka principle
     let result = run(args);
-    if let Err(ref e) = result {
-        eprintln!("Error: {e}");
+    match &result {
+        Err(whisper_apr::cli::CliError::ComplianceFailed { report, .. }) => println!("{report}"),
+        Err(e) => eprintln!("Error: {e}"),
+        Ok(_) => {}
     }
     let code = command_exit_code(is_align, &result);
     if code != 0 {
@@ -90,5 +93,16 @@ mod tests {
         let err = Args::try_parse_from(["whisper-apr", "align", "--unknown-flag"])
             .expect_err("unknown flag must fail clap parsing");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn command_exit_code_compliance_failed_preserves_1_2_3() {
+        for code in [1u8, 2, 3] {
+            let err: CliResult<CommandResult> = Err(CliError::ComplianceFailed {
+                exit_code: code,
+                report: "{}".into(),
+            });
+            assert_eq!(command_exit_code(false, &err), code);
+        }
     }
 }
