@@ -2008,17 +2008,33 @@ impl WhisperApr {
                 .borrow_mut()
                 .chose_last(tokens, initial_tokens.len());
 
-            // Process only the tokens we haven't seen yet
+            // Process only the tokens we haven't seen yet; skip the expensive
+            // vocab projection for intermediate prompt tokens whose logits are unused.
             let mut logits = vec![f32::NEG_INFINITY; n_vocab];
+            let end = seq_len.min(tokens.len());
+            let start = already_processed.min(end);
+            let pending = &tokens[start..end];
+            let pending_len = pending.len();
 
-            for &token in tokens.iter().take(seq_len).skip(already_processed) {
-                logits = model_decoder.forward_one_with_scratch(
-                    token,
-                    audio_features,
-                    cache,
-                    &mut scratch.borrow_mut(),
-                )?;
-                recorder.borrow_mut().fed(token, &logits);
+            for (idx, &token) in pending.iter().enumerate() {
+                let need_logits =
+                    idx + 1 == pending_len || recorder.borrow().needs_raw_logits(token);
+                if need_logits {
+                    logits = model_decoder.forward_one_with_scratch(
+                        token,
+                        audio_features,
+                        cache,
+                        &mut scratch.borrow_mut(),
+                    )?;
+                    recorder.borrow_mut().fed(token, &logits);
+                } else {
+                    model_decoder.forward_one_cache_only(
+                        token,
+                        audio_features,
+                        cache,
+                        &mut scratch.borrow_mut(),
+                    )?;
+                }
             }
 
             *processed = seq_len;
@@ -2088,14 +2104,26 @@ impl WhisperApr {
                     return Ok(vec![f32::NEG_INFINITY; n_vocab]);
                 }
                 let mut logits = vec![f32::NEG_INFINITY; n_vocab];
-                for &token in tokens.iter().skip(state.processed) {
-                    logits = model_decoder.forward_one_with_scratch(
-                        token,
-                        audio_features,
-                        &mut state.cache,
-                        &mut scratch,
-                    )?;
-                    recorder.fed(token, &logits);
+                let pending = tokens.get(state.processed..).unwrap_or(&[]);
+                let pending_len = pending.len();
+                for (idx, &token) in pending.iter().enumerate() {
+                    let need_logits = idx + 1 == pending_len || recorder.needs_raw_logits(token);
+                    if need_logits {
+                        logits = model_decoder.forward_one_with_scratch(
+                            token,
+                            audio_features,
+                            &mut state.cache,
+                            &mut scratch,
+                        )?;
+                        recorder.fed(token, &logits);
+                    } else {
+                        model_decoder.forward_one_cache_only(
+                            token,
+                            audio_features,
+                            &mut state.cache,
+                            &mut scratch,
+                        )?;
+                    }
                 }
                 state.processed = tokens.len();
                 apply_post_processors(tokens, &mut logits);
@@ -2133,13 +2161,22 @@ impl WhisperApr {
                 cache.truncate(target_cached);
                 while cache.seq_len() < target_cached {
                     let tok = accepted_prefix[cache.seq_len()];
-                    let raw = model_decoder.forward_one_with_scratch(
-                        tok,
-                        audio_features,
-                        &mut cache,
-                        &mut scratch,
-                    )?;
-                    recorder.fed(tok, &raw);
+                    if recorder.needs_raw_logits(tok) {
+                        let raw = model_decoder.forward_one_with_scratch(
+                            tok,
+                            audio_features,
+                            &mut cache,
+                            &mut scratch,
+                        )?;
+                        recorder.fed(tok, &raw);
+                    } else {
+                        model_decoder.forward_one_cache_only(
+                            tok,
+                            audio_features,
+                            &mut cache,
+                            &mut scratch,
+                        )?;
+                    }
                 }
 
                 scratch_prefix.clear();
