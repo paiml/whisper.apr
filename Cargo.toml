@@ -282,6 +282,9 @@ opt-level = 3  # Use full optimization for native (was "z" for size - killed SIM
 inherits = "release"
 opt-level = 3  # Full optimization for WASM (was "z" - kills SIMD!)
 
+[profile.release-lto]
+inherits = "release"
+
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
 
