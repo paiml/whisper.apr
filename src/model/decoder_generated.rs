@@ -173,6 +173,15 @@ impl LayerKVCache {
         self.seq_len = 0;
     }
 
+    /// Truncate the cache to `new_len` tokens (no-op if `new_len >= self.seq_len`).
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.seq_len {
+            self.key.truncate(new_len * self.d_model);
+            self.value.truncate(new_len * self.d_model);
+            self.seq_len = new_len;
+        }
+    }
+
     /// Clear cache but keep allocated memory (WASM optimization)
     ///
     /// This is more efficient than `clear()` in WASM environments where
@@ -754,6 +763,17 @@ impl DecoderKVCache {
     pub fn clear_self_attn(&mut self) {
         for cache in &mut self.self_attn_cache {
             cache.clear();
+        }
+    }
+
+    /// Roll back self-attention KV caches to `new_len` tokens while keeping
+    /// cached cross-attention intact (used by speculative draft verification).
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.seq_len() {
+            for cache in &mut self.self_attn_cache {
+                cache.truncate(new_len);
+            }
+            self.seq_position = new_len;
         }
     }
 
