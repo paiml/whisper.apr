@@ -8193,7 +8193,8 @@ mod tests {
 
         let mut f32_dec = Decoder::new(&config);
         for (i, val) in f32_dec.token_embedding_mut().iter_mut().enumerate() {
-            *val = (((i * 13 + 7) % 31) as f32 - 15.0) * 0.03125;
+            // Non-dyadic step (0.037) exercises FP16 rounding rather than exact dyadic fractions.
+            *val = (((i * 13 + 7) % 31) as f32 - 15.0) * 0.037;
         }
         let emb_copy = f32_dec.token_embedding().to_vec();
         f32_dec.finalize_weights();
@@ -8226,6 +8227,17 @@ mod tests {
             .forward_one_with_scratch(17, &enc_out, &mut f16_cache, &mut f16_scratch)
             .expect("f16 forward_one_with_scratch");
 
+        assert_eq!(f32_logits.len(), config.n_vocab as usize);
+        assert_eq!(f16_logits.len(), f32_logits.len());
+        assert!(
+            f32_logits.iter().all(|v| v.is_finite()),
+            "f32_logits must be finite"
+        );
+        assert!(
+            f16_logits.iter().all(|v| v.is_finite()),
+            "f16_logits must be finite"
+        );
+
         let max_diff = f32_logits
             .iter()
             .zip(f16_logits.iter())
@@ -8234,6 +8246,18 @@ mod tests {
         assert!(
             max_diff < 1e-2,
             "fp16 forward_one_with_scratch diverged from f32: max_diff={max_diff}"
+        );
+
+        assert!(
+            f16_dec
+                .forward_one_with_scratch(
+                    config.n_vocab,
+                    &enc_out,
+                    &mut f16_cache,
+                    &mut f16_scratch
+                )
+                .is_err(),
+            "out-of-bounds token must fail closed in fp16 mode"
         );
     }
 }

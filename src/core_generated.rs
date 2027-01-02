@@ -1892,6 +1892,54 @@ impl WhisperApr {
         (!booster.is_empty()).then_some(booster)
     }
 
+    /// Resolve script-as-draft tokens using the exact predicate shared by CPU
+    /// (`decode_features`) and CUDA (`transcribe_gpu_single_chunk`) paths.
+    pub(crate) fn resolve_draft_tokens(
+        options: &TranscribeOptions,
+        encode_word: impl Fn(&str) -> Option<Vec<u32>>,
+    ) -> Option<Vec<u32>> {
+        if !matches!(options.strategy, DecodingStrategy::Greedy) {
+            return None;
+        }
+        options
+            .draft_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(encode_word)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Build a single shared logit post-processor closure for suppression,
+    /// Whisper timestamp grammar (#106/#188), hotword biasing (#213), and
+    /// n-gram repetition penalty across greedy, sampling, beam, and draft paths.
+    fn make_logit_post_processor<'a>(
+        config: &model::ModelConfig,
+        eot: u32,
+        hotword_booster: Option<&'a crate::vocabulary::HotwordBooster>,
+        initial_len: usize,
+        repetition_penalty: bool,
+    ) -> impl Fn(&[u32], &mut [f32]) + 'a {
+        let n_vocab = config.n_vocab as usize;
+        let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
+            .then(|| tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab))
+            .flatten();
+        let suppressor = inference::WhisperTokenSuppressor::new()
+            .with_timestamp_suppression(false)
+            .with_vocab_size(n_vocab);
+        move |tokens: &[u32], logits: &mut [f32]| {
+            suppressor.apply(logits);
+            if let Some(specials) = whisper_specials {
+                Self::apply_timestamp_rules_with_specials(logits, tokens, initial_len, &specials);
+            }
+            if let Some(booster) = hotword_booster {
+                let generated_ctx = Self::strip_initial_prefix(tokens, initial_len);
+                booster.apply_bias(logits, generated_ctx);
+            }
+            Self::suppress_repetitions(logits, tokens, eot, n_vocab, repetition_penalty);
+        }
+    }
+
     /// Single-hypothesis incremental token-generation loop shared by CPU and CUDA
     /// pipelines (whisper.apr#103, #206).
     ///
@@ -1914,36 +1962,16 @@ impl WhisperApr {
         let n_vocab = config.n_vocab as usize;
         let max_tokens = config.n_text_ctx as usize;
 
-        let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
-            .then(|| tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab))
-            .flatten();
-        let suppressor = inference::WhisperTokenSuppressor::new()
-            .with_timestamp_suppression(false)
-            .with_vocab_size(n_vocab);
-
         let recorder = RefCell::new(StatsRecorder::new(n_vocab));
         let processed = RefCell::new(0usize);
         let stepper = RefCell::new(step_token);
-
-        let apply_post_processors = |tokens: &[u32], logits: &mut [f32]| {
-            suppressor.apply(logits);
-
-            if let Some(specials) = whisper_specials {
-                Self::apply_timestamp_rules_with_specials(
-                    logits,
-                    tokens,
-                    initial_tokens.len(),
-                    &specials,
-                );
-            }
-
-            if let Some(booster) = hotword_booster {
-                let generated_ctx = Self::strip_initial_prefix(tokens, initial_tokens.len());
-                booster.apply_bias(logits, generated_ctx);
-            }
-
-            Self::suppress_repetitions(logits, tokens, eot, n_vocab, options.repetition_penalty);
-        };
+        let apply_post_processors = Self::make_logit_post_processor(
+            config,
+            eot,
+            hotword_booster,
+            initial_tokens.len(),
+            options.repetition_penalty,
+        );
 
         let logits_fn = |tokens: &[u32]| -> WhisperResult<Vec<f32>> {
             let seq_len = tokens.len();
@@ -2023,34 +2051,13 @@ impl WhisperApr {
             patience,
         } = options.strategy
         {
-            let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
-                .then(|| tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab))
-                .flatten();
-            let suppressor = inference::WhisperTokenSuppressor::new()
-                .with_timestamp_suppression(false)
-                .with_vocab_size(n_vocab);
-            let apply_post_processors = |tokens: &[u32], logits: &mut [f32]| {
-                suppressor.apply(logits);
-                if let Some(specials) = whisper_specials {
-                    Self::apply_timestamp_rules_with_specials(
-                        logits,
-                        tokens,
-                        initial_tokens.len(),
-                        &specials,
-                    );
-                }
-                if let Some(ref booster) = hotword_booster {
-                    let generated_ctx = Self::strip_initial_prefix(tokens, initial_tokens.len());
-                    booster.apply_bias(logits, generated_ctx);
-                }
-                Self::suppress_repetitions(
-                    logits,
-                    tokens,
-                    eot,
-                    n_vocab,
-                    options.repetition_penalty,
-                );
-            };
+            let apply_post_processors = Self::make_logit_post_processor(
+                config,
+                eot,
+                hotword_booster.as_ref(),
+                initial_tokens.len(),
+                options.repetition_penalty,
+            );
             let mut recorder = StatsRecorder::new(n_vocab);
             let outcome = Self::decode_beam_with_state(
                 model_decoder,
@@ -2071,57 +2078,26 @@ impl WhisperApr {
             ));
         }
 
-        if matches!(options.strategy, DecodingStrategy::Greedy) {
-            if let Some(draft_tokens) = options
-                .draft_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(&encode_word)
-                .filter(|v| !v.is_empty())
-            {
-                let whisper_specials = (config.model_family != format::ModelFamily::Moonshine)
-                    .then(|| tokenizer::special_tokens::SpecialTokens::from_vocab_size(n_vocab))
-                    .flatten();
-                let suppressor = inference::WhisperTokenSuppressor::new()
-                    .with_timestamp_suppression(false)
-                    .with_vocab_size(n_vocab);
-                let apply_post_processors = |tokens: &[u32], logits: &mut [f32]| {
-                    suppressor.apply(logits);
-                    if let Some(specials) = whisper_specials {
-                        Self::apply_timestamp_rules_with_specials(
-                            logits,
-                            tokens,
-                            initial_tokens.len(),
-                            &specials,
-                        );
-                    }
-                    if let Some(ref booster) = hotword_booster {
-                        let generated_ctx =
-                            Self::strip_initial_prefix(tokens, initial_tokens.len());
-                        booster.apply_bias(logits, generated_ctx);
-                    }
-                    Self::suppress_repetitions(
-                        logits,
-                        tokens,
-                        eot,
-                        n_vocab,
-                        options.repetition_penalty,
-                    );
-                };
-                let mut recorder = StatsRecorder::new(n_vocab);
-                let tokens = Self::decode_greedy_with_script_draft(
-                    model_decoder,
-                    audio_features,
-                    initial_tokens,
-                    &draft_tokens,
-                    eot,
-                    max_tokens,
-                    &mut recorder,
-                    apply_post_processors,
-                )?;
-                return Ok((tokens, recorder.stats(false)));
-            }
+        if let Some(draft_tokens) = Self::resolve_draft_tokens(options, &encode_word) {
+            let apply_post_processors = Self::make_logit_post_processor(
+                config,
+                eot,
+                hotword_booster.as_ref(),
+                initial_tokens.len(),
+                options.repetition_penalty,
+            );
+            let mut recorder = StatsRecorder::new(n_vocab);
+            let tokens = Self::decode_greedy_with_script_draft(
+                model_decoder,
+                audio_features,
+                initial_tokens,
+                &draft_tokens,
+                eot,
+                max_tokens,
+                &mut recorder,
+                apply_post_processors,
+            )?;
+            return Ok((tokens, recorder.stats(false)));
         }
 
         // Single-hypothesis incremental KV cache (O(n) instead of O(n²))
